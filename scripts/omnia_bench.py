@@ -104,10 +104,18 @@ def main():
     parser = argparse.ArgumentParser(description='Статус и тестовый тон AT32 без усилителя')
     parser.add_argument('--port', required=True, help='COM3 / /dev/ttyUSB0 — UART-адаптер 3,3 В')
     parser.add_argument('--tone', type=int, default=0, metavar='СЕК', help='Тон 1 кГц, от 1 до 30 секунд')
+    parser.add_argument('--tone-db', type=float, default=-24.0, metavar='dBFS',
+                        help='Уровень внутреннего тона AT32, -96..-1 dBFS (по умолчанию -24)')
+    parser.add_argument('--vol-db', type=float, default=-24.0, metavar='dB',
+                        help='Громкость DSP на время тона, -96..0 dB (по умолчанию -24)')
     parser.add_argument('--no-amp', action='store_true', help='Подтверждаю: K2, усилитель и динамики физически отключены')
     args = parser.parse_args()
     if args.tone < 0 or args.tone > 30 or (args.tone and not args.no_amp):
         parser.error('--tone 1..30 требует --no-amp и физически отключённый усилитель')
+    if not (-96.0 <= args.tone_db <= -1.0):
+        parser.error('--tone-db должен быть в пределах -96..-1 dBFS (согласно policy AT32)')
+    if not (-96.0 <= args.vol_db <= 0.0):
+        parser.error('--vol-db должен быть в пределах -96..0 dB (согласно policy AT32)')
     try:
         import serial
     except ImportError:
@@ -125,12 +133,13 @@ def main():
                 return
             if st[13] or st[23]:
                 raise RuntimeError('Обнаружена DC-авария или включён K2; тест запрещён')
-            print('Включаем тестовый тон; не подключать усилитель или динамики!')
+            print('Включаем тестовый тон (%.1f dBFS @ 1 кГц, громкость DSP %.1f dB); не подключать усилитель или динамики!'
+                  % (args.tone_db, args.vol_db))
             # Always attempt hard mute on interruption or error after starting.
             try:
                 link.command(0x01, struct.pack('<HB', 25, 1))
-                link.command(0x03, struct.pack('<fffH', -24.0, 0.0, 0.0, 40))
-                link.command(0x05, struct.pack('<Bff', 3, 1000.0, -24.0))
+                link.command(0x03, struct.pack('<fffH', args.vol_db, 0.0, 0.0, 40))
+                link.command(0x05, struct.pack('<Bff', 3, 1000.0, args.tone_db))
                 link.command(0x02, struct.pack('<HB', 35, 0))
                 time.sleep(args.tone)
             finally:
