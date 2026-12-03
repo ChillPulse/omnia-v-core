@@ -18,7 +18,10 @@ IRQ 11 = DMA1_Channel1 (проверено по таблице векторов 
 -mfpu=fpv4-sp-d16` — весь DSP (PEQ/AETHER/Limiter) компилировался в soft-float,
 хотя спецификация (docs/OMNIA_MASTER_SPEC_v2.0.md, раздел AT32) прямо их требует.
 
-**Фикс:** добавлены `-mfloat-abi=hard -mfpu=fpv4-sp-d16` в `at32f403_dsp`.
+**Фикс:** добавлены `-mfloat-abi=hard -mfpu=fpv4-sp-d16` в `at32f403_dsp` + post-скрипт
+`scripts/pio_at32_hard_float.py`, который добавляет те же флаги в `LINKFLAGS` —
+платформа ArteryTek (по commit, at32firmlib) на ссылку их не переносит, поэтому
+собранные с hard-float объектники не линковались (ld: «uses VFP register arguments»).
 Аудио-алгоритм, планировщик и приоритеты NVIC не менялись.
 
 **USD/EOPB0:** изменений нет (по-прежнему только вручная запись через Artery
