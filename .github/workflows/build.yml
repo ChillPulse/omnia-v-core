@@ -68,6 +68,11 @@ jobs:
         with:
           path: ~/.platformio
           key: ${{ runner.os }}-pio-at32-${{ hashFiles('platformio.ini') }}
+          # Платформа ArteryTek/GCC-toolchain не зависит от флагов в platformio.ini.
+          # restore-keys позволяют переиспользовать последний успешный кэш,
+          # даже когда файл platformio.ini изменился (иначе тулчейн качается заново и CI рвёт реестр).
+          restore-keys: |
+            ${{ runner.os }}-pio-at32-
       - name: Install PlatformIO & Build AT32F403 Firmware
         run: |
           pip install --upgrade 'platformio==6.2.0'
