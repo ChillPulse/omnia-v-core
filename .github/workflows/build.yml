@@ -68,12 +68,26 @@ jobs:
         with:
           path: ~/.platformio
           key: ${{ runner.os }}-pio-at32-${{ hashFiles('platformio.ini') }}
-      - name: Install PlatformIO & Build AT32F403 Firmware
+          # Платформа ArteryTek/GCC-toolchain не зависит от флагов в platformio.ini.
+          # restore-keys позволяют переиспользовать последний успешный кэш,
+          # даже когда файл platformio.ini изменился (иначе тулчейн качается заново и CI рвёт реестр).
+          restore-keys: |
+            ${{ runner.os }}-pio-at32-
+      - name: Build AT32F403 Firmware (PlatformIO)
         run: |
+          set -o pipefail
           pip install --upgrade 'platformio==6.2.0'
-          pio run -e at32f403_dsp
-          python scripts/check_at32_elf.py .pio/build/at32f403_dsp/firmware.elf
-          python tests/test_at32_elf_check.py .pio/build/at32f403_dsp/firmware.elf
+          pio run -e at32f403_dsp 2>&1 | tee /tmp/at32_build.log || {
+            code=${PIPESTATUS[0]}
+            tail -n 40 /tmp/at32_build.log | while IFS= read -r line; do
+              echo "::error title=at32-build::$line"
+            done
+            exit $code
+          }
+      - name: Check AT32 ELF Layout
+        run: python scripts/check_at32_elf.py .pio/build/at32f403_dsp/firmware.elf
+      - name: Verify AT32 ELF Checker
+        run: python tests/test_at32_elf_check.py .pio/build/at32f403_dsp/firmware.elf
       - name: Upload AT32F403 Firmware Artifacts
         uses: actions/upload-artifact@v4
         with:
