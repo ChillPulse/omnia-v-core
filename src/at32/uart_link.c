@@ -29,6 +29,11 @@ static uint32_t             g_uart_last_frame_ms = 0U;
 static bool                 g_uart_have_frame = false;
 static bool                 g_uart_watchdog_tripped = false;
 
+/* Повторы команд с тем же SEQ не должны исполняться дважды (например, после потери
+ * ACK на линии и повторной отправки ESP). Запоминаем последние 8 ответов.
+ * GET_SYS_INFO исключён: он без побочных эффектов и повторяет себя сам. */
+#define OMNIA_DEDUP_SLOTS 8U
+
 /* Dedup-кэш: расширенный ключ (seq, cmd, CRC16 полезной нагрузки) с временем жизни слота,
  * чтобы повторные команды после истечения TTL исполнялись, а не игнорировались без NRST. */
 #define OMNIA_DEDUP_TTL_MS 2000U
@@ -38,10 +43,6 @@ static uint32_t             g_dedup_ms[OMNIA_DEDUP_SLOTS];
 static omnia_proto_parser_t g_parser;
 static omnia_dsp_ctx_t     *g_dsp            = NULL;
 
-/* Повторы команд с тем же SEQ не должны исполняться дважды (например, после потери
- * ACK на линии и повторной отправки ESP). Запоминаем последние 8 ответов.
- * GET_SYS_INFO исключён: он без побочных эффектов и повторяет себя сам. */
-#define OMNIA_DEDUP_SLOTS 8U
 static uint8_t g_dedup_seq[OMNIA_DEDUP_SLOTS];
 static uint8_t g_dedup_cmd[OMNIA_DEDUP_SLOTS];
 static uint8_t g_dedup_res[OMNIA_DEDUP_SLOTS];
