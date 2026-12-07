@@ -24,7 +24,7 @@ static bool                 g_have_rx_byte = false;
 
 /* UART Watchdog: если от ESP32 не приходят кадры дольше таймаута — аварийный мут
  * аудио-тракта (DSP mute + PB0/XSMT=LOW + реле линейного выхода + силовая реле УМЗЧ K2). */
-#define OMNIA_UART_WATCHDOG_TIMEOUT_MS 2000U
+#define OMNIA_UART_WATCHDOG_TIMEOUT_MS 3000U
 static uint32_t             g_uart_last_frame_ms = 0U;
 static bool                 g_uart_have_frame = false;
 static bool                 g_uart_watchdog_tripped = false;

@@ -13,6 +13,10 @@
 static const char *TAG = "omnia_bench";
 static bool tone_running;
 static int64_t tone_deadline_us;
+/* Keepalive для UART Watchdog AT32: пока тракт активен, ESP32 шлёт PING
+ * каждые 500 мс, иначе watchdog сбросит тракт в mute через таймаут молчания. */
+static int64_t tone_heartbeat_us = 0;
+#define TONE_HEARTBEAT_US 500000LL
 
 static void stop_tone(void)
 {
@@ -20,6 +24,7 @@ static void stop_tone(void)
     const omnia_cmd_mute_t mute = { .ramp_ms = 25U, .hard_xsmt = 1U };
     esp_err_t err = omnia_at32_send_cmd_sync(OMNIA_CMD_MUTE, &mute, sizeof(mute), 80U);
     tone_running = false;
+    tone_heartbeat_us = 0;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "MUTE не подтверждён (%s): отключите питание, XSMT мог остаться включённым!", esp_err_to_name(err));
     } else {
@@ -57,6 +62,7 @@ static void start_tone(unsigned seconds)
     }
     tone_running = true;
     tone_deadline_us = esp_timer_get_time() + (int64_t)seconds * 1000000;
+    tone_heartbeat_us = esp_timer_get_time();
     ESP_LOGW(TAG, "ТОН 1 кГц, %u с (-6 dBFS, 0 дБ). Только измерительный стенд без усилителя!", seconds);
 }
 
@@ -136,6 +142,11 @@ static void bench_task(void *arg)
             }
         }
         if (tone_running) {
+            /* Keepalive: сбрасываем UART Watchdog в AT32, пока тракт активен. */
+            if (esp_timer_get_time() - tone_heartbeat_us >= TONE_HEARTBEAT_US) {
+                tone_heartbeat_us = esp_timer_get_time();
+                (void)omnia_at32_send_cmd_sync(OMNIA_CMD_PING, NULL, 0U, 100U);
+            }
             omnia_at32_status_t st;
             if (esp_timer_get_time() >= tone_deadline_us ||
                 !omnia_at32_get_recent_status(&st, 2500U) || st.amp_pwr_enabled || st.dc_fault_tripped) {
