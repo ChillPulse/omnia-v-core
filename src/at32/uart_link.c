@@ -22,6 +22,19 @@ static uint32_t             g_last_meter_ms  = 0U;
 static uint32_t             g_last_rx_byte_ms = 0U;
 static bool                 g_have_rx_byte = false;
 
+/* UART Watchdog: если от ESP32 не приходят кадры дольше таймаута — аварийный мут
+ * аудио-тракта (DSP mute + PB0/XSMT=LOW + реле линейного выхода + силовая реле УМЗЧ K2). */
+#define OMNIA_UART_WATCHDOG_TIMEOUT_MS 2000U
+static uint32_t             g_uart_last_frame_ms = 0U;
+static bool                 g_uart_have_frame = false;
+static bool                 g_uart_watchdog_tripped = false;
+
+/* Dedup-кэш: расширенный ключ (seq, cmd, CRC16 полезной нагрузки) с временем жизни слота,
+ * чтобы повторные команды после истечения TTL исполнялись, а не игнорировались без NRST. */
+#define OMNIA_DEDUP_TTL_MS 2000U
+static uint16_t             g_dedup_crc[OMNIA_DEDUP_SLOTS];
+static uint32_t             g_dedup_ms[OMNIA_DEDUP_SLOTS];
+
 static omnia_proto_parser_t g_parser;
 static omnia_dsp_ctx_t     *g_dsp            = NULL;
 
@@ -35,11 +48,47 @@ static uint8_t g_dedup_res[OMNIA_DEDUP_SLOTS];
 static uint8_t g_dedup_next      = 0U;
 static bool    g_dedup_full      = false;
 
-static bool dedup_lookup(uint8_t seq, uint8_t cmd, uint8_t *out_res)
+/* CRC-16/CCITT (0x1021) полезной нагрузки для ключа dedup. */
+static uint16_t dedup_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (uint8_t b = 0; b < 8; ++b) {
+            if (crc & 0x8000U) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+/* Аварийный мут аудио-тракта при срабатывании UART watchdog: глушим DSP, ЦАП (PB0),
+ * линейное реле (PB8) и силовую реле УМЗЧ K2 (PB2). */
+static void uart_watchdog_trip(void)
+{
+    if (g_uart_watchdog_tripped) {
+        return;
+    }
+    g_uart_watchdog_tripped = true;
+    if (g_dsp) {
+        omnia_dsp_set_mute(g_dsp, true, 25U);
+    }
+    omnia_hw_set_dac_xsmt(false);   /* PB0 = LOW -> PCM5102A XSMT mute */
+    omnia_hw_set_relay(false);      /* PB8 = LOW -> линейное реле K1 разомкнуто */
+    omnia_hw_set_amp_pwr(false);    /* PB2 = LOW -> силовая реле УМЗЧ K2 выключено */
+}
+
+static bool dedup_lookup(uint8_t seq, uint8_t cmd, const uint8_t *pay, size_t len,
+                         uint32_t now_ms, uint8_t *out_res)
 {
     const uint8_t n = g_dedup_full ? OMNIA_DEDUP_SLOTS : g_dedup_next;
+    const uint16_t crc = dedup_crc16(pay, len);
     for (uint8_t i = 0U; i < n; ++i) {
-        if (g_dedup_seq[i] == seq && g_dedup_cmd[i] == cmd) {
+        if (g_dedup_seq[i] == seq && g_dedup_cmd[i] == cmd && g_dedup_crc[i] == crc &&
+            (now_ms - g_dedup_ms[i]) < OMNIA_DEDUP_TTL_MS) {
             if (out_res) {
                 *out_res = g_dedup_res[i];
             }
@@ -49,11 +98,14 @@ static bool dedup_lookup(uint8_t seq, uint8_t cmd, uint8_t *out_res)
     return false;
 }
 
-static void dedup_store(uint8_t seq, uint8_t cmd, uint8_t res)
+static void dedup_store(uint8_t seq, uint8_t cmd, const uint8_t *pay, size_t len,
+                        uint8_t res, uint32_t now_ms)
 {
     g_dedup_seq[g_dedup_next] = seq;
     g_dedup_cmd[g_dedup_next] = cmd;
+    g_dedup_crc[g_dedup_next] = dedup_crc16(pay, len);
     g_dedup_res[g_dedup_next] = res;
+    g_dedup_ms[g_dedup_next] = now_ms;
     g_dedup_next = (uint8_t)((g_dedup_next + 1U) % OMNIA_DEDUP_SLOTS);
     if (g_dedup_next == 0U) {
         g_dedup_full = true;
@@ -155,7 +207,7 @@ static void send_sys_info(uint8_t seq)
     send_frame(OMNIA_FLAG_IS_ACK, seq, OMNIA_EVT_SYS_INFO, &info, sizeof(info));
 }
 
-static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
+static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, uint32_t now_ms)
 {
     omnia_err_code_t res = OMNIA_STATUS_OK;
     const uint16_t   len = hdr->payload_len;
@@ -163,7 +215,7 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
 
     if (want_ack && hdr->cmd != OMNIA_CMD_GET_SYS_INFO) {
         uint8_t prev_res = 0U;
-        if (dedup_lookup(hdr->seq, hdr->cmd, &prev_res)) {
+        if (dedup_lookup(hdr->seq, hdr->cmd, pay, len, now_ms, &prev_res)) {
             send_ack(hdr->seq, hdr->cmd, (omnia_err_code_t)prev_res);  /* Повтор: отвечаем кэшированным результатом */
             return;
         }
@@ -411,7 +463,7 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
     }
 
     if (want_ack) {
-        dedup_store(hdr->seq, hdr->cmd, (uint8_t)res);
+        dedup_store(hdr->seq, hdr->cmd, pay, len, (uint8_t)res, now_ms);
         send_ack(hdr->seq, hdr->cmd, res);
     }
 }
@@ -422,6 +474,9 @@ void omnia_uart_link_init(omnia_dsp_ctx_t *dsp_ctx)
     dma_init_type  dma_cfg;
 
     g_dsp = dsp_ctx;
+    g_uart_last_frame_ms = 0U;
+    g_uart_have_frame = false;
+    g_uart_watchdog_tripped = false;
     omnia_proto_parser_init(&g_parser);
 
     crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
@@ -487,7 +542,10 @@ void omnia_uart_link_poll(uint32_t now_ms)
         g_uart_rx_rd_idx = (uint16_t)((g_uart_rx_rd_idx + 1U) % UART_RX_DMA_RING_SIZE);
         if (omnia_proto_parser_feed(&g_parser, b)) {
             omnia_hw_led_toggle();
-            dispatch_rx_frame(&g_parser.hdr, g_parser.payload);
+            g_uart_last_frame_ms = now_ms;
+            g_uart_have_frame = true;
+            g_uart_watchdog_tripped = false;
+            dispatch_rx_frame(&g_parser.hdr, g_parser.payload, now_ms);
         }
     }
 
@@ -508,5 +566,11 @@ void omnia_uart_link_poll(uint32_t now_ms)
     if ((now_ms - g_last_hb_ms) >= 1000U) {
         g_last_hb_ms = now_ms;
         omnia_uart_send_status_now();
+    }
+
+    /* UART Watchdog: молчание ESP32 дольше таймаута -> аварийный мут аудио-тракта. */
+    if (g_uart_have_frame && !g_uart_watchdog_tripped &&
+        (now_ms - g_uart_last_frame_ms) >= OMNIA_UART_WATCHDOG_TIMEOUT_MS) {
+        uart_watchdog_trip();
     }
 }
