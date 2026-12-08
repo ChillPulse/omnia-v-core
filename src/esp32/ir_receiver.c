@@ -99,12 +99,8 @@ static bool ir_on_done(rmt_channel_handle_t chan, const rmt_rx_done_event_data_t
 static void ir_task(void *arg)
 {
     (void)arg;
-    /* RMT glitch filter считается по исходной частоте RMT (APB ~80 МГц), а не по
-     * разрешению канала: filter_reg = src_clk * min_ns / 1e9 должно быть <= 255
-     * (RMT_LL_MAX_FILTER_VALUE), иначе rmt_receive() падает с
-     * "signal_range_min_ns too big". 1000 нс -> 80 тиков, минимум NEC = 560 мкс. */
     const rmt_receive_config_t config = {
-        .signal_range_min_ns = 1000,
+        .signal_range_min_ns = 8000,
         .signal_range_max_ns = 12000000,
     };
     omnia_ir_pair_t pairs[80];
