@@ -19,8 +19,9 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
-#include "esp_netif.h"
+#include "esp_netif.h"      /* esp_netif_ip_info_t + IP_EVENT* */
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"  /* esp_netif_create_default_wifi_ap/sta */
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/timers.h"
