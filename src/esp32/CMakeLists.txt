@@ -43,5 +43,4 @@ set(OMNIA_ESP32_REQUIRES
     esp_timer
     nvs_flash
     esp_lcd
-    esp_http_server
 )
