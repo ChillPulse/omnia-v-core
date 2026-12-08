@@ -171,6 +171,9 @@ void omnia_uart_send_status_now(void)
     st.usb_trigger_en    = trig.enable_auto_switch;
     st.amp_pwr_enabled   = omnia_hw_is_amp_pwr_on() ? 1U : 0U;
     st.amp_mute_mode     = amp_cfg.mute_pin_mode;
+    /* Фактическое состояние выхода MCLK (а не последняя запрошенная команда):
+     * важно для тумблера MCLK (PA3) в Web-UI и на TFT. */
+    st.mclk_en           = omnia_i2s_is_mclk_enabled() ? 1U : 0U;
 
     send_frame(0U, g_tx_seq++, OMNIA_EVT_STATUS, &st, sizeof(st));
 }

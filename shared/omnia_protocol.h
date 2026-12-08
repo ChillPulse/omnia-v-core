@@ -355,6 +355,7 @@ typedef struct {
     uint8_t  mclk_enable;           /* 0 = 3-wire I2S (PCM5102 PLL), 1 = выдавать MCLK 256fs на PA3 */
 } omnia_mclk_cmd_t;
 
+
 /* 0x23: OMNIA_CMD_BT_CTRL — управление Bluetooth SJR-BTM334 / BT401 */
 typedef struct {
     uint8_t  action;                /* omnia_bt_action_t */
@@ -390,6 +391,10 @@ typedef struct {
     uint8_t  usb_trigger_en;        /* 1 = авто-триггер USB-DAC включён пользователем */
     uint8_t  amp_pwr_enabled;       /* 1 = силовое реле питания УМЗЧ (PB2) сейчас включено */
     uint8_t  amp_mute_mode;         /* Текущий сервисный режим пина PB4 (omnia_amp_mute_mode_t) */
+    /* Поле добавлено в 2.4.9 (payload 25 -> 26 байт). ESP32 проверяет длину
+     * явно: статус старой прошивки AT32 (25 байт) не отвергается, а mclk_en
+     * остаётся неизвестным (см. omnia_at32_status_len_is_compatible ниже). */
+    uint8_t  mclk_en;               /* 1 = MCLK 256fs реально выдаётся на PA3 (I2S2_MCK) */
 } omnia_at32_status_t;
 
 /* 0x86: EVT_BT_META — Метаданные трека AVRCP 1.6 и кодек Bluetooth */
@@ -445,6 +450,31 @@ typedef struct {
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(omnia_frame_hdr_t) == OMNIA_PROTO_HEADER_SIZE, "Header packing mismatch");
 #endif
+
+/* Длина EVT_STATUS на проводе. Статус 2.4.0..2.4.8 — 25 байт, с 2.4.9 — 26 байт
+ * (+mclk_en). ESP32 принимает оба варианта, чтобы прошивки AT32 и ESP32 можно
+ * было обновлять независимо. */
+#define OMNIA_AT32_STATUS_LEN_LEGACY    25U
+#define OMNIA_AT32_STATUS_LEN_MCLK      26U
+
+static inline bool omnia_at32_status_len_is_compatible(uint16_t payload_len)
+{
+    return payload_len == OMNIA_AT32_STATUS_LEN_LEGACY ||
+           payload_len == OMNIA_AT32_STATUS_LEN_MCLK;
+}
+
+/* Копирует статус с указанной на проводе длиной. Для старой прошивки AT32
+ * возвращает mclk_en = 0 и mclk_known = false: UI обязан показать «неизвестно»,
+ * а не «выключено». */
+static inline bool omnia_at32_status_from_wire(const void *payload, uint16_t payload_len,
+                                               omnia_at32_status_t *out, bool *mclk_known)
+{
+    if (!payload || !out || !omnia_at32_status_len_is_compatible(payload_len)) return false;
+    memset(out, 0, sizeof(*out));
+    memcpy(out, payload, payload_len);
+    if (mclk_known) *mclk_known = (payload_len >= OMNIA_AT32_STATUS_LEN_MCLK);
+    return true;
+}
 
 /* ========================================================================== *
  *  УПАКОВЩИК И ПОТОКОВЫЙ ПАРСЕР КАДРОВ (Header-Only, без аллокаций в куче)

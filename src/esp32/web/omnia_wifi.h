@@ -1,0 +1,79 @@
+/**
+ * @file    omnia_wifi.h
+ * @brief   Wi-Fi для OMNIA: AP для первого запуска, STA к домашнему роутеру,
+ *          автоматический откат в AP, хранение настроек в NVS.
+ *
+ *          Правило: устройство никогда не остаётся без точки доступа, если
+ *          STA не поднялся (роутер выключен, сменили пароль, переехали).
+ */
+
+#ifndef OMNIA_WIFI_H
+#define OMNIA_WIFI_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OMNIA_WIFI_SSID_MAX     32
+#define OMNIA_WIFI_PASS_MAX     64
+#define OMNIA_WIFI_AP_SSID      "OMNIA-SETUP"
+#define OMNIA_WIFI_AP_PASS_LEN  8       /* пароль AP = 8 символов из MAC */
+
+typedef enum {
+    OMNIA_WIFI_MODE_AP = 0,     /* только точка доступа */
+    OMNIA_WIFI_MODE_STA = 1,    /* только домашний роутер */
+    OMNIA_WIFI_MODE_APSTA = 2   /* и то, и другое (STA + AP одновременно) */
+} omnia_wifi_mode_t;
+
+typedef enum {
+    OMNIA_WIFI_STATE_AP = 0,        /* AP активен, STA не настроен/не пробовали */
+    OMNIA_WIFI_STATE_STA_CONNECTING,
+    OMNIA_WIFI_STATE_STA_CONNECTED,
+    OMNIA_WIFI_STATE_FALLBACK_AP    /* STA не удался -> AP как аварийный доступ */
+} omnia_wifi_state_t;
+
+typedef struct {
+    omnia_wifi_mode_t mode;
+    char    sta_ssid[OMNIA_WIFI_SSID_MAX + 1];
+    char    sta_pass[OMNIA_WIFI_PASS_MAX + 1];
+    bool    ap_always;              /* держать AP и при успешном STA */
+} omnia_wifi_cfg_t;
+
+typedef struct {
+    omnia_wifi_state_t state;
+    char     ap_ssid[OMNIA_WIFI_SSID_MAX + 1];
+    char     sta_ssid[OMNIA_WIFI_SSID_MAX + 1];
+    int8_t   rssi;                  /* 0, если STA не подключён */
+    uint8_t  sta_connected;
+    uint32_t fallback_count;        /* сколько раз откатывались в AP */
+} omnia_wifi_status_t;
+
+/* Инициализация esp_netif/esp_wifi и применение сохранённого конфига из NVS.
+ * Без сохранённого конфига поднимает AP «OMNIA-SETUP» с паролем из MAC. */
+esp_err_t omnia_wifi_start(void);
+
+/* Сохранить конфиг в NVS и применить «на горячую» (переподключение).
+ * При неудаче STA автоматически возвращается AP (state = FALLBACK_AP). */
+esp_err_t omnia_wifi_apply(const omnia_wifi_cfg_t *cfg, bool save_nvs);
+
+/* Стереть сохранённый конфиг и вернуться в AP (кнопка «Забыть сеть»). */
+esp_err_t omnia_wifi_forget(void);
+
+void omnia_wifi_get_status(omnia_wifi_status_t *out);
+void omnia_wifi_get_cfg(omnia_wifi_cfg_t *out);
+
+/* IP-адрес активного интерфейса (AP или STA) в виде строки; пусто, если нет. */
+void omnia_wifi_get_ip(char *out, size_t out_cap);
+
+/* Текущий пароль точки доступа (генерируется из MAC при первом запуске). */
+void omnia_wifi_get_ap_password(char *out, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OMNIA_WIFI_H */

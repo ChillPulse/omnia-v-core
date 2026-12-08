@@ -1,0 +1,530 @@
+/**
+ * @file    omnia_web.c
+ * @brief   HTTP-сервер и JSON-API управления OMNIA.
+ *
+ *          Решения (см. docs/WEB_UI_ARCHITECTURE_RU.md):
+ *           - состояние отдаём из последнего EVT_STATUS AT32, а не из своих
+ *             переменных: если AT32 молчит, UI видит online=false;
+ *           - любая изменяющая команда требует заголовок X-OMNIA: 1 (защита
+ *             от CSRF: сторонний сайт не сможет отправить такой запрос без
+ *             preflight, а мы CORS не разрешаем);
+ *           - коды ошибок AT32 транслируются в HTTP (409/422/501/504);
+ *           - /api/state — единственный опрашиваемый эндпоинт, 1 Гц.
+ */
+
+#include "omnia_web.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "omnia_esp32.h"
+#include "omnia_protocol.h"
+#include "omnia_tone.h"
+#include "omnia_web_api.h"
+#include "omnia_wifi.h"
+
+static const char *TAG = "omnia_web";
+
+/* Страница лежит рядом с исходниками и встраивается IDF-ом (EMBED_FILES):
+ * символ _binary_omnia_ui_html_start / _end. */
+extern const uint8_t omnia_ui_html_start[] asm("_binary_omnia_ui_html_start");
+extern const uint8_t omnia_ui_html_end[]   asm("_binary_omnia_ui_html_end");
+
+#define OMNIA_WEB_STATUS_MAX_AGE_MS  2500U   /* > 2 периодов статуса AT32 (1 Гц), */
+                                             /* docs: at32_age_ms > 2500 -> offline */
+#define OMNIA_WEB_CMD_TIMEOUT_MS     400U
+
+static httpd_handle_t s_server;
+
+/* ==========================================================================
+ *  Утилиты ответа
+ * ========================================================================== */
+
+static esp_err_t send_json(httpd_req_t *req, int http_status, const char *body)
+{
+    httpd_resp_set_status(req, http_status == 200 ? "200 OK"
+                           : http_status == 400 ? "400 Bad Request"
+                           : http_status == 409 ? "409 Conflict"
+                           : http_status == 422 ? "422 Unprocessable Entity"
+                           : http_status == 501 ? "501 Not Implemented"
+                           : http_status == 202 ? "202 Accepted"
+                           : http_status == 502 ? "502 Bad Gateway"
+                           : http_status == 504 ? "504 Gateway Timeout"
+                           : "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, body);
+}
+
+static esp_err_t send_err(httpd_req_t *req, omnia_web_err_t err)
+{
+    char buf[96];
+    snprintf(buf, sizeof(buf), "{\"ok\":false,\"error\":\"%s\"}", omnia_web_err_name(err));
+    return send_json(req, omnia_web_http_status(err), buf);
+}
+
+/* Чтение тела запроса в буфер (тело больше OMNIA_WEB_BODY_MAX отвергаем). */
+static int read_body(httpd_req_t *req, char *buf, size_t cap)
+{
+    if (req->content_len == 0 || req->content_len >= cap) {
+        return -1;
+    }
+    size_t received = 0;
+    while (received < req->content_len) {
+        const int r = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (r <= 0) {
+            return -1;
+        }
+        received += (size_t)r;
+    }
+    buf[received] = '\0';
+    return (int)received;
+}
+
+/* Изменяющие запросы: только POST + заголовок X-OMNIA: 1. */
+static bool check_csrf(httpd_req_t *req)
+{
+    char hdr[8] = {0};
+    if (httpd_req_get_hdr_value_str(req, OMNIA_WEB_CSRF_HEADER, hdr, sizeof(hdr)) != ESP_OK) {
+        return false;
+    }
+    return strcmp(hdr, OMNIA_WEB_CSRF_VALUE) == 0;
+}
+
+/* ==========================================================================
+ *  Сборка состояния
+ * ========================================================================== */
+
+/* Экранирование строки для JSON (SSID может содержать кавычки/юникод). */
+static void json_escape(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; in[i] != '\0' && o + 1U < cap; ++i) {
+        const unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            if (o + 2U >= cap) break;
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20U) {
+            if (o + 6U >= cap) break;
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
+static const char *wifi_state_name(omnia_wifi_state_t st)
+{
+    switch (st) {
+    case OMNIA_WIFI_STATE_STA_CONNECTED:  return "sta";
+    case OMNIA_WIFI_STATE_STA_CONNECTING: return "connecting";
+    case OMNIA_WIFI_STATE_FALLBACK_AP:    return "fallback_ap";
+    case OMNIA_WIFI_STATE_AP:
+    default:                              return "ap";
+    }
+}
+
+static esp_err_t build_state_json(char *out, size_t cap)
+{
+    omnia_at32_status_t st;
+    /* Истина — свежий EVT_STATUS AT32. Устаревший статус не выдаём за текущий:
+     * UI должен показать «связь с AT32 потеряна», а не замороженную картинку. */
+    const bool fresh = omnia_at32_get_recent_status(&st, OMNIA_WEB_STATUS_MAX_AGE_MS);
+    const bool mclk_known = omnia_at32_status_mclk_known();
+
+    omnia_wifi_status_t wifi;
+    omnia_wifi_get_status(&wifi);
+    char ap_ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
+    char sta_ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
+    char ip[24];
+    json_escape(wifi.ap_ssid, ap_ssid, sizeof(ap_ssid));
+    json_escape(wifi.sta_ssid, sta_ssid, sizeof(sta_ssid));
+    omnia_wifi_get_ip(ip, sizeof(ip));
+
+    const char *wifi_state = wifi_state_name(wifi.state);
+    int n;
+    if (fresh) {
+        n = snprintf(out, cap,
+            "{\"ok\":true,\"online\":true,"
+            "\"fs_hz\":%lu,\"muted\":%s,\"vol_db\":%.1f,"
+            "\"source\":\"%s\",\"source_id\":%u,"
+            "\"bit_perfect\":%s,\"vbus\":%s,\"usb_port\":%u,"
+            "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
+            "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
+            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
+            "\"mclk\":{\"known\":%s,\"on\":%s},"
+            "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
+            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s}}",
+            (unsigned long)st.sample_rate_hz,
+            st.muted ? "true" : "false",
+            (double)st.current_vol_db,
+            omnia_web_source_name((omnia_i2s_source_t)st.active_i2s_src),
+            (unsigned)st.active_i2s_src,
+            st.bit_perfect_mode ? "true" : "false",
+            st.usb_vbus_detected ? "true" : "false",
+            (unsigned)st.usb_active_port,
+            st.dc_fault_tripped ? "true" : "false",
+            (unsigned)st.clip_events,
+            (unsigned)st.cpu_load_percent,
+            st.amp_pwr_enabled ? "true" : "false",
+            (unsigned)st.amp_mute_mode,
+            omnia_tone_is_running() ? "true" : "false",
+            (unsigned long)omnia_tone_remaining_s(),
+            mclk_known ? "true" : "false",
+            st.mclk_en ? "true" : "false",
+            wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
+            wifi.sta_connected ? "true" : "false");
+    } else {
+        n = snprintf(out, cap,
+            "{\"ok\":true,\"online\":false,"
+            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
+            "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
+            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s}}",
+            omnia_tone_is_running() ? "true" : "false",
+            (unsigned long)omnia_tone_remaining_s(),
+            wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
+            wifi.sta_connected ? "true" : "false");
+    }
+    return (n > 0 && (size_t)n < cap) ? ESP_OK : ESP_FAIL;
+}
+
+/* ==========================================================================
+ *  Обработчики
+ * ========================================================================== */
+
+static esp_err_t h_index(httpd_req_t *req)
+{
+    const size_t len = (size_t)(omnia_ui_html_end - omnia_ui_html_start);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    return httpd_resp_send(req, (const char *)omnia_ui_html_start, (ssize_t)len);
+}
+
+static esp_err_t h_state(httpd_req_t *req)
+{
+    char buf[1024];
+    if (build_state_json(buf, sizeof(buf)) != ESP_OK) {
+        return send_err(req, OMNIA_WEB_ERR_AT32);
+    }
+    return send_json(req, 200, buf);
+}
+
+static esp_err_t h_info(httpd_req_t *req)
+{
+    omnia_sys_info_t info;
+    const esp_err_t err = omnia_at32_query_sys_info(&info, OMNIA_WEB_CMD_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    char buf[256];
+    const int n = snprintf(buf, sizeof(buf),
+        "{\"ok\":true,\"fw_major\":%u,\"fw_minor\":%u,\"fw_patch\":%u,"
+        "\"sysclk_hz\":%u,\"flash_bytes\":%lu,"
+        "\"sram_kb\":%u,\"flash_present\":%s}",
+        (unsigned)info.fw_major, (unsigned)info.fw_minor,
+        (unsigned)info.fw_patch, (unsigned)info.sysclk_hz,
+        (unsigned long)info.ext_flash_bytes, (unsigned)info.sram_size_kb,
+        info.ext_flash_present ? "true" : "false");
+    return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
+}
+
+static esp_err_t post_cmd(httpd_req_t *req, uint8_t cmd,
+                          const void *payload, size_t len)
+{
+    /* WP: команды AT32 меняют тракт — без CSRF-заголовка не принимаем. */
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    const esp_err_t err = omnia_at32_send_cmd_sync(cmd, payload, (uint16_t)len,
+                                                   OMNIA_WEB_CMD_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+static esp_err_t h_volume(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    omnia_cmd_volume_t v;
+    if (n < 0 || !omnia_web_parse_volume(body, (size_t)n, &v)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    return post_cmd(req, OMNIA_CMD_SET_VOLUME, &v, sizeof(v));
+}
+
+static esp_err_t h_mute(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on = false;
+    omnia_cmd_mute_t m;
+    if (n < 0 || !omnia_web_parse_mute(body, (size_t)n, &on, &m)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    return post_cmd(req, on ? OMNIA_CMD_MUTE : OMNIA_CMD_UNMUTE, &m, sizeof(m));
+}
+
+static esp_err_t h_fs(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    omnia_cmd_set_fs_t f;
+    if (n < 0 || !omnia_web_parse_fs(body, (size_t)n, &f)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    return post_cmd(req, OMNIA_CMD_SET_FS, &f, sizeof(f));
+}
+
+static esp_err_t h_source(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    omnia_cmd_source_t s;
+    if (n < 0 || !omnia_web_parse_source(body, (size_t)n, &s)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    /* BT и USB-DAC в этой сборке выключены: UI их не показывает, но старый
+     * клиент может прислать — честно отвечаем 501. */
+    if ((s.source == (uint8_t)OMNIA_SRC_BT_I2S3_ASRC && !OMNIA_UI_ENABLE_BT) ||
+        (s.source == (uint8_t)OMNIA_SRC_USB_DAC_UAC1 && !OMNIA_UI_ENABLE_USB_DAC)) {
+        return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
+    }
+    return post_cmd(req, OMNIA_CMD_SET_I2S_SOURCE, &s, sizeof(s));
+}
+
+typedef struct {
+    float   hz;
+    float   dbfs;
+    uint8_t seconds;
+} tone_start_arg_t;
+
+/* Запуск тона вне httpd-задачи; результат пишем в лог (UI увидит факт по
+ * /api/state: tone.active появится только после успешного старта). */
+static void tone_start_task(void *pv)
+{
+    const tone_start_arg_t *a = (const tone_start_arg_t *)pv;
+    const omnia_tone_err_t err = omnia_tone_start(a->hz, a->dbfs, a->seconds);
+    if (err != OMNIA_TONE_OK) {
+        ESP_LOGW(TAG, "Тон не запущен: %s", omnia_tone_err_name(err));
+    }
+    vTaskDelete(NULL);
+}
+
+static esp_err_t h_tone(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    if (n < 0) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    bool on = false;
+    if (!omnia_web_json_bool(body, (size_t)n, "on", &on)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+
+    if (!on) {
+        const esp_err_t err = omnia_tone_stop();
+        if (err != ESP_OK) {
+            return send_err(req, omnia_web_err_from_esp(err));
+        }
+        return send_json(req, 200, "{\"ok\":true}");
+    }
+
+    float hz = OMNIA_TONE_DEFAULT_HZ;
+    float dbfs = OMNIA_TONE_DEFAULT_DBFS;
+    float seconds = 10.0f;
+    (void)omnia_web_json_number(body, (size_t)n, "hz", &hz);
+    (void)omnia_web_json_number(body, (size_t)n, "dbfs", &dbfs);
+    (void)omnia_web_json_number(body, (size_t)n, "seconds", &seconds);
+    if (!(seconds >= 1.0f && seconds <= 30.0f)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+
+    if (!(hz >= 20.0f && hz <= 20000.0f) ||
+        !(dbfs >= OMNIA_WEB_TONE_MIN_DBFS && dbfs <= OMNIA_WEB_TONE_MAX_DBFS)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+
+    /* Захват делает omnia_tone_start() атомарно; здесь только предварительная
+     * проверка, чтобы ответить 409 не создавая задачу. */
+    if (omnia_tone_is_running()) {
+        return send_err(req, OMNIA_WEB_ERR_NOT_MUTED);
+    }
+
+    /* Старт — это ~5 команд AT32 (до ~0,5 с), а httpd однопоточный: уводим в
+     * задачу, иначе UI залипнет. Ошибки старта уйдут в лог, а UI увидит
+     * отсутствие tone.active в /api/state. */
+    static tone_start_arg_t arg;
+    arg.hz = hz;
+    arg.dbfs = dbfs;
+    arg.seconds = (uint8_t)seconds;
+    if (xTaskCreate(tone_start_task, "omnia_tone_start", 4096, &arg, 4, NULL) != pdPASS) {
+        return send_err(req, OMNIA_WEB_ERR_AT32);
+    }
+    return send_json(req, 202, "{\"ok\":true,\"starting\":true}");
+}
+
+static esp_err_t h_mclk(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on = false;
+    if (n < 0 || !omnia_web_parse_mclk(body, (size_t)n, &on)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    if (!omnia_at32_status_mclk_known()) {
+        /* Старый AT32 не присылает mclk_en — управлять вслепую нельзя. */
+        return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
+    }
+    const esp_err_t err = omnia_at32_set_mclk(on);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+static esp_err_t h_wifi_get(httpd_req_t *req)
+{
+    omnia_wifi_status_t wifi;
+    omnia_wifi_get_status(&wifi);
+    char ap[OMNIA_WIFI_SSID_MAX * 2 + 8];
+    char sta[OMNIA_WIFI_SSID_MAX * 2 + 8];
+    char ip[24];
+    char ap_pass[OMNIA_WIFI_AP_PASS_LEN + 1];
+    json_escape(wifi.ap_ssid, ap, sizeof(ap));
+    json_escape(wifi.sta_ssid, sta, sizeof(sta));
+    omnia_wifi_get_ip(ip, sizeof(ip));
+    omnia_wifi_get_ap_password(ap_pass, sizeof(ap_pass));
+
+    char buf[384];
+    const int n = snprintf(buf, sizeof(buf),
+        "{\"ok\":true,\"state\":\"%s\",\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
+        "\"sta_ssid\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
+        "\"fallback_count\":%lu}",
+        wifi.state == OMNIA_WIFI_STATE_STA_CONNECTED ? "sta"
+            : wifi.state == OMNIA_WIFI_STATE_STA_CONNECTING ? "connecting"
+            : wifi.state == OMNIA_WIFI_STATE_FALLBACK_AP ? "fallback_ap" : "ap",
+        ap, ap_pass, sta, (int)wifi.rssi, ip,
+        wifi.sta_connected ? "true" : "false",
+        (unsigned long)wifi.fallback_count);
+    return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
+}
+
+static esp_err_t h_wifi_set(httpd_req_t *req)
+{
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    if (n < 0 || !omnia_web_json_valid(body, (size_t)n)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    omnia_wifi_cfg_t cfg;
+    omnia_wifi_get_cfg(&cfg);
+
+    char ssid[OMNIA_WIFI_SSID_MAX + 1];
+    char pass[OMNIA_WIFI_PASS_MAX + 1];
+    if (omnia_web_json_string(body, (size_t)n, "ssid", ssid, sizeof(ssid))) {
+        strncpy(cfg.sta_ssid, ssid, sizeof(cfg.sta_ssid) - 1U);
+        cfg.sta_ssid[sizeof(cfg.sta_ssid) - 1U] = '\0';
+        if (omnia_web_json_string(body, (size_t)n, "pass", pass, sizeof(pass))) {
+            strncpy(cfg.sta_pass, pass, sizeof(cfg.sta_pass) - 1U);
+            cfg.sta_pass[sizeof(cfg.sta_pass) - 1U] = '\0';
+        }
+        cfg.mode = strlen(cfg.sta_ssid) > 0 ? OMNIA_WIFI_MODE_STA : OMNIA_WIFI_MODE_AP;
+    }
+    bool ap_always = false;
+    if (omnia_web_json_bool(body, (size_t)n, "ap_always", &ap_always)) {
+        cfg.ap_always = ap_always;
+    }
+    if (omnia_wifi_apply(&cfg, true) != ESP_OK) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+static esp_err_t h_wifi_forget(httpd_req_t *req)
+{
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    omnia_wifi_forget();
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+/* ==========================================================================
+ *  Регистрация
+ * ========================================================================== */
+
+esp_err_t omnia_web_start(void)
+{
+    if (s_server) {
+        return ESP_OK;
+    }
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port      = 80;
+    config.lru_purge_enable = true;   /* один телефон + ноутбук: старые сокеты чистим */
+    config.stack_size       = 8192;   /* JSON + TLS-free, но с запасом на snprintf */
+    config.max_open_sockets  = 4;
+    config.recv_wait_timeout = 5;
+    config.send_wait_timeout = 5;
+    config.uri_match_fn     = httpd_uri_match_wildcard;
+
+    const esp_err_t err = httpd_start(&s_server, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    static const httpd_uri_t routes[] = {
+        { .uri = "/",             .method = HTTP_GET,  .handler = h_index,      .user_ctx = NULL },
+        { .uri = "/api/state",    .method = HTTP_GET,  .handler = h_state,      .user_ctx = NULL },
+        { .uri = "/api/info",     .method = HTTP_GET,  .handler = h_info,       .user_ctx = NULL },
+        { .uri = "/api/wifi",     .method = HTTP_GET,  .handler = h_wifi_get,   .user_ctx = NULL },
+        { .uri = "/api/wifi",     .method = HTTP_POST, .handler = h_wifi_set,   .user_ctx = NULL },
+        { .uri = "/api/wifi/forget", .method = HTTP_POST, .handler = h_wifi_forget, .user_ctx = NULL },
+        { .uri = "/api/volume",   .method = HTTP_POST, .handler = h_volume,     .user_ctx = NULL },
+        { .uri = "/api/mute",     .method = HTTP_POST, .handler = h_mute,       .user_ctx = NULL },
+        { .uri = "/api/fs",       .method = HTTP_POST, .handler = h_fs,         .user_ctx = NULL },
+        { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
+        { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
+        { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
+        const esp_err_t r = httpd_register_uri_handler(s_server, &routes[i]);
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "route %s: %s", routes[i].uri, esp_err_to_name(r));
+        }
+    }
+
+    omnia_wifi_status_t wifi;
+    omnia_wifi_get_status(&wifi);
+    char ip[24];
+    omnia_wifi_get_ip(ip, sizeof(ip));
+    ESP_LOGI(TAG, "Web-UI: http://%s/ (Wi-Fi: %s)", ip[0] ? ip : "192.168.4.1",
+             wifi.ap_ssid);
+    return ESP_OK;
+}
+
+void omnia_web_stop(void)
+{
+    if (s_server) {
+        httpd_stop(s_server);
+        s_server = NULL;
+    }
+}

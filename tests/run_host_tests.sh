@@ -68,6 +68,15 @@ gcc -O2 -Wall -Wextra -Werror -Isrc/esp32/include \
   tests/test_ir_nec.c src/esp32/ir_nec.c -o /tmp/omnia-test-ir
 /tmp/omnia-test-ir
 
+echo "== Host: Web-API (JSON/валидация/коды ошибок) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web -Ishared \
+  tests/test_web_api.c src/esp32/web/omnia_web_api.c -lm -o /tmp/omnia-test-web-api
+/tmp/omnia-test-web-api
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web -Ishared tests/test_web_api.c src/esp32/web/omnia_web_api.c -lm \
+  -o /tmp/omnia-test-web-api-san
+/tmp/omnia-test-web-api-san
+
 echo "== Host: storage disabled =="
 gcc -O2 -Wall -Wextra -Werror -Itests/stubs -Ishared \
   tests/test_storage_disabled.c src/at32/spi_flash_sfdp.c -o /tmp/omnia-test-storage
