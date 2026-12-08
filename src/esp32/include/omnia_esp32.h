@@ -17,16 +17,6 @@
 extern "C" {
 #endif
 
-/* Возможности этой сборки: выключенные входы не показываются в UI вовсе.
- * Держим флаги на стороне ESP32 (UI живёт здесь), а не в AT32-заголовке.
- * При включении модуля Bluetooth / USB-DAC поменять здесь — UI подхватит сам. */
-#ifndef OMNIA_UI_ENABLE_BT
-#define OMNIA_UI_ENABLE_BT       0   /* BTM334/BT401 ещё не идентифицирован */
-#endif
-#ifndef OMNIA_UI_ENABLE_USB_DAC
-#define OMNIA_UI_ENABLE_USB_DAC  0   /* UAC1 не проверен на клоках/USB */
-#endif
-
 /* Жёстко закреплённые пулы памяти без динамической фрагментации (ТЗ v2.0 Раздел 6.1) */
 #define OMNIA_COMPRESSED_RING_BYTES     (1536U * 1024U) /* 1.5 МБ Octal PSRAM под сжатый поток */
 #define OMNIA_PCM_RING_BYTES            (2560U * 1024U) /* 2.5 МБ Octal PSRAM под 32-bit PCM */
@@ -64,14 +54,7 @@ esp_err_t omnia_at32_set_amp_ctrl_cfg(const omnia_amp_ctrl_cfg_t *cfg, bool save
 void      omnia_at32_get_amp_ctrl_cfg(omnia_amp_ctrl_cfg_t *out_cfg);
 esp_err_t omnia_at32_sync_amp_ctrl_to_at32(void);
 esp_err_t omnia_at32_send_bt_ctrl(omnia_bt_action_t action, uint8_t param);
-/* Управление выходом MCLK 256*Fs на PA3 (OMNIA_CMD_MCLK_CFG).
- * AT32 принимает команду только при MUTE в тракте (иначе ERR_NOT_MUTED),
- * перестройка I2S2 останавливает поток — UI должен предупредить пользователя. */
-esp_err_t omnia_at32_set_mclk(bool enable);
 void      omnia_at32_get_latest_status(omnia_at32_status_t *out_status);
-/* true, если прошивка AT32 >= 2.4.9 и присылает поле mclk_en в статусе.
- * При false UI обязан показывать состояние MCLK как «неизвестно». */
-bool      omnia_at32_status_mclk_known(void);
 bool      omnia_at32_get_recent_status(omnia_at32_status_t *out_status, uint32_t max_age_ms);
 esp_err_t omnia_bench_console_init(void);
 esp_err_t omnia_ir_receiver_init(void);

@@ -13,7 +13,6 @@
 #include "freertos/task.h"
 #include "omnia_esp32.h"
 #include "lcd_st7789.h"
-#include "omnia_tone.h"
 
 static const char *TAG = "omnia_main";
 
@@ -134,18 +133,7 @@ void app_main(void)
 
     /* Главный цикл супервизора Core 0 */
     while (1) {
-        /* Тон: таймаут, keepalive PING и аварийное глушение. Опрос частый —
-         * задача лёгкая (без UART-обменов, пока тон не активен). */
-        omnia_tone_poll();
-        vTaskDelay(pdMS_TO_TICKS(100));
-
-        /* Лог и экран — раз в 5 с, чтобы не забивать UART0 и не гонять кадр LCD. */
-        static uint32_t slow_ticks = 0U;
-        if (++slow_ticks < 50U) {
-            continue;
-        }
-        slow_ticks = 0U;
-
+        vTaskDelay(pdMS_TO_TICKS(5000));
         omnia_at32_status_t st;
         omnia_at32_get_latest_status(&st);
         if (st.sample_rate_hz > 0U) {
