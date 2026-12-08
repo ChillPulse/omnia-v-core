@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "omnia_esp32.h"
+#include "lcd_st7789.h"
 
 static const char *TAG = "omnia_main";
 
@@ -120,6 +121,15 @@ void app_main(void)
     ret = omnia_bench_console_init();
     if (ret != ESP_OK) ESP_LOGW(TAG, "Стендовая консоль недоступна: %s", esp_err_to_name(ret));
 
+    /* Инициализация TFT-экрана ST7789 (8080-шина) */
+    ret = omnia_lcd_init();
+    if (ret == ESP_OK) {
+        omnia_lcd_show_test_pattern();
+        ESP_LOGI(TAG, "TFT-экран ST7789 запущен");
+    } else {
+        ESP_LOGW(TAG, "TFT-экран ST7789 недоступен: %s", esp_err_to_name(ret));
+    }
+
     /* Главный цикл супервизора Core 0 */
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -132,6 +142,9 @@ void app_main(void)
                      st.bit_perfect_mode,
                      st.cpu_load_percent,
                      st.clip_events);
+            if (ret == ESP_OK) {
+                omnia_lcd_update_status(st.sample_rate_hz, st.current_vol_db);
+            }
         }
     }
 }
