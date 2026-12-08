@@ -266,10 +266,6 @@ esp_err_t omnia_lcd_init(void)
     /* 5. Конфигурация IO панели (cs_gpio_num = -1, CS управляется через PCF8574T P1) */
     esp_lcd_panel_io_i80_config_t io_config = {
         .cs_gpio_num = -1,
-        .dc_gpio_num = OMNIA_ESP_LCD_DC_GPIO,
-        .spi_mode = 0,
-        .pclk_hz = 20 * 1000 * 1000,
-        .trans_queue_depth = 10,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
     };
