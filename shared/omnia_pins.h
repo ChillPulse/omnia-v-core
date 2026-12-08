@@ -75,3 +75,5 @@
 #define OMNIA_ESP_SD_SCK_GPIO           47      /* SCK  -> GPIO47 (был LCD D7, теперь D7 на GPIO16) */
 #define OMNIA_ESP_SD_CS_GPIO            17      /* CS   -> GPIO17 (был LCD_CS, теперь на PCF P1) */
 
+#endif /* OMNIA_PINS_H */
+
