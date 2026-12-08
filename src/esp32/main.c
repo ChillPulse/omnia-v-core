@@ -14,8 +14,6 @@
 #include "omnia_esp32.h"
 #include "lcd_st7789.h"
 #include "omnia_tone.h"
-#include "omnia_web.h"
-#include "omnia_wifi.h"
 
 static const char *TAG = "omnia_main";
 
@@ -123,17 +121,6 @@ void app_main(void)
     /* Временная консоль для безопасной стендовой диагностики, без УМЗЧ. */
     ret = omnia_bench_console_init();
     if (ret != ESP_OK) ESP_LOGW(TAG, "Стендовая консоль недоступна: %s", esp_err_to_name(ret));
-
-    /* Wi-Fi + Web-UI: управление с телефона/ПК без кнопок и энкодера.
-     * Порядок важен: сначала сеть (AP или STA), затем сервер — иначе /api/state
-     * не узнает IP, а в AP-режиме пользователь не найдёт страницу. */
-    ret = omnia_wifi_start();
-    if (ret == ESP_OK) {
-        ret = omnia_web_start();
-        if (ret != ESP_OK) ESP_LOGW(TAG, "Web-UI не запущен: %s", esp_err_to_name(ret));
-    } else {
-        ESP_LOGW(TAG, "Wi-Fi не запущен: %s", esp_err_to_name(ret));
-    }
 
     /* Дисплей ST7789 (8080-8P) + PCF8574T. Без расширителя экран не сбросить:
      * ошибка не фатальна — прошивка продолжает работу без LCD, доступна консоль и UART-мост. */
