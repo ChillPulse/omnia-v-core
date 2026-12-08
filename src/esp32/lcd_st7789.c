@@ -10,8 +10,10 @@
 #include "omnia_pins.h"
 
 #include <string.h>
+#include <inttypes.h>
 #include "esp_log.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -145,8 +147,10 @@ static void lcd_fill_rect(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16
 {
     if (x0 > x1) { int16_t t = x0; x0 = x1; x1 = t; }
     if (y0 > y1) { int16_t t = y0; y0 = y1; y1 = t; }
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-    if (x1 > LCD_H_RES) x1 = LCD_H_RES; if (y1 > LCD_V_RES) y1 = LCD_V_RES;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > LCD_H_RES) x1 = LCD_H_RES;
+    if (y1 > LCD_V_RES) y1 = LCD_V_RES;
 
     int w = x1 - x0;
     if (w <= 0) return;
@@ -193,7 +197,7 @@ static void lcd_draw_status(void)
 {
     char buf[32];
 
-    snprintf(buf, sizeof(buf), "Fs=%u Hz", s_fs_hz);
+    snprintf(buf, sizeof(buf), "Fs=%" PRIu32 " Hz", s_fs_hz);
     lcd_draw_text(10, 80, buf, COLOR_GREEN);
 
     snprintf(buf, sizeof(buf), "Vol=%.1f dB", s_vol_db);
@@ -253,14 +257,14 @@ esp_err_t omnia_lcd_init(void)
             OMNIA_ESP_LCD_D7_GPIO,
         },
         .bus_width = 8,
-        .max_transfer_sz = LCD_H_RES * LCD_BPP / 8,
+        .max_transfer_bytes = LCD_H_RES * LCD_BPP / 8,
         .psram_trans_align = 64,
         .sram_trans_align = 4,
     };
     ESP_ERROR_CHECK(esp_lcd_new_i80_bus(&i80_config, &i80_bus));
 
     /* 5. Конфигурация IO панели (cs_gpio_num = -1, CS управляется через PCF8574T P1) */
-    esp_lcd_panel_io_spi_config_t io_config = {
+    esp_lcd_panel_io_i80_config_t io_config = {
         .cs_gpio_num = -1,
         .dc_gpio_num = OMNIA_ESP_LCD_DC_GPIO,
         .spi_mode = 0,
@@ -274,7 +278,7 @@ esp_err_t omnia_lcd_init(void)
     /* 5. Конфигурация панели ST7789 (reset_gpio_num = -1, сброс уже сделан через PCF) */
     esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = -1,
-        .color_space = ESP_LCD_COLOR_SPACE_RGB565,
+        .color_space = ESP_LCD_COLOR_SPACE_RGB,
         .bits_per_pixel = LCD_BPP,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(s_io_handle, &panel_config, &s_panel_handle));
