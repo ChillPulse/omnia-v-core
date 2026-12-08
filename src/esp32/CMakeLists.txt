@@ -1,0 +1,43 @@
+# ============================================================================
+#  OMNIA v-core — компонент ESP32-S3 (ESP-IDF v5.3 / v5.4)
+#
+#  ВАЖНО: этот файл лежит внутри src/esp32/, но это НЕ отдельный IDF-компонент.
+#  Компонент — каталог src/ (см. src/CMakeLists.txt), он собирает все *.c из
+#  src/esp32/. Если объявить здесь idf_component_register(), IDF получит два
+#  компонента с одинаковым именем "esp32" и их цели/файлы будут конфликтовать.
+#  Поэтому регистрация компонента выполняется только в src/CMakeLists.txt,
+#  а этот файл подключается оттуда через include() и держит список виджетов
+#  и зависимостей в одном месте.
+#
+#  Отдельная папка main/ не создаётся намеренно: PlatformIO ESP-IDF-скрипт
+#  сам генерирует проектный main-компонент, и второй app_main() не нужен.
+# ============================================================================
+
+# Исходники компонента относительно src/
+set(OMNIA_ESP32_SOURCES
+    esp32/main.c
+    esp32/audio_i2s_slave.c
+    esp32/at32_bridge.c
+    esp32/bench_command.c
+    esp32/bench_console.c
+    esp32/ir_nec.c
+    esp32/ir_receiver.c
+    esp32/lcd_st7789.c
+    esp32/rgb_lubdub.c
+)
+
+# Публичные заголовки компонента
+set(OMNIA_ESP32_INCLUDE_DIRS
+    esp32/include
+    ../shared
+)
+
+# Зависимости: esp_lcd уже содержит драйвер ST7789 (esp_lcd_panel_vendor.h),
+# отдельный компонент esp_lcd_st7789 не существует. LEDC/GPIO/I2C приходят
+# транзитивно через esp_lcd и driver; дополнительно ничего не требуется.
+set(OMNIA_ESP32_REQUIRES
+    driver
+    esp_timer
+    nvs_flash
+    esp_lcd
+)

@@ -7,6 +7,7 @@
 #include "omnia_at32.h"
 #include "omnia_control_policy.h"
 #include "omnia_dsp_validation.h"
+#include "omnia_fw_version.h"
 #include <string.h>
 
 #define UART_RX_DMA_RING_SIZE   1024U
@@ -21,8 +22,96 @@ static uint32_t             g_last_meter_ms  = 0U;
 static uint32_t             g_last_rx_byte_ms = 0U;
 static bool                 g_have_rx_byte = false;
 
+/* UART Watchdog: если от ESP32 не приходят кадры дольше таймаута — аварийный мут
+ * аудио-тракта (DSP mute + PB0/XSMT=LOW + реле линейного выхода + силовая реле УМЗЧ K2). */
+#define OMNIA_UART_WATCHDOG_TIMEOUT_MS 3000U
+static uint32_t             g_uart_last_frame_ms = 0U;
+static bool                 g_uart_have_frame = false;
+static bool                 g_uart_watchdog_tripped = false;
+
+/* Повторы команд с тем же SEQ не должны исполняться дважды (например, после потери
+ * ACK на линии и повторной отправки ESP). Запоминаем последние 8 ответов.
+ * GET_SYS_INFO исключён: он без побочных эффектов и повторяет себя сам. */
+#define OMNIA_DEDUP_SLOTS 8U
+
+/* Dedup-кэш: расширенный ключ (seq, cmd, CRC16 полезной нагрузки) с временем жизни слота,
+ * чтобы повторные команды после истечения TTL исполнялись, а не игнорировались без NRST. */
+#define OMNIA_DEDUP_TTL_MS 2000U
+static uint16_t             g_dedup_crc[OMNIA_DEDUP_SLOTS];
+static uint32_t             g_dedup_ms[OMNIA_DEDUP_SLOTS];
+
 static omnia_proto_parser_t g_parser;
 static omnia_dsp_ctx_t     *g_dsp            = NULL;
+
+static uint8_t g_dedup_seq[OMNIA_DEDUP_SLOTS];
+static uint8_t g_dedup_cmd[OMNIA_DEDUP_SLOTS];
+static uint8_t g_dedup_res[OMNIA_DEDUP_SLOTS];
+static uint8_t g_dedup_next      = 0U;
+static bool    g_dedup_full      = false;
+
+/* CRC-16/CCITT (0x1021) полезной нагрузки для ключа dedup. */
+static uint16_t dedup_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (uint8_t b = 0; b < 8; ++b) {
+            if (crc & 0x8000U) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+/* Аварийный мут аудио-тракта при срабатывании UART watchdog: глушим DSP, ЦАП (PB0),
+ * линейное реле (PB8) и силовую реле УМЗЧ K2 (PB2). */
+static void uart_watchdog_trip(void)
+{
+    if (g_uart_watchdog_tripped) {
+        return;
+    }
+    g_uart_watchdog_tripped = true;
+    if (g_dsp) {
+        omnia_dsp_set_mute(g_dsp, true, 25U);
+    }
+    omnia_hw_set_dac_xsmt(false);   /* PB0 = LOW -> PCM5102A XSMT mute */
+    omnia_hw_set_relay(false);      /* PB8 = LOW -> линейное реле K1 разомкнуто */
+    omnia_hw_set_amp_pwr(false);    /* PB2 = LOW -> силовая реле УМЗЧ K2 выключено */
+}
+
+static bool dedup_lookup(uint8_t seq, uint8_t cmd, const uint8_t *pay, size_t len,
+                         uint32_t now_ms, uint8_t *out_res)
+{
+    const uint8_t n = g_dedup_full ? OMNIA_DEDUP_SLOTS : g_dedup_next;
+    const uint16_t crc = dedup_crc16(pay, len);
+    for (uint8_t i = 0U; i < n; ++i) {
+        if (g_dedup_seq[i] == seq && g_dedup_cmd[i] == cmd && g_dedup_crc[i] == crc &&
+            (now_ms - g_dedup_ms[i]) < OMNIA_DEDUP_TTL_MS) {
+            if (out_res) {
+                *out_res = g_dedup_res[i];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dedup_store(uint8_t seq, uint8_t cmd, const uint8_t *pay, size_t len,
+                        uint8_t res, uint32_t now_ms)
+{
+    g_dedup_seq[g_dedup_next] = seq;
+    g_dedup_cmd[g_dedup_next] = cmd;
+    g_dedup_crc[g_dedup_next] = dedup_crc16(pay, len);
+    g_dedup_res[g_dedup_next] = res;
+    g_dedup_ms[g_dedup_next] = now_ms;
+    g_dedup_next = (uint8_t)((g_dedup_next + 1U) % OMNIA_DEDUP_SLOTS);
+    if (g_dedup_next == 0U) {
+        g_dedup_full = true;
+    }
+}
 
 static void uart1_write_blocking(const uint8_t *data, size_t len)
 {
@@ -76,7 +165,7 @@ void omnia_uart_send_status_now(void)
     st.cpu_load_percent  = omnia_i2s_get_cpu_load_pct();
     st.dc_fault_tripped  = g_dsp->dc_fault_tripped ? 1U : 0U;
     st.clip_events       = g_dsp->clip_events;
-    st.current_vol_db    = g_dsp->target_vol_db;
+    st.current_vol_db    = g_dsp->current_vol_db;  /* Сглаженное значение с панелью рампы */
     st.usb_streaming     = omnia_usb_dac_is_streaming() ? 1U : 0U;
     st.bt_codec_id       = omnia_bt_receiver_get_codec();
     st.usb_trigger_en    = trig.enable_auto_switch;
@@ -105,10 +194,12 @@ static void send_sys_info(uint8_t seq)
     const omnia_spi_flash_info_t *fl = omnia_ext_flash_get_info();
     omnia_sys_info_t info;
     memset(&info, 0, sizeof(info));
-    info.fw_major          = 2U;
-    info.fw_minor          = 2U;
-    info.fw_patch          = 0U;
-    info.ext_flash_present = (fl && fl->present) ? fl->bus_type : 0U;
+    info.fw_major          = (uint8_t)OMNIA_FW_MAJOR;
+    info.fw_minor          = (uint8_t)OMNIA_FW_MINOR;
+    info.fw_patch          = (uint8_t)OMNIA_FW_PATCH;
+    /* OMNIA_FW_GIT_DESCRIBE/OMNIA_FW_GIT_BUILD: git-derived диагностика (pio_fw_version.py),
+     * по проводу не уходит; wire format SYS_INFO не меняем. */
+    info.ext_flash_present = (fl && fl->present) ? 1U : 0U;  /* 0/1-флаг присутствия, не bus_type! */
     info.sram_size_kb      = omnia_get_sram_size_kb();
     info.sysclk_hz         = system_core_clock;
     info.ext_flash_jedec   = fl ? fl->jedec_id : 0U;
@@ -117,10 +208,19 @@ static void send_sys_info(uint8_t seq)
     send_frame(OMNIA_FLAG_IS_ACK, seq, OMNIA_EVT_SYS_INFO, &info, sizeof(info));
 }
 
-static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
+static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, uint32_t now_ms)
 {
     omnia_err_code_t res = OMNIA_STATUS_OK;
     const uint16_t   len = hdr->payload_len;
+    const bool want_ack = (OMNIA_GET_FLAGS(hdr->ver_flags) & OMNIA_FLAG_ACK_REQ) != 0U;
+
+    if (want_ack && hdr->cmd != OMNIA_CMD_GET_SYS_INFO) {
+        uint8_t prev_res = 0U;
+        if (dedup_lookup(hdr->seq, hdr->cmd, pay, len, now_ms, &prev_res)) {
+            send_ack(hdr->seq, hdr->cmd, (omnia_err_code_t)prev_res);  /* Повтор: отвечаем кэшированным результатом */
+            return;
+        }
+    }
 
     switch (hdr->cmd) {
     case OMNIA_CMD_MUTE: {
@@ -330,6 +430,27 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
         }
         break;
 
+    case OMNIA_CMD_RESET_DC_FAULT:
+        /* Сервисная команда: снять защёлкнутую защиту от постоянки и счётчик клипов.
+         * Громкость сама не поднимается: цели пересчитаются с текущим muted. */
+        if (len != 0U) {
+            res = OMNIA_STATUS_ERR_INVALID_ARG;
+        } else {
+            omnia_dsp_reset_dc_fault(g_dsp);
+        }
+        break;
+
+    case OMNIA_CMD_LOAD_FACTORY_AETHER:
+        if (omnia_dsp_validate_payload(hdr->cmd, pay, len)) {
+            const omnia_factory_aether_t *fa = (const omnia_factory_aether_t *)pay;
+            if (!omnia_dsp_load_aether_factory(g_dsp, fa->slot)) {
+                res = OMNIA_STATUS_ERR_INVALID_ARG;
+            }
+        } else {
+            res = OMNIA_STATUS_ERR_INVALID_ARG;
+        }
+        break;
+
     case OMNIA_CMD_GET_SYS_INFO:
         send_sys_info(hdr->seq);
         return;
@@ -342,7 +463,8 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay)
         break;
     }
 
-    if (OMNIA_GET_FLAGS(hdr->ver_flags) & OMNIA_FLAG_ACK_REQ) {
+    if (want_ack) {
+        dedup_store(hdr->seq, hdr->cmd, pay, len, (uint8_t)res, now_ms);
         send_ack(hdr->seq, hdr->cmd, res);
     }
 }
@@ -353,6 +475,9 @@ void omnia_uart_link_init(omnia_dsp_ctx_t *dsp_ctx)
     dma_init_type  dma_cfg;
 
     g_dsp = dsp_ctx;
+    g_uart_last_frame_ms = 0U;
+    g_uart_have_frame = false;
+    g_uart_watchdog_tripped = false;
     omnia_proto_parser_init(&g_parser);
 
     crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
@@ -418,7 +543,10 @@ void omnia_uart_link_poll(uint32_t now_ms)
         g_uart_rx_rd_idx = (uint16_t)((g_uart_rx_rd_idx + 1U) % UART_RX_DMA_RING_SIZE);
         if (omnia_proto_parser_feed(&g_parser, b)) {
             omnia_hw_led_toggle();
-            dispatch_rx_frame(&g_parser.hdr, g_parser.payload);
+            g_uart_last_frame_ms = now_ms;
+            g_uart_have_frame = true;
+            g_uart_watchdog_tripped = false;
+            dispatch_rx_frame(&g_parser.hdr, g_parser.payload, now_ms);
         }
     }
 
@@ -439,5 +567,11 @@ void omnia_uart_link_poll(uint32_t now_ms)
     if ((now_ms - g_last_hb_ms) >= 1000U) {
         g_last_hb_ms = now_ms;
         omnia_uart_send_status_now();
+    }
+
+    /* UART Watchdog: молчание ESP32 дольше таймаута -> аварийный мут аудио-тракта. */
+    if (g_uart_have_frame && !g_uart_watchdog_tripped &&
+        (now_ms - g_uart_last_frame_ms) >= OMNIA_UART_WATCHDOG_TIMEOUT_MS) {
+        uart_watchdog_trip();
     }
 }

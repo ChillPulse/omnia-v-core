@@ -17,7 +17,7 @@ omnia_bench_command_t omnia_bench_parse(const char *line)
             ++p;
             ++digits;
         }
-        if (*p == '\0' && digits > 0U && value >= 1U && value <= 10U) {
+        if (*p == '\0' && digits > 0U && value >= 1U && value <= 30U) {
             result.action = OMNIA_BENCH_TONE;
             result.seconds = value;
         }

@@ -36,26 +36,46 @@
 #define OMNIA_ESP_USB_DM_GPIO           19      /* USB D-; уже подключён к штатному USB-C YD */
 #define OMNIA_ESP_USB_DP_GPIO           20      /* USB D+; отдельный USB-A требует решения топологии */
 
-/* --- Экран TENSTAR 2.8" ST7789 (параллельная шина 8080 8-bit I80 LCD_CAM DMA) --- */
-#define OMNIA_ESP_LCD_D0_GPIO           9
-#define OMNIA_ESP_LCD_D1_GPIO           10
-#define OMNIA_ESP_LCD_D2_GPIO           11
-#define OMNIA_ESP_LCD_D3_GPIO           12
-#define OMNIA_ESP_LCD_D4_GPIO           13
-#define OMNIA_ESP_LCD_D5_GPIO           14
-#define OMNIA_ESP_LCD_D6_GPIO           21
-#define OMNIA_ESP_LCD_D7_GPIO           47
-#define OMNIA_ESP_LCD_WR_GPIO           38      /* Строб записи PCLK/WR (до 20 МГц DMA) */
-#define OMNIA_ESP_LCD_DC_GPIO           46      /* RS / Data-Command (strapping, только выход) */
-#define OMNIA_ESP_LCD_RST_GPIO          3       /* Аппаратный сброс дисплея */
-#define OMNIA_ESP_LCD_BL_GPIO           45      /* ШИМ подсветки: strapping GPIO45, до проверки платы не подключать */
-/* CS/RD и распиновку дисплея проверить на конкретной плате; пока не подключать. */
+/* --- Экран TENSTAR 2.8" ST7789 (параллельная шина 8080 8-bit I80 LCD_CAM DMA) --- *
+ * Быстрые линии — напрямую на GPIO:
+ *   D0..D7 = GPIO9..16 (непрерывный блок, максимальная частота LCD_CAM);
+ *   WR     = GPIO38 (строб PCLK, до 20 МГц); DC/RS = GPIO2.
+ * Медленные линии — через PCF8574T @ 0x27 по I2C (SDA=GPIO18, SCL=GPIO21):
+ *   P0 = LCD_RST (active low), P1 = LCD_CS (active low), P3 = LCD_BL (high = вкл).
+ * 16-контактный разъём 8080-8P: RD (#11) — на +3.3V, VCC (#15) = +3.3V, GND (#16).
+ *
+ * ВАЖНО (сверка с TI SN74LVC245A / datasheet модуля): модуль TENSTAR питается от 3.3 В,
+ * а GPIO ESP32-S3 после сброса — Hi-Z. Поэтому линии D0..D7/WR/DC/RD должны идти через
+ * буфер 74HC245 (VCC = 3.3 В, DIR = 3.3 В постоянной перемычкой, OE = GND), ESP — в сторону A.
+ * Транзистор подсветки на модуле уже есть, внешний ключ не нужен.
+ * PWM-диммирование: PCF8574T не умеет ШИМ — для регулировки яркости перевести LCD_BL
+ * на свободный GPIO (см. OMNIA_ESP_LCD_BL_PWM_GPIO) с LEDC.
+ */
+#define OMNIA_ESP_LCD_D0_GPIO           9       /* D0  -> GPIO9  */
+#define OMNIA_ESP_LCD_D1_GPIO           10      /* D1  -> GPIO10 */
+#define OMNIA_ESP_LCD_D2_GPIO           11      /* D2  -> GPIO11 */
+#define OMNIA_ESP_LCD_D3_GPIO           12      /* D3  -> GPIO12 */
+#define OMNIA_ESP_LCD_D4_GPIO           13      /* D4  -> GPIO13 */
+#define OMNIA_ESP_LCD_D5_GPIO           14      /* D5  -> GPIO14 */
+#define OMNIA_ESP_LCD_D6_GPIO           15      /* D6  -> GPIO15 */
+#define OMNIA_ESP_LCD_D7_GPIO           16      /* D7  -> GPIO16 */
+#define OMNIA_ESP_LCD_WR_GPIO           38      /* WR  -> GPIO38 (строб записи, до 20 МГц DMA) */
+#define OMNIA_ESP_LCD_DC_GPIO           2       /* DC/RS -> GPIO2 (Data/Command) */
+/* LCD_CS -> PCF8574T P1, LCD_RST -> PCF8574T P0, LCD_BL -> PCF8574T P3 (см. ниже) */
+/* RD -> +3.3V (чтение не используется) */
 
-/* --- Слот MicroSD (выделенный контроллер SPI3 / VSPI, до 40 МГц) --- */
-#define OMNIA_ESP_SD_MOSI_GPIO          15
-#define OMNIA_ESP_SD_SCK_GPIO           16
-#define OMNIA_ESP_SD_MISO_GPIO          17
-#define OMNIA_ESP_SD_CS_GPIO            18
+/* --- PCF8574T I2C-расширитель медленных линий дисплея (адрес 0x27: A0-A2 = 0) --- */
+#define OMNIA_PCF8574T_ADDR             0x27
+#define OMNIA_PCF8574T_PIN_LCD_RST      0U      /* P0 -> LCD_RST (active low) */
+#define OMNIA_PCF8574T_PIN_LCD_CS       1U      /* P1 -> LCD_CS  (active low) */
+#define OMNIA_PCF8574T_PIN_LCD_BL       3U      /* P3 -> LCD_BL  (high = подсветка вкл) */
+
+/* --- Слот MicroSD (SPI3, до 40 МГц; пины освобождены переносом LCD на GPIO9..16) --- */
+/* Прошивка MicroSD ещё не реализована — пины зарезервированы, не занимать. */
+#define OMNIA_ESP_SD_MOSI_GPIO          39
+#define OMNIA_ESP_SD_SCK_GPIO           47
+#define OMNIA_ESP_SD_MISO_GPIO          3
+#define OMNIA_ESP_SD_CS_GPIO            17
 
 /* --- Цифровой аудиовыход 24-bit в 32-bit слотах I2S Slave TX (напрямую в AT32 PB14) --- */
 #define OMNIA_ESP_I2S_BCK_GPIO          4       /* Вход BCLK от мастера AT32 PB13 */
@@ -72,8 +92,9 @@
 #define OMNIA_ESP_ENC_B_GPIO            42      /* Аппаратный квадратурный счётчик PCNT (фаза B) */
 #define OMNIA_ESP_ENC_SW_GPIO           0       /* Нажатие валкодера (внутр. pull-up, не зажимать при подаче питания) */
 #define OMNIA_ESP_IR_RX_GPIO            40      /* VS1838B OUT (питание 3.3 В) -> RMT RX */
-#define OMNIA_ESP_I2C_SDA_GPIO          2       /* Датчик внешней освещённости BH1750 (адрес 0x23) */
-#define OMNIA_ESP_I2C_SCL_GPIO          39      /* Подтяжка 4.7 кОм к +3.3V на SDA и SCL */
+/* I2C-шина: PCF8574T @ 0x27 (дисплей), в будущем BH1750 @ 0x23 (освещённость) */
+#define OMNIA_ESP_I2C_SDA_GPIO          18      /* SDA -> GPIO18 (PCF8574T) */
+#define OMNIA_ESP_I2C_SCL_GPIO          21      /* SCL -> GPIO21 (PCF8574T) */
 #define OMNIA_ESP_RGB_RING_GPIO         48      /* YD: встроенный RGB через перемычку; внешний буфер и кольцо спроектировать */
 #define OMNIA_RGB_RING_LED_COUNT        12      /* Число адресных светодиодов кольца подсветки */
 

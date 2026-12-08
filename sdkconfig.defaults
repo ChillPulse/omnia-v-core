@@ -26,3 +26,16 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # Производительность компилятора и частота тиков FreeRTOS 1000 Гц
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_FREERTOS_HZ=1000
+
+# ── Драйверы для LCD ST7789 + PCF8574T (этап 1 стенда) ───────────────────────
+# I2C master: PCF8574T @0x27 (LCD_RST/CS/BL) на GPIO18/GPIO21
+CONFIG_I2C_ENABLE_DEBUG_LOG=n
+# LCD I80: I2S0 в режиме LCD_CAM (аудио-движок использует I2S1)
+CONFIG_ESP_LCD_I80_ENABLE_DEBUG_LOG=n
+
+# ── Задел под Web-UI этапа 2 (не влияет на текущую прошивку) ─────────────────
+# HTTP-сервер и Wi-Fi нужны на следующем шаге; включение заранее не тянет лишние
+# задачи: компоненты собираются только когда их вызывают.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=256
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

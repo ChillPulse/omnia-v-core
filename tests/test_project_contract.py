@@ -35,9 +35,29 @@ class ProjectContract(unittest.TestCase):
             pin = int(raw)
             self.assertNotIn(pin, pins, f'{name} conflicts with {pins.get(pin)}')
             self.assertFalse(26 <= pin <= 37, f'{name} conflicts with flash/PSRAM')
+            # UART0 (43 TX / 44 RX) — заводской порт прошивки и логов, не занимать.
+            self.assertNotIn(pin, (43, 44), f'{name} conflicts with UART0 console')
             pins[pin] = name
-        for pin in (0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 40, 45, 46, 48):
-            self.assertIn(pin, pins)
+        # Обязательные функции, для которых пины должны быть назначены явно.
+        for name in ('OMNIA_ESP_AT32_TX_GPIO', 'OMNIA_ESP_AT32_RX_GPIO',
+                     'OMNIA_ESP_I2S_BCK_GPIO', 'OMNIA_ESP_I2S_DOUT_GPIO',
+                     'OMNIA_ESP_I2S_WS_GPIO', 'OMNIA_ESP_IR_RX_GPIO',
+                     'OMNIA_ESP_LCD_WR_GPIO', 'OMNIA_ESP_LCD_DC_GPIO',
+                     'OMNIA_ESP_I2C_SDA_GPIO', 'OMNIA_ESP_I2C_SCL_GPIO'):
+            self.assertIn(name, (n for n, _ in matches), name)
+        # Шина данных LCD 8080-8P: непрерывный блок D0..D7.
+        data = [pins[pin] for pin in range(9, 17)]
+        self.assertEqual(data, [f'OMNIA_ESP_LCD_D{pin - 9}_GPIO' for pin in range(9, 17)])
+
+    def test_lcd_driver_pin_macros_exist(self):
+        """Драйвер LCD не должен использовать макросы, удалённые из omnia_pins.h."""
+        pins = (ROOT / 'shared/omnia_pins.h').read_text()
+        driver = (ROOT / 'src/esp32/lcd_st7789.c').read_text()
+        defined = set(re.findall(r'^#define\s+(OMNIA_\w+)', pins, re.M))
+        used = set(re.findall(r'\b(OMNIA_\w+)\b', driver))
+        self.assertTrue(used, 'lcd_st7789.c не использует макросы пинов')
+        missing = sorted(u for u in used if u not in defined)
+        self.assertEqual(missing, [], f'в omnia_pins.h нет макросов: {missing}')
 
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
@@ -57,7 +77,7 @@ class ProjectContract(unittest.TestCase):
                          '1813ba41974c622afd6449bfce75778c46c58f3e1d3d486e2358f88445606538')
         current = (ROOT / 'docs/OMNIA_MASTER_SPEC_v2.0.md').read_text()
         self.assertIn('SMB / NFS', current)
-        audit = (ROOT / 'docs/REQUIREMENTS_AUDIT_RU.md').read_text()
+        audit = (ROOT / 'docs/archive/REQUIREMENTS_AUDIT_RU.md').read_text()
         self.assertIn('AUD-002', audit)  # original 192 kHz remains explicitly unresolved
 
     def test_audit_preserves_source_specific_goals(self):
@@ -66,7 +86,7 @@ class ProjectContract(unittest.TestCase):
                             '15 пользовательских полос', '1.5 МиБ', 'NFS'):
             self.assertIn(requirement, spec)
         for part in (1, 2):
-            matrix = (ROOT / f'docs/REQUIREMENTS_MATRIX_PART{part}_RU.md').read_text()
+            matrix = (ROOT / f'docs/archive/REQUIREMENTS_MATRIX_PART{part}_RU.md').read_text()
             self.assertIn('Покрытие:', matrix)
             self.assertIn('не', matrix.lower())
 

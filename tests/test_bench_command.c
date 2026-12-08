@@ -14,7 +14,8 @@ int main(void)
     assert(omnia_bench_parse("TONE NOAMP 10").seconds == 10U);
     assert(omnia_bench_parse("TONE 5").action == OMNIA_BENCH_INVALID);
     assert(omnia_bench_parse("TONE NOAMP 0").action == OMNIA_BENCH_INVALID);
-    assert(omnia_bench_parse("TONE NOAMP 11").action == OMNIA_BENCH_INVALID);
+    assert(omnia_bench_parse("TONE NOAMP 30").seconds == 30U);
+    assert(omnia_bench_parse("TONE NOAMP 31").action == OMNIA_BENCH_INVALID);
     assert(omnia_bench_parse("TONE NOAMP 999").action == OMNIA_BENCH_INVALID);
     assert(omnia_bench_parse("TONE NOAMP -1").action == OMNIA_BENCH_INVALID);
     assert(omnia_bench_parse("TONE NOAMP 5 extra").action == OMNIA_BENCH_INVALID);

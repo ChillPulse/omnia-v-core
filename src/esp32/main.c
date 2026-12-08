@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "omnia_esp32.h"
+#include "lcd_st7789.h"
 
 static const char *TAG = "omnia_main";
 
@@ -120,6 +121,16 @@ void app_main(void)
     ret = omnia_bench_console_init();
     if (ret != ESP_OK) ESP_LOGW(TAG, "Стендовая консоль недоступна: %s", esp_err_to_name(ret));
 
+    /* Дисплей ST7789 (8080-8P) + PCF8574T. Без расширителя экран не сбросить:
+     * ошибка не фатальна — прошивка продолжает работу без LCD, доступна консоль и UART-мост. */
+    ret = omnia_lcd_init();
+    if (ret == ESP_OK) {
+        omnia_lcd_show_test_pattern();
+        ESP_LOGI(TAG, "TFT ST7789 запущен");
+    } else {
+        ESP_LOGW(TAG, "TFT ST7789 недоступен: %s", esp_err_to_name(ret));
+    }
+
     /* Главный цикл супервизора Core 0 */
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -132,6 +143,19 @@ void app_main(void)
                      st.bit_perfect_mode,
                      st.cpu_load_percent,
                      st.clip_events);
+            /* Экран обновляем только при изменении значимых полей, чтобы не гонять
+             * 150 КБ по 8080-шине каждые 5 с впустую. */
+            static uint32_t lcd_fs = 0U;
+            static int      lcd_vol10 = 0;
+            static int      lcd_muted = -1;
+            const int vol10 = (int)(st.current_vol_db * 10.0f);
+            if (st.sample_rate_hz != lcd_fs || vol10 != lcd_vol10 || (int)st.muted != lcd_muted) {
+                lcd_fs = st.sample_rate_hz;
+                lcd_vol10 = vol10;
+                lcd_muted = (int)st.muted;
+                omnia_lcd_update_status(st.sample_rate_hz, st.current_vol_db);
+                omnia_lcd_set_mute(st.muted != 0U);
+            }
         }
     }
 }
