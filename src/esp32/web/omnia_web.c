@@ -30,6 +30,15 @@
 #include "omnia_web_api.h"
 #include "omnia_wifi.h"
 
+/* Возможности сборки: выключенные входы не показываются в UI вовсе.
+ * (В main-ветке эти флаги живут в omnia_esp32.h; здесь — для изоляции.) */
+#ifndef OMNIA_UI_ENABLE_BT
+#define OMNIA_UI_ENABLE_BT       0
+#endif
+#ifndef OMNIA_UI_ENABLE_USB_DAC
+#define OMNIA_UI_ENABLE_USB_DAC  0
+#endif
+
 static const char *TAG = "omnia_web";
 
 /* Страница лежит рядом с исходниками и встраивается IDF-ом (EMBED_FILES):

@@ -13,9 +13,6 @@
 #include "freertos/task.h"
 #include "omnia_esp32.h"
 #include "lcd_st7789.h"
-#include "omnia_tone.h"
-#include "omnia_web.h"
-#include "omnia_wifi.h"
 
 static const char *TAG = "omnia_main";
 
@@ -124,17 +121,6 @@ void app_main(void)
     ret = omnia_bench_console_init();
     if (ret != ESP_OK) ESP_LOGW(TAG, "Стендовая консоль недоступна: %s", esp_err_to_name(ret));
 
-    /* Wi-Fi + Web-UI: управление с телефона/ПК без кнопок и энкодера.
-     * Порядок важен: сначала сеть (AP или STA), затем сервер — иначе /api/state
-     * не узнает IP, а в AP-режиме пользователь не найдёт страницу. */
-    ret = omnia_wifi_start();
-    if (ret == ESP_OK) {
-        ret = omnia_web_start();
-        if (ret != ESP_OK) ESP_LOGW(TAG, "Web-UI не запущен: %s", esp_err_to_name(ret));
-    } else {
-        ESP_LOGW(TAG, "Wi-Fi не запущен: %s", esp_err_to_name(ret));
-    }
-
     /* Дисплей ST7789 (8080-8P) + PCF8574T. Без расширителя экран не сбросить:
      * ошибка не фатальна — прошивка продолжает работу без LCD, доступна консоль и UART-мост. */
     ret = omnia_lcd_init();
@@ -147,18 +133,7 @@ void app_main(void)
 
     /* Главный цикл супервизора Core 0 */
     while (1) {
-        /* Тон: таймаут, keepalive PING и аварийное глушение. Опрос частый —
-         * задача лёгкая (без UART-обменов, пока тон не активен). */
-        omnia_tone_poll();
-        vTaskDelay(pdMS_TO_TICKS(100));
-
-        /* Лог и экран — раз в 5 с, чтобы не забивать UART0 и не гонять кадр LCD. */
-        static uint32_t slow_ticks = 0U;
-        if (++slow_ticks < 50U) {
-            continue;
-        }
-        slow_ticks = 0U;
-
+        vTaskDelay(pdMS_TO_TICKS(5000));
         omnia_at32_status_t st;
         omnia_at32_get_latest_status(&st);
         if (st.sample_rate_hz > 0U) {
