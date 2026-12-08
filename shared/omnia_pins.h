@@ -39,8 +39,8 @@
 /* --- Экран TENSTAR 2.8\" ST7789 (параллельная шина 8080 8-bit I80 LCD_CAM DMA) --- */
 /* Быстрая шина данных: D0-D7 = GPIO9-16, WR = GPIO38, DC = GPIO2 (прямые, быстрые).
  * Медленные управляющие линии через PCF8574T @ 0x27 по I2C (GPIO18 SDA, GPIO21 SCL):
- *   P0 = LCD_RST, P1 = LCD_CS (опционально), P3 = LCD_BL.
- * LCD_CS оставили на прямом GPIO17 для скорости работы 8080-шины.
+ *   P0 = LCD_RST, P1 = LCD_CS, P3 = LCD_BL.
+ * LCD_CS на PCF P1 (переключается один раз при инициализации, не нужен прямой GPIO).
  * RD завязан на 3.3V (чтение не используется). */
 #define OMNIA_ESP_LCD_D0_GPIO           9       /* D0  -> GPIO9  */
 #define OMNIA_ESP_LCD_D1_GPIO           10      /* D1  -> GPIO10 */
@@ -52,7 +52,7 @@
 #define OMNIA_ESP_LCD_D7_GPIO           16      /* D7  -> GPIO16 */
 #define OMNIA_ESP_LCD_WR_GPIO           38      /* WR  -> GPIO38 (строб записи, до 20 МГц DMA) */
 #define OMNIA_ESP_LCD_DC_GPIO           2       /* DC  -> GPIO2  (Data/Command) */
-#define OMNIA_ESP_LCD_CS_GPIO           17      /* CS  -> GPIO17 (прямой GPIO, для скорости 8080) */
+/* LCD_CS -> PCF8574T P1 (нет прямого GPIO, CS управляется через I2C-расширитель) */
 /* LCD_RST -> PCF8574T P0, LCD_BL -> PCF8574T P3 (через I2C) */
 /* RD -> 3.3V (подтяжка к питанию, чтение не используется) */
 
@@ -68,9 +68,10 @@
 #define OMNIA_ESP_I2C_SCL_GPIO          21      /* SCL -> GPIO21 (PCF8574T) */
 
 /* --- Слот MicroSD (SPI3, 4-проводный) --- */
-/* Возвращён после освобождения GPIO39, GPIO47 и GPIO17 (CS на прямом пине). */
-#define OMNIA_ESP_SD_MOSI_GPIO          22      /* MOSI -> GPIO22 */
-#define OMNIA_ESP_SD_MISO_GPIO          23      /* MISO -> GPIO23 */
-#define OMNIA_ESP_SD_SCK_GPIO           24      /* SCK  -> GPIO24 */
-#define OMNIA_ESP_SD_CS_GPIO            25      /* CS   -> GPIO25 */
+/* Возвращён после освобождения GPIO39, GPIO47 (были LCD RST/BL, теперь на PCF).
+ * GPIO17 освобождён (был LCD_CS, теперь на PCF P1) и используется для SD_CS. */
+#define OMNIA_ESP_SD_MOSI_GPIO          39      /* MOSI -> GPIO39 (был LCD_RST, теперь на PCF P0) */
+#define OMNIA_ESP_SD_MISO_GPIO          3       /* MISO -> GPIO3  (слабая подтяжка вверх на SD не мешает старту) */
+#define OMNIA_ESP_SD_SCK_GPIO           47      /* SCK  -> GPIO47 (был LCD D7, теперь D7 на GPIO16) */
+#define OMNIA_ESP_SD_CS_GPIO            17      /* CS   -> GPIO17 (был LCD_CS, теперь на PCF P1) */
 

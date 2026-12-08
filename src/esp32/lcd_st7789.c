@@ -228,13 +228,16 @@ esp_err_t omnia_lcd_init(void)
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &s_pcf_dev));
 
-    /* 2. Сброс дисплея через PCF8574T P0 (active low) */
+    /* 2. LCD_CS через PCF8574T P1 — активен низким уровнем (выбираем дисплей) */
+    ESP_ERROR_CHECK(pcf_pin_set(OMNIA_PCF8574T_PIN_LCD_CS, false));
+
+    /* 3. Сброс дисплея через PCF8574T P0 (active low) */
     ESP_ERROR_CHECK(pcf_pin_set(OMNIA_PCF8574T_PIN_LCD_RST, false));
     vTaskDelay(pdMS_TO_TICKS(10));
     ESP_ERROR_CHECK(pcf_pin_set(OMNIA_PCF8574T_PIN_LCD_RST, true));
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    /* 3. Конфигурация шины I80 (CS и DC на прямых GPIO для скорости) */
+    /* 4. Конфигурация шины I80 (DC на прямом GPIO2, CS через PCF P1) */
     esp_lcd_i80_bus_handle_t i80_bus = NULL;
     esp_lcd_i80_bus_config_t i80_config = {
         .wr_gpio_num = OMNIA_ESP_LCD_WR_GPIO,
@@ -257,9 +260,9 @@ esp_err_t omnia_lcd_init(void)
     };
     ESP_ERROR_CHECK(esp_lcd_new_i80_bus(&i80_config, &i80_bus));
 
-    /* 4. Конфигурация IO панели (CS на прямом GPIO17) */
+    /* 5. Конфигурация IO панели (cs_gpio_num = -1, CS управляется через PCF8574T P1) */
     esp_lcd_panel_io_spi_config_t io_config = {
-        .cs_gpio_num = OMNIA_ESP_LCD_CS_GPIO,
+        .cs_gpio_num = -1,
         .dc_gpio_num = OMNIA_ESP_LCD_DC_GPIO,
         .spi_mode = 0,
         .pclk_hz = 20 * 1000 * 1000,
