@@ -153,7 +153,21 @@ def main():
             link.command(0x02, struct.pack('<HB', 35, 0))
 
             if args.tone:
-                time.sleep(args.tone)
+                # Keepalive: сбрасываем UART Watchdog в AT32 каждые 500 мс,
+                # иначе воспроизведение прерывается по таймауту молчания шины.
+                deadline = time.monotonic() + args.tone
+                next_ping = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if time.monotonic() >= next_ping:
+                        try:
+                            link.command(0x34, b'')  # OMNIA_CMD_PING
+                        except Exception:
+                            pass
+                        next_ping = time.monotonic() + 0.5
+                    time.sleep(min(0.05, remaining))
 
             stop_tone(link)
     except (OSError, TimeoutError, RuntimeError, serial.SerialException) as exc:
