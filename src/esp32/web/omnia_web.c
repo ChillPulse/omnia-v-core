@@ -36,7 +36,6 @@ static const char *TAG = "omnia_web";
  * символ _binary_omnia_ui_html_start / _end. */
 extern const uint8_t omnia_ui_html_start[] asm("_binary_omnia_ui_html_start");
 extern const uint8_t omnia_ui_html_end[]   asm("_binary_omnia_ui_html_end");
-static void omnia_ui_dummy(void) { (void)omnia_ui_html_start; (void)omnia_ui_html_end; }
 
 #define OMNIA_WEB_STATUS_MAX_AGE_MS  2500U   /* > 2 периодов статуса AT32 (1 Гц), */
                                              /* docs: at32_age_ms > 2500 -> offline */
