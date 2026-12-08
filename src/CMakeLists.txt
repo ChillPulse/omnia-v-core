@@ -18,9 +18,6 @@ idf_component_register(
     SRCS ${OMNIA_ESP32_SOURCES}
     INCLUDE_DIRS ${OMNIA_ESP32_INCLUDE_DIRS}
     REQUIRES ${OMNIA_ESP32_REQUIRES}
-    # Web-UI: HTML встраивается в прошивку на этапе сборки (IDF сам генерирует
-    # .S-файл и символы _binary_omnia_ui_html_start/_end, см. omnia_web.c).
-    EMBED_FILES "esp32/web/omnia_ui.html"
 )
 
 # Оптимизация приложения; LTO задаётся в корневом CMakeLists.txt для всего образа.
