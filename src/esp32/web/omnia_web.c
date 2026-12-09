@@ -29,6 +29,7 @@
 #include "lcd_st7789.h"
 #include "omnia_tone.h"
 #include "omnia_web_api.h"
+#include "omnia_mdns.h"
 #include "omnia_wifi.h"
 
 static const char *TAG = "omnia_web";
@@ -467,6 +468,61 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
     return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
+/* GET /api/wifi/scan — список сетей для выбора SSID в UI.
+ *
+ * Два режима в одном эндпоинте, чтобы UI не гадал:
+ *   ?start=1  — запустить скан (асинхронно, ответ сразу);
+ *   без флага — отдать последний результат.
+ * Синхронный скан держал бы HTTP-задачу секунды и упирался в таймаут браузера. */
+static esp_err_t h_wifi_scan(httpd_req_t *req)
+{
+    char query[32];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char val[8];
+        if (httpd_query_key_value(query, "start", val, sizeof(val)) == ESP_OK) {
+            const esp_err_t err = omnia_wifi_scan_start();
+            if (err == ESP_ERR_INVALID_STATE) {
+                return send_json(req, 409, "{\"ok\":false,\"busy\":true}");
+            }
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "скан не запустился: %s", esp_err_to_name(err));
+                return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
+            }
+            return send_json(req, 202, "{\"ok\":true,\"started\":true}");
+        }
+    }
+
+    omnia_wifi_status_t st;
+    omnia_wifi_get_status(&st);
+
+    omnia_wifi_ap_t aps[OMNIA_WIFI_SCAN_MAX];
+    const uint8_t n = omnia_wifi_scan_get(aps, OMNIA_WIFI_SCAN_MAX);
+
+    /* 20 сетей * ~64 байта + пролог < 2 КБ: помещается на стек httpd (8 КБ). */
+    static char buf[2048];
+    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"busy\":%s,\"age_s\":%u,\"nets\":[",
+                     st.scan_busy ? "true" : "false", (unsigned)st.scan_age_s);
+    for (uint8_t i = 0; i < n; ++i) {
+        char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
+        json_escape(aps[i].ssid, ssid, sizeof(ssid));
+        const int w = snprintf(buf + o, sizeof(buf) - (size_t)o,
+                               "%s{\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,"
+                               "\"secure\":%s,\"auth\":\"%s\"}",
+                               i ? "," : "", ssid, (int)aps[i].rssi,
+                               (unsigned)aps[i].channel,
+                               aps[i].secure ? "true" : "false",
+                               omnia_wifi_auth_name(aps[i].authmode));
+        if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) {
+            break;
+        }
+        o += w;
+    }
+    if ((size_t)o + 4U < sizeof(buf)) {
+        o += snprintf(buf + o, sizeof(buf) - (size_t)o, "]}");
+    }
+    return send_json(req, 200, buf);
+}
+
 static esp_err_t h_wifi_set(httpd_req_t *req)
 {
     if (!check_csrf(req)) {
@@ -527,6 +583,12 @@ esp_err_t omnia_web_start(void)
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
     config.uri_match_fn     = httpd_uri_match_wildcard;
+    /* КРИТИЧНО: в HTTPD_DEFAULT_CONFIG() max_uri_handlers = 8, а маршрутов 13
+     * (было 14 после добавления /api/wifi/scan). Лишние молча не регистрировались:
+     * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
+     * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
+     * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
+    config.max_uri_handlers  = 24;
 
     const esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
@@ -542,6 +604,7 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/wifi",     .method = HTTP_GET,  .handler = h_wifi_get,   .user_ctx = NULL },
         { .uri = "/api/wifi",     .method = HTTP_POST, .handler = h_wifi_set,   .user_ctx = NULL },
         { .uri = "/api/wifi/forget", .method = HTTP_POST, .handler = h_wifi_forget, .user_ctx = NULL },
+        { .uri = "/api/wifi/scan", .method = HTTP_GET,  .handler = h_wifi_scan,   .user_ctx = NULL },
         { .uri = "/api/volume",   .method = HTTP_POST, .handler = h_volume,     .user_ctx = NULL },
         { .uri = "/api/mute",     .method = HTTP_POST, .handler = h_mute,       .user_ctx = NULL },
         { .uri = "/api/fs",       .method = HTTP_POST, .handler = h_fs,         .user_ctx = NULL },
@@ -549,19 +612,43 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
     };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
+    const size_t route_count = sizeof(routes) / sizeof(routes[0]);
+    size_t registered = 0;
+    for (size_t i = 0; i < route_count; ++i) {
         const esp_err_t r = httpd_register_uri_handler(s_server, &routes[i]);
         if (r != ESP_OK) {
-            ESP_LOGE(TAG, "route %s: %s", routes[i].uri, esp_err_to_name(r));
+            /* Раньше здесь была только строка в логе — и 404 на кнопках выглядели
+             * загадкой. Теперь это ошибка запуска: сервер без маршрутов не нужен. */
+            ESP_LOGE(TAG, "маршрут %s не зарегистрирован: %s",
+                     routes[i].uri, esp_err_to_name(r));
+        } else {
+            ++registered;
         }
+    }
+    if (route_count > (size_t)config.max_uri_handlers || registered != route_count) {
+        ESP_LOGE(TAG, "Web-UI: зарегистрировано %u из %u маршрутов (лимит %u)",
+                 (unsigned)registered, (unsigned)route_count,
+                 (unsigned)config.max_uri_handlers);
+        httpd_stop(s_server);
+        s_server = NULL;
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGI(TAG, "Web-UI: маршрутов %u, лимит %u",
+             (unsigned)registered, (unsigned)config.max_uri_handlers);
+
+    /* mDNS: http://omnia.local/ — удобнее, чем запоминать 192.168.x.x.
+     * Неудача не критична: по IP всё работает, поэтому только предупреждение. */
+    const esp_err_t mderr = omnia_mdns_start(OMNIA_WIFI_MDNS_HOST);
+    if (mderr != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS не запустился: %s (работаем по IP)", esp_err_to_name(mderr));
     }
 
     omnia_wifi_status_t wifi;
     omnia_wifi_get_status(&wifi);
     char ip[24];
     omnia_wifi_get_ip(ip, sizeof(ip));
-    ESP_LOGI(TAG, "Web-UI: http://%s/ (Wi-Fi: %s)", ip[0] ? ip : "192.168.4.1",
-             wifi.ap_ssid);
+    ESP_LOGI(TAG, "Web-UI: http://%s/ и http://%s.local/ (Wi-Fi: %s)",
+             ip[0] ? ip : "192.168.4.1", OMNIA_WIFI_MDNS_HOST, wifi.ap_ssid);
     return ESP_OK;
 }
 

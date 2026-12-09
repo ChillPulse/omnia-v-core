@@ -172,6 +172,90 @@ class ProjectContract(unittest.TestCase):
         # текст причины проходит через json_escape (кавычки/кириллица)
         self.assertIn('json_escape(reason_text, reason_json', web)
 
+    def test_httpd_handler_limit_covers_all_routes(self):
+        """max_uri_handlers >= числа маршрутов; лимит задан явно.
+
+        Регресс (реальный баг на железе): HTTPD_DEFAULT_CONFIG() даёт 8 слотов,
+        а маршрутов было 13. httpd_register_uri_handler() на лишних возвращал
+        ESP_ERR_HTTPD_HANDLERS_FULL — молча, только строкой в логе. В результате
+        MUTE, Fs, тон, источник и MCLK отдавали 404.
+        """
+        import re
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+
+        # Считаем маршруты ровно так, как их видит компилятор: .uri = "..."
+        routes = re.findall(r'\{\s*\.uri\s*=\s*"([^"]+)"', web)
+        self.assertGreaterEqual(len(routes), 13, f'маршрутов найдено: {routes}')
+
+        # Лимит должен быть задан явно и с запасом
+        m = re.search(r'config\.max_uri_handlers\s*=\s*(\d+)', web)
+        self.assertIsNotNone(m, 'max_uri_handlers должен задаваться явно, '
+                                'а не оставаться 8 из HTTPD_DEFAULT_CONFIG()')
+        limit = int(m.group(1))
+        self.assertGreaterEqual(limit, len(routes),
+                                f'лимит {limit} < числа маршрутов {len(routes)}')
+        # Дефолт IDF (8) — ловушка; проверяем, что мы её обошли
+        self.assertGreater(limit, 8)
+        # И что сама ловушка реальна: маршрутов физически больше дефолта.
+        # Если когда-нибудь маршрутов станет <= 8, этот тест напомнит снять
+        # явную настройку лимита (или оставить её как страховку).
+        self.assertGreater(len(routes), 8,
+                           f'маршрутов {len(routes)}: лимит по умолчанию (8) '
+                           'перестал быть узким местом — проверьте комментарий')
+
+        # Ошибка регистрации не должна молча проглатываться
+        self.assertIn('registered != route_count', web)
+
+    def test_every_fetch_path_has_a_route(self):
+        """Каждый путь из fetch() в UI имеет зарегистрированный маршрут.
+
+        Проверяет и сами пути, и HTTP-метод: GET/POST для одного URI — это два
+        разных слота в таблице httpd.
+        """
+        import re
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        routes = re.findall(r'\{\s*\.uri\s*=\s*"([^"]+)"\s*,\s*\.method\s*=\s*(HTTP_\w+)', web)
+        self.assertTrue(routes, 'маршруты не найдены')
+        route_uris = {u for u, _ in routes}
+
+        # Пути, которые страница дёргает: api("...") и send("...")
+        used = set(re.findall(r'(?:api|send)\(\s*"(/[^"?]*)', ui))
+        self.assertTrue(used, 'в UI не найдено вызовов api()/send()')
+
+        missing = sorted(u for u in used if u not in route_uris)
+        self.assertEqual(missing, [], f'UI дёргает пути без маршрута: {missing}')
+
+        # GET-пути (опрос состояния) должны быть зарегистрированы как HTTP_GET
+        gets = {u for u, mm in routes if mm == 'HTTP_GET'}
+        for u in ('/api/state', '/api/wifi', '/api/wifi/scan'):
+            self.assertIn(u, gets, f'{u} должен быть HTTP_GET')
+
+    def test_mdns_and_ap_hold_present(self):
+        """mDNS omnia.local и задержка гашения AP настроены явно."""
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        hdr = (ROOT / 'src/esp32/web/omnia_wifi.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+
+        self.assertIn('omnia.local', hdr + web)
+        self.assertIn('OMNIA_WIFI_MDNS_HOST', hdr)
+        self.assertIn('omnia_mdns_start', web)
+
+        # Задержка гашения AP: 15..20 с по требованию заказчика
+        import re
+        m = re.search(r'#define\s+AP_HOLD_AFTER_IP_MS\s+(\d+)U', wifi)
+        self.assertIsNotNone(m, 'AP_HOLD_AFTER_IP_MS не задан')
+        hold_ms = int(m.group(1))
+        self.assertGreaterEqual(hold_ms, 15000, 'задержка меньше 15 с')
+        self.assertLessEqual(hold_ms, 20000, 'задержка больше 20 с')
+
+        # В GOT_IP не должно быть мгновенного set_mode(STA)
+        got_ip = wifi[wifi.index('IP_EVENT_STA_GOT_IP'):]
+        got_ip = got_ip[:got_ip.index('IP_EVENT_STA_LOST_IP')]
+        self.assertNotIn('esp_wifi_set_mode(WIFI_MODE_STA)', got_ip,
+                         'AP нельзя гасить прямо в обработчике GOT_IP')
+
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
         at32 = text.split('[env:at32f403_dsp]', 1)[1]
