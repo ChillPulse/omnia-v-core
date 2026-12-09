@@ -59,6 +59,37 @@ class ProjectContract(unittest.TestCase):
         missing = sorted(u for u in used if u not in defined)
         self.assertEqual(missing, [], f'в omnia_pins.h нет макросов: {missing}')
 
+    def test_backlight_pwm_moved_off_pcf(self):
+        """Подсветка на прямом GPIO17 через LEDC, SD_CS — на PCF8574T P4.
+
+        Регресс, который этот тест ловит: вернуть BL на PCF (тогда яркость
+        снова станет «вкл/выкл») или занять GPIO17 под SD_CS (тогда ШИМ
+        потеряет пин и начнёт дёргать шину microSD).
+        """
+        pins = (ROOT / 'shared/omnia_pins.h').read_text()
+        driver = (ROOT / 'src/esp32/lcd_st7789.c').read_text()
+
+        self.assertIn('#define OMNIA_ESP_LCD_BL_PWM_GPIO       17', pins)
+        self.assertIn('#define OMNIA_PCF8574T_PIN_SD_CS        4U', pins)
+        # прямого SD_CS-пина больше нет — он на расширителе
+        self.assertNotIn('OMNIA_ESP_SD_CS_GPIO', pins)
+
+        # драйвер обязан использовать LEDC, а не PCF для яркости
+        body = driver.split('esp_err_t omnia_lcd_set_backlight(uint8_t percent)', 1)[1].split('\n}', 1)[0]
+        self.assertIn('ledc_set_duty', body)
+        self.assertNotIn('pcf_set', body)
+        # и отдавать текущее значение для Web-UI
+        self.assertIn('omnia_lcd_get_backlight', driver)
+
+    def test_web_exposes_backlight_api(self):
+        """Ползунок яркости в Web-UI должен иметь рабочий эндпоинт."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('"/api/backlight"', web)
+        self.assertIn('omnia_lcd_set_backlight', web)
+        self.assertIn('backlight', web)            # значение в /api/state (JSON-ключ)
+        self.assertIn('api("/api/backlight"', ui)  # вызов из страницы
+
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
         at32 = text.split('[env:at32f403_dsp]', 1)[1]

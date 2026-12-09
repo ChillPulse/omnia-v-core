@@ -49,7 +49,18 @@
   флаг `--mclk on|off` с проверкой фактического состояния после команды.
 - `src/CMakeLists.txt`: `EMBED_FILES "esp32/web/omnia_ui.html"`; зависимости
   компонента дополнены `esp_wifi`, `esp_netif`, `esp_http_server`.
-- Тесты: `test_web_api.c` (JSON, диапазоны, коды ошибок), в
+- **Плавная яркость экрана (ШИМ).** LCD_BL переведена с PCF8574T (только
+  вкл/выкл) на прямой **GPIO17** через аппаратный LEDC (таймер 1, канал 1,
+  5 кГц, 11 бит → 2048 шагов, `OMNIA_ESP_LCD_BL_PWM_*` в `shared/omnia_pins.h`).
+  GPIO17 освобождён переносом `SD_CS` на **PCF8574T P4**
+  (`OMNIA_PCF8574T_PIN_SD_CS`); микросхема SD пока не используется.
+  В Web-UI появился ползунок «Экран» 0–100 %, API — `POST /api/backlight
+  {"percent":N}` (значение также в `/api/state`). Если дисплей не подключён,
+  ответ `{"ok":true,"applied":false}` — команда не считается ошибкой.
+  Пин `OMNIA_ESP_SD_CS_GPIO` удалён: прямого вывода CS больше нет.
+- Тесты: `test_project_contract.py` проверяет, что подсветка идёт через LEDC
+  (а не PCF), что GPIO17 занят ШИМ, а `SD_CS` — на P4, и что у ползунка есть
+  рабочий эндпоинт. `test_web_api.c` (JSON, диапазоны, коды ошибок), в
   `test_dsp_and_proto.c` — совместимость статуса 25/26 байт и размер
   `omnia_mclk_cmd_t`; в `test_bench.py` — legacy-статус и раскладка полей.
 

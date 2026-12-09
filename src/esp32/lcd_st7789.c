@@ -2,8 +2,9 @@
  *  @brief Минимальный драйвер TENSTAR 2.8" ST7789 через 8-битную шину 8080 (esp_lcd_i80_bus).
  *
  *         Назначение — стендовая проверка экрана до реализации LVGL-интерфейса.
- *         Медленные управляющие линии (RST, CS, BL) выведены на PCF8574T @ 0x27 по I2C,
+ *         Медленные управляющие линии (RST, CS, SD_CS) выведены на PCF8574T @ 0x27 по I2C,
  *         чтобы освободить прямые GPIO под MicroSD (SPI3).
+ *         Подсветка — прямой GPIO17 через аппаратный LEDC (плавная яркость 0..100 %).
  *
  *         Совместимость: ESP-IDF v5.3 (CI, esp-idf-ci-action) и v5.4 (PlatformIO 6.10.0).
  *         Используются только стабильные поля esp_lcd_i80_bus_config_t /
@@ -28,6 +29,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "driver/i2c_master.h"
+#include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -133,7 +135,8 @@ static SemaphoreHandle_t s_flush_done = NULL;
 static uint32_t s_fs_hz      = 0U;
 static float    s_vol_db     = -24.0f;
 static bool     s_muted      = true;
-static uint8_t  s_lcd_bl_pct = 100U;  /* запрошенная яркость, пока без PWM */
+static uint8_t  s_lcd_bl_pct = 100U;  /* запрошенная яркость 0..100 % */
+static bool     s_bl_pwm_ready = false;
 
 /*----------------------------------------------------------------------------*/
 static esp_err_t pcf_write_u8(uint8_t val)
@@ -153,11 +156,53 @@ esp_err_t omnia_lcd_pcf_set(uint8_t pin, bool high)
     return pcf_write_u8(s_pcf_state);
 }
 
+/* Подсветка на GPIO17 через LEDC. PCF8574T ШИМ не умеет — поэтому линия
+ * перенесена на прямой вывод (транзистор подсветки уже на плате дисплея). */
+static esp_err_t bl_pwm_init(void)
+{
+    const ledc_timer_config_t tcfg = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = OMNIA_ESP_LCD_BL_PWM_BITS,
+        .timer_num       = OMNIA_ESP_LCD_BL_PWM_LEDC_TIMER,
+        .freq_hz         = OMNIA_ESP_LCD_BL_PWM_HZ,
+        .clk_cfg         = LEDC_AUTO_CLK,
+    };
+    esp_err_t err = ledc_timer_config(&tcfg);
+    if (err != ESP_OK) return err;
+
+    const ledc_channel_config_t ccfg = {
+        .gpio_num   = OMNIA_ESP_LCD_BL_PWM_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = OMNIA_ESP_LCD_BL_PWM_LEDC_CH,
+        .timer_sel  = OMNIA_ESP_LCD_BL_PWM_LEDC_TIMER,
+        .duty       = 0,          /* старт с погашенной подсветкой */
+        .hpoint     = 0,
+        .intr_type  = LEDC_INTR_DISABLE,
+    };
+    err = ledc_channel_config(&ccfg);
+    if (err == ESP_OK) s_bl_pwm_ready = true;
+    return err;
+}
+
 esp_err_t omnia_lcd_set_backlight(uint8_t percent)
 {
-    /* PCF8574T только вкл/выкл: PWM-диммирования на этой шине нет (см. omnia_pins.h). */
-    s_lcd_bl_pct = (percent > 100U) ? 100U : percent;
-    return omnia_lcd_pcf_set(OMNIA_PCF8574T_PIN_LCD_BL, s_lcd_bl_pct > 0U);
+    if (percent > 100U) percent = 100U;
+    s_lcd_bl_pct = percent;
+    if (!s_bl_pwm_ready) {
+        /* До инициализации ШИМ — не ошибка: яркость применится после init. */
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 0..100 % -> 0..(2^bits - 1). Яркость 0 = полностью погашено. */
+    const uint32_t max_duty = (1UL << 11) - 1UL;
+    const uint32_t duty = ((uint32_t)percent * max_duty) / 100U;
+    return ledc_set_duty(LEDC_LOW_SPEED_MODE, OMNIA_ESP_LCD_BL_PWM_LEDC_CH, duty) == ESP_OK
+               ? ledc_update_duty(LEDC_LOW_SPEED_MODE, OMNIA_ESP_LCD_BL_PWM_LEDC_CH)
+               : ESP_FAIL;
+}
+
+uint8_t omnia_lcd_get_backlight(void)
+{
+    return s_lcd_bl_pct;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -263,7 +308,7 @@ static void render_screen(void)
     snprintf(line, sizeof(line), "DISP 240X320 8080-8P");
     fb_text(12, 64, line, COLOR_CYAN, 1);
     fb_text(12, 84, "ST7789 OK", COLOR_GREEN, 1);
-    fb_text(12, 104, "RST CS BL = PCF8574T", COLOR_ORANGE, 1);
+    fb_text(12, 104, "RST CS = PCF, BL = PWM", COLOR_ORANGE, 1);
 
     if (s_fs_hz > 0U) snprintf(line, sizeof(line), "FS %" PRIu32 " HZ", s_fs_hz);
     else              snprintf(line, sizeof(line), "FS -- WAIT AT32");
@@ -322,9 +367,19 @@ esp_err_t omnia_lcd_init(void)
     s_pcf_state = 0xFFU;   /* после включения PCF читается как 0xFF (линии — входы) */
     s_pcf_ready = true;
 
-    /* 2. Захват панели: CS=LOW (активна), RST=LOW, подсветка пока выключена. */
+    /* 2. ШИМ подсветки поднимаем ДО включения панели: при старте 0 %, чтобы
+     *    не было вспышки белым на неинициализированном экране. */
+    esp_err_t bl_err = bl_pwm_init();
+    if (bl_err != ESP_OK) {
+        ESP_LOGW(TAG, "ШИМ подсветки GPIO%d: %s (экран будет без регулировки яркости)",
+                 (int)OMNIA_ESP_LCD_BL_PWM_GPIO, esp_err_to_name(bl_err));
+    }
+
+    /* 3. Захват панели: CS=LOW (активна), RST=LOW, подсветка пока выключена. */
     ESP_RETURN_ON_ERROR(omnia_lcd_pcf_set(OMNIA_PCF8574T_PIN_LCD_CS, false), TAG, "LCD_CS");
-    ESP_RETURN_ON_ERROR(omnia_lcd_set_backlight(0U), TAG, "LCD_BL");
+    if (s_bl_pwm_ready) {
+        (void)omnia_lcd_set_backlight(0U);
+    }
     ESP_RETURN_ON_ERROR(omnia_lcd_pcf_set(OMNIA_PCF8574T_PIN_LCD_RST, false), TAG, "LCD_RST");
     vTaskDelay(pdMS_TO_TICKS(20));
     ESP_RETURN_ON_ERROR(omnia_lcd_pcf_set(OMNIA_PCF8574T_PIN_LCD_RST, true), TAG, "LCD_RST");
@@ -409,7 +464,9 @@ esp_err_t omnia_lcd_init(void)
     for (size_t i = 0; i < s_fb_len; ++i) s_fb[i] = COLOR_BLACK;
 
     /* 7. Подсветка */
-    ESP_RETURN_ON_ERROR(omnia_lcd_set_backlight(100U), TAG, "LCD_BL");
+    if (s_bl_pwm_ready) {
+        (void)omnia_lcd_set_backlight(100U);
+    }
 
     ESP_LOGI(TAG, "ST7789 %dx%d запущен: PCLK=%d МГц, кадр %u КБ",
              LCD_H_RES, LCD_V_RES, LCD_DEFAULT_PCLK_HZ / 1000000,

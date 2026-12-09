@@ -41,15 +41,19 @@
  *   D0..D7 = GPIO9..16 (непрерывный блок, максимальная частота LCD_CAM);
  *   WR     = GPIO38 (строб PCLK, до 20 МГц); DC/RS = GPIO2.
  * Медленные линии — через PCF8574T @ 0x27 по I2C (SDA=GPIO18, SCL=GPIO21):
- *   P0 = LCD_RST (active low), P1 = LCD_CS (active low), P3 = LCD_BL (high = вкл).
+ *   P0 = LCD_RST (active low), P1 = LCD_CS (active low), P4 = SD_CS (active low).
  * 16-контактный разъём 8080-8P: RD (#11) — на +3.3V, VCC (#15) = +3.3V, GND (#16).
  *
  * ВАЖНО (сверка с TI SN74LVC245A / datasheet модуля): модуль TENSTAR питается от 3.3 В,
  * а GPIO ESP32-S3 после сброса — Hi-Z. Поэтому линии D0..D7/WR/DC/RD должны идти через
  * буфер 74HC245 (VCC = 3.3 В, DIR = 3.3 В постоянной перемычкой, OE = GND), ESP — в сторону A.
  * Транзистор подсветки на модуле уже есть, внешний ключ не нужен.
- * PWM-диммирование: PCF8574T не умеет ШИМ — для регулировки яркости перевести LCD_BL
- * на свободный GPIO (см. OMNIA_ESP_LCD_BL_PWM_GPIO) с LEDC.
+ *
+ * ПОДСВЕТКА (2.4.9): LCD_BL больше не через PCF8574T — PCF не умеет ШИМ, поэтому
+ * яркость регулировалась только «вкл/выкл». Теперь подсветка на прямом GPIO17
+ * (OMNIA_ESP_LCD_BL_PWM_GPIO) через аппаратный LEDC: плавная регулировка 0..100 %.
+ * GPIO17 освободился переносом SD_CS на PCF8574T P4. Транзистор подсветки на плате
+ * дисплея уже распаян, поэтому GPIO17 работает как обычный выход ШИМ (без внешнего ключа).
  */
 #define OMNIA_ESP_LCD_D0_GPIO           9       /* D0  -> GPIO9  */
 #define OMNIA_ESP_LCD_D1_GPIO           10      /* D1  -> GPIO10 */
@@ -68,14 +72,25 @@
 #define OMNIA_PCF8574T_ADDR             0x27
 #define OMNIA_PCF8574T_PIN_LCD_RST      0U      /* P0 -> LCD_RST (active low) */
 #define OMNIA_PCF8574T_PIN_LCD_CS       1U      /* P1 -> LCD_CS  (active low) */
-#define OMNIA_PCF8574T_PIN_LCD_BL       3U      /* P3 -> LCD_BL  (high = подсветка вкл) */
+#define OMNIA_PCF8574T_PIN_LCD_BL       3U      /* P3 -> свободен (подсветка ушла на GPIO17) */
+#define OMNIA_PCF8574T_PIN_SD_CS        4U      /* P4 -> SD_CS  (active low); перенесён с GPIO17 */
+
+/* --- Подсветка дисплея: аппаратный ШИМ (LEDC) вместо «вкл/выкл» через PCF8574T --- */
+/* GPIO17 ранее был SD_CS; теперь это выход ШИМ на затвор транзистора подсветки
+ * (транзистор уже на плате ST7789). 11-битная разрядность LEDC даёт 2048 шагов. */
+#define OMNIA_ESP_LCD_BL_PWM_GPIO       17
+#define OMNIA_ESP_LCD_BL_PWM_LEDC_TIMER LEDC_TIMER_1
+#define OMNIA_ESP_LCD_BL_PWM_LEDC_CH    LEDC_CHANNEL_1
+#define OMNIA_ESP_LCD_BL_PWM_HZ         5000U   /* 5 кГц: без слышимого писка и без мерцания */
+#define OMNIA_ESP_LCD_BL_PWM_BITS       LEDC_TIMER_11_BIT  /* 0..2047 */
 
 /* --- Слот MicroSD (SPI3, до 40 МГц; пины освобождены переносом LCD на GPIO9..16) --- */
-/* Прошивка MicroSD ещё не реализована — пины зарезервированы, не занимать. */
+/* Прошивка MicroSD ещё не реализована — пины зарезервированы, не занимать.
+ * SD_CS живёт на PCF8574T P4, потому что GPIO17 отдан под ШИМ подсветки. */
 #define OMNIA_ESP_SD_MOSI_GPIO          39
 #define OMNIA_ESP_SD_SCK_GPIO           47
 #define OMNIA_ESP_SD_MISO_GPIO          3
-#define OMNIA_ESP_SD_CS_GPIO            17
+/* CS см. OMNIA_PCF8574T_PIN_SD_CS — прямого GPIO больше нет */
 
 /* --- Цифровой аудиовыход 24-bit в 32-bit слотах I2S Slave TX (напрямую в AT32 PB14) --- */
 #define OMNIA_ESP_I2S_BCK_GPIO          4       /* Вход BCLK от мастера AT32 PB13 */

@@ -26,6 +26,7 @@
 
 #include "omnia_esp32.h"
 #include "omnia_protocol.h"
+#include "lcd_st7789.h"
 #include "omnia_tone.h"
 #include "omnia_web_api.h"
 #include "omnia_wifi.h"
@@ -160,6 +161,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             "\"bit_perfect\":%s,\"vbus\":%s,\"usb_port\":%u,"
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
+            "\"backlight\":%u,"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
@@ -177,6 +179,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             (unsigned)st.cpu_load_percent,
             st.amp_pwr_enabled ? "true" : "false",
             (unsigned)st.amp_mute_mode,
+            (unsigned)omnia_lcd_get_backlight(),
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
@@ -397,6 +400,34 @@ static esp_err_t h_mclk(httpd_req_t *req)
     return send_json(req, 200, "{\"ok\":true}");
 }
 
+static esp_err_t h_backlight(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    if (n < 0) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    float pct = 0.0f;
+    if (!omnia_web_json_number(body, (size_t)n, "percent", &pct) ||
+        !(pct >= 0.0f && pct <= 100.0f)) {     /* !(a&&b) отсекает NaN */
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+
+    /* Дисплей может быть не подключён (стенд без экрана) — это не ошибка
+     * команды: запрос корректен, просто применять некуда. */
+    esp_err_t err = omnia_lcd_set_backlight((uint8_t)(pct + 0.5f));
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_json(req, 200, "{\"ok\":true,\"applied\":false}");
+    }
+    if (err != ESP_OK) {
+        return send_err(req, OMNIA_WEB_ERR_AT32);
+    }
+    return send_json(req, 200, "{\"ok\":true,\"applied\":true}");
+}
+
 static esp_err_t h_wifi_get(httpd_req_t *req)
 {
     omnia_wifi_status_t wifi;
@@ -495,6 +526,7 @@ esp_err_t omnia_web_start(void)
         { .uri = "/",             .method = HTTP_GET,  .handler = h_index,      .user_ctx = NULL },
         { .uri = "/api/state",    .method = HTTP_GET,  .handler = h_state,      .user_ctx = NULL },
         { .uri = "/api/info",     .method = HTTP_GET,  .handler = h_info,       .user_ctx = NULL },
+        { .uri = "/api/backlight", .method = HTTP_POST, .handler = h_backlight, .user_ctx = NULL },
         { .uri = "/api/wifi",     .method = HTTP_GET,  .handler = h_wifi_get,   .user_ctx = NULL },
         { .uri = "/api/wifi",     .method = HTTP_POST, .handler = h_wifi_set,   .user_ctx = NULL },
         { .uri = "/api/wifi/forget", .method = HTTP_POST, .handler = h_wifi_forget, .user_ctx = NULL },

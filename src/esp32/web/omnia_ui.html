@@ -57,6 +57,8 @@
   .sw input:disabled+span{opacity:.45}
   input[type=text],input[type=password]{width:100%;font:inherit;font-size:16px;padding:12px;
     border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--txt)}
+  #bl::-webkit-slider-thumb{background:var(--warn);box-shadow:0 2px 8px rgba(255,180,84,.45)}
+  #bl::-moz-range-thumb{background:var(--warn)}
   #toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translate(-50%,80px);
     background:#233039;border:1px solid var(--line);padding:11px 17px;border-radius:11px;font-size:14px;
     opacity:0;transition:.22s;pointer-events:none;max-width:92vw;text-align:center;z-index:9}
@@ -116,6 +118,17 @@
   </div>
   <div class="note">Тон 1 кГц, −6 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
   <div class="note" id="toneInfo"></div>
+</section>
+
+<!-- Экран -->
+<section class="card">
+  <div class="lbl">Экран</div>
+  <div class="row">
+    <span class="note">Яркость</span>
+    <b id="blTxt" style="font-variant-numeric:tabular-nums">—</b>
+  </div>
+  <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
+  <div class="note" id="blNote">ШИМ 5 кГц. Недоступно, если дисплей не подключён.</div>
 </section>
 
 <!-- Wi-Fi -->
@@ -224,6 +237,10 @@ function render(){
   $("mclkSw").disabled = !on || !(state.mclk && state.mclk.known);
   if (!on) {
     $("volTxt").textContent = "—";
+    if (typeof state.backlight === "number") {
+      $("bl").value = state.backlight;
+      $("blTxt").textContent = state.backlight + " %";
+    }
     $("toneBtn").textContent = "Тестовый тон";
     $("toneInfo").textContent = "";
     $("link").textContent = "AT32 не отвечает";
@@ -262,6 +279,11 @@ function render(){
   $("dDc").textContent = state.dc_fault ? "да" : "нет";
   $("dVbus").textContent = state.vbus ? "есть" : "нет";
   $("dBp").textContent = state.bit_perfect ? "да" : "нет";
+
+  $("bl").value = state.backlight;
+  $("blTxt").textContent = state.backlight + " %";
+  $("bl").disabled = false;
+  $("blNote").classList.remove("warn");
 
   renderWifi();
 }
@@ -303,6 +325,25 @@ $("vol").oninput = e => {
   volTimer = setTimeout(() => {
     if (volPending !== null){ send("/api/volume", {db:volPending}); volPending = null; }
   }, 170);
+};
+
+let blTimer = null;
+$("bl").oninput = e => {
+  const v = +e.target.value;
+  $("blTxt").textContent = v + " %";
+  clearTimeout(blTimer);
+  blTimer = setTimeout(async () => {
+    try {
+      const r = await api("/api/backlight", {percent:v});
+      if (r && r.applied === false) {
+        $("blNote").textContent = "Дисплей не подключён — яркость не применить";
+        $("blNote").classList.add("warn");
+      } else {
+        $("blNote").textContent = "ШИМ 5 кГц. Недоступно, если дисплей не подключён.";
+        $("blNote").classList.remove("warn");
+      }
+    } catch(err){ toast(err.message, "bad"); }
+  }, 120);
 };
 
 $("muteBtn").onclick = () => send("/api/mute", {on:!state.muted, hard:true});
