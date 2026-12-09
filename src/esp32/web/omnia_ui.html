@@ -138,6 +138,7 @@
   <div class="kv"><span>Адрес</span><b id="wifiIp">—</b></div>
   <div class="kv"><span>Точка доступа</span><b id="wifiAp">—</b></div>
   <div class="kv hide" id="rssiRow"><span>Уровень</span><b id="wifiRssi">—</b></div>
+  <div class="kv hide" id="reasonRow"><span>Причина отказа</span><b id="wifiReason">—</b></div>
   <details style="margin-top:10px">
     <summary>Подключить к домашнему роутеру</summary>
     <div style="margin-top:10px">
@@ -147,7 +148,7 @@
         <button id="wifiSave">Сохранить и подключить</button>
         <button id="wifiForget">Забыть сеть</button>
       </div>
-      <div class="note">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
+      <div class="note" id="wifiHint">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
     </div>
   </details>
 </section>
@@ -297,6 +298,37 @@ function renderWifi(){
   $("wifiAp").textContent = w.ap_ssid || "—";
   $("rssiRow").classList.toggle("hide", !w.sta_connected);
   $("wifiRssi").textContent = (w.rssi || 0) + " dBm";
+
+  /* Причина отказа: показываем только когда STA не подключён, но попытка была.
+   * reason 0 = отключений не было, такой строке в UI делать нечего. */
+  const reason = w.last_disconnect_reason || 0;
+  const showReason = !w.sta_connected && reason > 0;
+  $("reasonRow").classList.toggle("hide", !showReason);
+  if (showReason){
+    const txt = w.last_disconnect_text ? ` — ${w.last_disconnect_text}` : "";
+    $("wifiReason").textContent = `reason ${reason}${txt}`;
+    $("wifiReason").classList.add("warn");
+  } else {
+    $("wifiReason").classList.remove("warn");
+  }
+
+  /* Подсказка под формой: типичные причины для роутера WPA2. */
+  const hint = $("wifiHint");
+  if (hint){
+    if (reason === 15 || reason === 204 || reason === 202 || reason === 14){
+      hint.textContent = "Неверный пароль. Для WPA2 нужен пароль от 8 символов; " +
+                         "проверьте, что сеть на 2,4 ГГц (не 5 ГГц) и не включён WPA3-only.";
+      hint.classList.add("warn");
+    } else if (reason === 201 || reason === 210 || reason === 211){
+      hint.textContent = "Сеть не найдена. Проверьте имя (регистр и пробелы важны), " +
+                         "канал и диапазон 2,4 ГГц; скрытые сети не поддерживаются.";
+      hint.classList.add("warn");
+    } else {
+      hint.textContent = "Если роутер недоступен, OMNIA сама вернётся в точку доступа — " +
+                         "управление не потеряется.";
+      hint.classList.remove("warn");
+    }
+  }
 }
 
 /* ---------- действия ---------- */
@@ -376,7 +408,10 @@ $("wifiSave").onclick = async () => {
   const ssid = $("ssid").value.trim();
   if (!ssid){ toast("Введите имя сети", "bad"); return; }
   try {
-    await api("/api/wifi", {ssid:ssid, pass:$("pass").value});
+    const r = await api("/api/wifi", {ssid:ssid, pass:$("pass").value});
+    /* 200 приходит до переключения режима (иначе сокет рвётся и ответ не доходит),
+     * поэтому «подключение…» — нормальное состояние сразу после сохранения. */
+    if (r && r.ok) toast("Настройки сохранены, подключаемся…", "good");
     toast("Сохраняю… OMNIA переподключится", "good");
     $("pass").value = "";
   } catch(e){ toast(e.message, "bad"); }

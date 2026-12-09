@@ -39,15 +39,70 @@ static const char *TAG = "omnia_wifi";
 #define WIFI_FAIL_BIT       BIT1
 #define STA_CONNECT_TIMEOUT_MS  30000U    /* сколько ждём роутер перед откатом */
 #define STA_LOST_TIMEOUT_MS     60000U    /* сколько терпим пропажу роутера */
+/* Пауза перед сменой режима Wi-Fi: HTTP-ответ должен уйти до разрыва сокета. */
+#define APPLY_DELAY_MS          300U
+
+/* Определены ниже, нужны выше: обработчику событий и omnia_wifi_start(). */
+static void configure_ap(void);
+static void apply_timer_cb(TimerHandle_t t);
 
 static omnia_wifi_cfg_t    g_cfg;
 static omnia_wifi_status_t g_status;
 static EventGroupHandle_t  g_events;
 static TimerHandle_t       g_watchdog;
+static TimerHandle_t       g_apply_timer;
 static char                g_ap_pass[OMNIA_WIFI_AP_PASS_LEN + 1];
 static esp_netif_t        *g_ap_netif;
 static esp_netif_t        *g_sta_netif;
 static bool                g_events_registered;
+
+/* ==========================================================================
+ *  Причины отказа роутера
+ * ========================================================================== */
+
+/* Расшифровка reason из WIFI_EVENT_STA_DISCONNECTED. Числа — из
+ * wifi_err_reason_t (esp_wifi_types_generic.h): UI не должен заставлять
+ * пользователя гуглить «reason 15». */
+static const char *reason_text(uint8_t reason)
+{
+    switch (reason) {
+    case 1:   return "неизвестная причина";
+    case 2:   return "истёк таймер авторизации";
+    case 4:   return "истёк таймер ассоциации";
+    case 5:   return "слишком много клиентов на роутере";
+    case 14:  return "ошибка MIC (неверный пароль или шифрование)";
+    case 15:  return "таймаут 4-way handshake — чаще всего неверный пароль";
+    case 16:  return "таймаут обновления группового ключа";
+    case 17:  return "несовпадение параметров шифрования";
+    case 18:  return "роутер отверг групповой шифр";
+    case 19:  return "роутер отверг парный шифр";
+    case 20:  return "роутер отверг AKM (WPA3/SAE?)";
+    case 23:  return "отказ 802.1X";
+    case 24:  return "набор шифров отвергнут (WPA3?)";
+    case 204: return "таймаут handshake — чаще всего неверный пароль";
+    case 200: return "пропали beacon-кадры роутера";
+    case 201: return "сеть не найдена (SSID/канал/5 ГГц?)";
+    case 202: return "роутер отверг авторизацию — проверьте пароль";
+    case 203: return "роутер отверг ассоциацию";
+    case 205: return "не удалось установить соединение";
+    case 210: return "сеть есть, но её защита не поддерживается";
+    case 211: return "сеть не найдена из-за порога authmode";
+    case 212: return "сеть не найдена из-за порога RSSI";
+    default:  return "причина не расшифрована";
+    }
+}
+
+void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0U) {
+        return;
+    }
+    if (reason == 0U) {
+        snprintf(out, out_cap, "отключений не было");
+        return;
+    }
+    snprintf(out, out_cap, "%s", reason_text(reason));
+}
 
 /* ==========================================================================
  *  NVS
@@ -117,15 +172,40 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
             g_status.sta_connected = 0U;
             g_status.rssi = 0;
-            if (g_status.state == OMNIA_WIFI_STATE_STA_CONNECTED) {
-                ESP_LOGW(TAG, "Роутер пропал (reason %d), переподключаемся", d->reason);
+
+            /* Причина пишется в лог ВСЕГДА. Раньше это делалось только при
+             * state == STA_CONNECTED, поэтому провал первой попытки (неверный
+             * пароль, WPA3, канал) вообще не попадал в лог — оставалось только
+             * гадать, почему роутер не пустил. */
+            g_status.last_disconnect_reason = d->reason;
+            const bool was_connected = (g_status.state == OMNIA_WIFI_STATE_STA_CONNECTED);
+            ESP_LOGW(TAG, "STA «%s» отключён: reason %u (%s)%s",
+                     g_cfg.sta_ssid, (unsigned)d->reason, reason_text(d->reason),
+                     was_connected ? " — роутер пропал, переподключаемся"
+                                   : " — подключиться не удалось");
+            /* В событии есть точный SSID, который видел STA (длина без мусора).
+             * ssid_len — uint8_t из IDF, но в поле ssid всего 32 байта: обрезаем,
+             * чтобы %.*s не прочитал за границей структуры даже при мусоре. */
+            const unsigned sid_len = (d->ssid_len > 32U) ? 32U : d->ssid_len;
+            ESP_LOGI(TAG, "Событие: ssid_len=%u ssid=\"%.*s\" rssi=%d",
+                     sid_len, (int)sid_len, (const char *)d->ssid, (int)d->rssi);
+
+            if (was_connected) {
                 g_status.state = OMNIA_WIFI_STATE_STA_CONNECTING;
             }
             if ((g_cfg.mode == OMNIA_WIFI_MODE_STA) && !g_cfg.ap_always) {
                 /* Чтобы не потерять доступ: AP поднимаем сразу, STA продолжает
                  * переподключаться в фоне — при успехе AP погасим. */
                 g_cfg.mode = OMNIA_WIFI_MODE_APSTA;
-                esp_wifi_set_mode(WIFI_MODE_APSTA);
+                const esp_err_t merr = esp_wifi_set_mode(WIFI_MODE_APSTA);
+                if (merr != ESP_OK) {
+                    ESP_LOGE(TAG, "Режим APSTA не включился: %s", esp_err_to_name(merr));
+                }
+                /* configure_ap() здесь ОБЯЗАТЕЛЕН: при старте в STA конфиг AP
+                 * был отложен (ESP_ERR_WIFI_MODE), и без повторного вызова
+                 * softAP поднимается без SSID — именно поэтому «OMNIA-SETUP»
+                 * пропадала из списка сетей после отката. */
+                configure_ap();
                 g_status.state = OMNIA_WIFI_STATE_FALLBACK_AP;
                 g_status.fallback_count++;
             }
@@ -166,12 +246,18 @@ static void watchdog_cb(TimerHandle_t t)
 {
     (void)t;
     if (g_status.state == OMNIA_WIFI_STATE_STA_CONNECTING) {
-        ESP_LOGW(TAG, "STA не поднялся за %u мс — откат в AP «%s»",
-                 (unsigned)STA_CONNECT_TIMEOUT_MS, OMNIA_WIFI_AP_SSID);
+        ESP_LOGW(TAG, "STA не поднялся за %u мс — откат в AP «%s», последняя причина: %u (%s)",
+                 (unsigned)STA_CONNECT_TIMEOUT_MS, OMNIA_WIFI_AP_SSID,
+                 (unsigned)g_status.last_disconnect_reason,
+                 reason_text(g_status.last_disconnect_reason));
         g_status.state = OMNIA_WIFI_STATE_FALLBACK_AP;
         g_status.fallback_count++;
         g_cfg.mode = OMNIA_WIFI_MODE_APSTA;
-        esp_wifi_set_mode(WIFI_MODE_APSTA);
+        const esp_err_t merr = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (merr != ESP_OK) {
+            ESP_LOGE(TAG, "Режим APSTA не включился: %s", esp_err_to_name(merr));
+        }
+        configure_ap();   /* без этого softAP останется без SSID — см. DISCONNECTED */
         esp_wifi_connect();
     }
 }
@@ -245,6 +331,9 @@ esp_err_t omnia_wifi_start(void)
 
     g_watchdog = xTimerCreate("wifi_wd", pdMS_TO_TICKS(STA_CONNECT_TIMEOUT_MS), pdFALSE,
                               NULL, watchdog_cb);
+    /* Одноразовый таймер переключения режима: см. apply_timer_cb(). */
+    g_apply_timer = xTimerCreate("wifi_apply", pdMS_TO_TICKS(APPLY_DELAY_MS), pdFALSE,
+                                 NULL, apply_timer_cb);
 
     memset(&g_cfg, 0, sizeof(g_cfg));
     memset(&g_status, 0, sizeof(g_status));
@@ -285,13 +374,69 @@ esp_err_t omnia_wifi_start(void)
     return ESP_OK;
 }
 
+/* Переключение режима, отложенное на APPLY_DELAY_MS.
+ *
+ * Зачем откладывать: esp_wifi_set_mode() рвёт текущее соединение, в том числе
+ * TCP-сокет, через который пришёл POST /api/wifi. Если переключать режим прямо
+ * в обработчике, ответ уходит уже некуда:
+ *     httpd_sock_err: error in send : 113   (EHOSTUNREACH)
+ * Поэтому HTTP-ответ формируется сразу, а Wi-Fi перестраивается чуть позже —
+ * браузер успевает получить 200 OK. */
+static void apply_timer_cb(TimerHandle_t t)
+{
+    (void)t;
+    if (g_cfg.mode == OMNIA_WIFI_MODE_AP) {
+        const esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Режим AP не включился: %s", esp_err_to_name(err));
+        }
+        configure_ap();
+        g_status.state = OMNIA_WIFI_STATE_AP;
+        return;
+    }
+
+    /* Стартуем с APSTA: пока STA не получил IP, точка доступа уже доступна,
+     * иначе при неверном пароле пользователь потеряет управление. */
+    const wifi_mode_t mode = (g_cfg.mode == OMNIA_WIFI_MODE_STA) ? WIFI_MODE_APSTA
+                                                                 : mode_to_idf(g_cfg.mode);
+    const esp_err_t merr = esp_wifi_set_mode(mode);
+    if (merr != ESP_OK) {
+        ESP_LOGE(TAG, "Режим APSTA не включился: %s", esp_err_to_name(merr));
+    }
+    configure_ap();
+    if (configure_sta() != ESP_OK) {
+        ESP_LOGW(TAG, "Конфиг STA не применён — остаёмся в AP");
+        g_status.state = OMNIA_WIFI_STATE_FALLBACK_AP;
+        return;
+    }
+    ESP_LOGI(TAG, "Подключаемся к «%s» (%u байт), пароль %u байт",
+             g_cfg.sta_ssid, (unsigned)strlen(g_cfg.sta_ssid),
+             (unsigned)strlen(g_cfg.sta_pass));
+    g_status.state = OMNIA_WIFI_STATE_STA_CONNECTING;
+    esp_wifi_disconnect();
+    esp_wifi_connect();
+    /* Отсчёт отката начинаем здесь, а не в момент HTTP-запроса: до срабатывания
+     * таймера STA ещё не пытался подключиться. */
+    if (g_watchdog) xTimerStart(g_watchdog, 0);
+}
+
 esp_err_t omnia_wifi_apply(const omnia_wifi_cfg_t *cfg, bool save_nvs)
 {
     if (!cfg) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (strlen(cfg->sta_ssid) > OMNIA_WIFI_SSID_MAX ||
-        strlen(cfg->sta_pass) > OMNIA_WIFI_PASS_MAX) {
+    const size_t ssid_len = strlen(cfg->sta_ssid);
+    const size_t pass_len = strlen(cfg->sta_pass);
+    if (ssid_len > OMNIA_WIFI_SSID_MAX || pass_len > OMNIA_WIFI_PASS_MAX) {
+        ESP_LOGW(TAG, "Отклонено: SSID %u байт (max %u), пароль %u байт (max %u)",
+                 (unsigned)ssid_len, (unsigned)OMNIA_WIFI_SSID_MAX,
+                 (unsigned)pass_len, (unsigned)OMNIA_WIFI_PASS_MAX);
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* WPA2 требует минимум 8 символов. Пустой пароль — открытая сеть, это ок;
+     * 1..7 символов роутер всё равно отвергнет, лучше сказать сразу. */
+    if (pass_len > 0U && pass_len < 8U) {
+        ESP_LOGW(TAG, "Пароль короче 8 символов — WPA2 его не примет");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -303,27 +448,24 @@ esp_err_t omnia_wifi_apply(const omnia_wifi_cfg_t *cfg, bool save_nvs)
     }
     strncpy(g_status.sta_ssid, g_cfg.sta_ssid, sizeof(g_status.sta_ssid) - 1U);
 
-    if (g_cfg.mode == OMNIA_WIFI_MODE_AP) {
-        esp_wifi_set_mode(WIFI_MODE_AP);
-        configure_ap();
-        g_status.state = OMNIA_WIFI_STATE_AP;
-    } else {
-        /* Стартуем с APSTA: пока STA не получил IP, точка доступа уже доступна,
-         * иначе при неверном пароле пользователь потеряет управление. */
-        esp_wifi_set_mode(g_cfg.mode == OMNIA_WIFI_MODE_STA ? WIFI_MODE_APSTA
-                                                            : mode_to_idf(g_cfg.mode));
-        configure_ap();
-        if (configure_sta() != ESP_OK) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        ESP_LOGI(TAG, "Подключаемся к «%s»", g_cfg.sta_ssid);
-        g_status.state = OMNIA_WIFI_STATE_STA_CONNECTING;
-        esp_wifi_disconnect();
-        esp_wifi_connect();
-        if (g_watchdog) xTimerStart(g_watchdog, 0);
-    }
+    /* Точный SSID — в лог: в логах пользователя из-за кодировки «,» не читалась,
+     * а длину и побайтовое содержимое видно всегда. */
+    ESP_LOGI(TAG, "Применение конфига: SSID «%s» (%u байт), режим %d",
+             g_cfg.sta_ssid, (unsigned)ssid_len, (int)g_cfg.mode);
+
     if (save_nvs) {
         save_cfg();
+    }
+
+    if (!g_apply_timer) {
+        /* Таймера нет (не инициализировались) — применяем синхронно. */
+        apply_timer_cb(NULL);
+        return ESP_OK;
+    }
+    /* Ответ на HTTP уйдёт раньше, чем режим сменится. */
+    if (xTimerChangePeriod(g_apply_timer, pdMS_TO_TICKS(APPLY_DELAY_MS), 0) != pdPASS) {
+        ESP_LOGW(TAG, "Таймер переключения не взведён — применяем сразу");
+        apply_timer_cb(NULL);
     }
     return ESP_OK;
 }

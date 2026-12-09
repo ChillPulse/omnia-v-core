@@ -148,9 +148,13 @@ static esp_err_t build_state_json(char *out, size_t cap)
     char ap_ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
     char sta_ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
     char ip[24];
+    char reason_text[96];
+    char reason_json[160];
     json_escape(wifi.ap_ssid, ap_ssid, sizeof(ap_ssid));
     json_escape(wifi.sta_ssid, sta_ssid, sizeof(sta_ssid));
     omnia_wifi_get_ip(ip, sizeof(ip));
+    omnia_wifi_reason_text(wifi.last_disconnect_reason, reason_text, sizeof(reason_text));
+    json_escape(reason_text, reason_json, sizeof(reason_json));
 
     const char *wifi_state = wifi_state_name(wifi.state);
     int n;
@@ -166,7 +170,8 @@ static esp_err_t build_state_json(char *out, size_t cap)
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
-            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s}}",
+            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
+            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
             (unsigned long)st.sample_rate_hz,
             st.muted ? "true" : "false",
             (double)st.current_vol_db,
@@ -186,17 +191,20 @@ static esp_err_t build_state_json(char *out, size_t cap)
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
-            wifi.sta_connected ? "true" : "false");
+            wifi.sta_connected ? "true" : "false",
+            (unsigned)wifi.last_disconnect_reason, reason_json);
     } else {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
-            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s}}",
+            "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
+            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
-            wifi.sta_connected ? "true" : "false");
+            wifi.sta_connected ? "true" : "false",
+            (unsigned)wifi.last_disconnect_reason, reason_json);
     }
     return (n > 0 && (size_t)n < cap) ? ESP_OK : ESP_FAIL;
 }
@@ -436,22 +444,26 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
     char sta[OMNIA_WIFI_SSID_MAX * 2 + 8];
     char ip[24];
     char ap_pass[OMNIA_WIFI_AP_PASS_LEN + 1];
+    char reason_text[96];
+    char reason_json[160];
     json_escape(wifi.ap_ssid, ap, sizeof(ap));
     json_escape(wifi.sta_ssid, sta, sizeof(sta));
     omnia_wifi_get_ip(ip, sizeof(ip));
     omnia_wifi_get_ap_password(ap_pass, sizeof(ap_pass));
+    omnia_wifi_reason_text(wifi.last_disconnect_reason, reason_text, sizeof(reason_text));
+    json_escape(reason_text, reason_json, sizeof(reason_json));
 
-    char buf[384];
+    char buf[480];
     const int n = snprintf(buf, sizeof(buf),
         "{\"ok\":true,\"state\":\"%s\",\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
         "\"sta_ssid\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
-        "\"fallback_count\":%lu}",
-        wifi.state == OMNIA_WIFI_STATE_STA_CONNECTED ? "sta"
-            : wifi.state == OMNIA_WIFI_STATE_STA_CONNECTING ? "connecting"
-            : wifi.state == OMNIA_WIFI_STATE_FALLBACK_AP ? "fallback_ap" : "ap",
+        "\"fallback_count\":%lu,\"last_disconnect_reason\":%u,"
+        "\"last_disconnect_text\":\"%s\"}",
+        wifi_state_name(wifi.state),
         ap, ap_pass, sta, (int)wifi.rssi, ip,
         wifi.sta_connected ? "true" : "false",
-        (unsigned long)wifi.fallback_count);
+        (unsigned long)wifi.fallback_count,
+        (unsigned)wifi.last_disconnect_reason, reason_json);
     return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 

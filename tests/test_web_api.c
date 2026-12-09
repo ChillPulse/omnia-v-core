@@ -6,6 +6,11 @@
 
 #include "omnia_web_api.h"
 
+/* Те же пределы, что в omnia_wifi.h. Заголовок Wi-Fi тянет esp_err.h (IDF),
+ * а этот тест собирается голым gcc — поэтому дублируем числа. */
+#define OMNIA_WIFI_SSID_MAX 32
+#define OMNIA_WIFI_PASS_MAX 64
+
 static void test_json_flat_object(void)
 {
     const char *body = "{\"db\":-24.5}";
@@ -130,6 +135,49 @@ static void test_error_mapping(void)
     printf("[OK] Маппинг ошибок AT32/esp_err -> HTTP\n");
 }
 
+/* SSID с запятой — реальный баг с роутером «KNOPKA 2,4GHZ».
+ *
+ * Разборщик ищет значения по кавычкам, а не по запятым, поэтому запятая внутри
+ * строки допустима. Тест фиксирует это поведение, чтобы будущая «оптимизация»
+ * парсера не начала резать SSID по запятой. */
+static void test_ssid_with_comma(void)
+{
+    const char *body = "{\"ssid\":\"KNOPKA 2,4GHZ\",\"pass\":\"secret123\"}";
+    char ssid[OMNIA_WIFI_SSID_MAX + 1];
+    char pass[OMNIA_WIFI_PASS_MAX + 1];
+
+    assert(omnia_web_json_valid(body, strlen(body)));
+    assert(omnia_web_json_string(body, strlen(body), "ssid", ssid, sizeof(ssid)));
+    assert(strcmp(ssid, "KNOPKA 2,4GHZ") == 0);
+    assert(strlen(ssid) == 13U);          /* запятая и пробел на месте */
+
+    /* Порядок ключей не должен влиять на результат. */
+    const char *body2 = "{\"pass\":\"p,a,s,s\",\"ssid\":\"KNOPKA 2,4GHZ\"}";
+    memset(ssid, 0, sizeof(ssid));
+    assert(omnia_web_json_string(body2, strlen(body2), "ssid", ssid, sizeof(ssid)));
+    assert(strcmp(ssid, "KNOPKA 2,4GHZ") == 0);
+    assert(omnia_web_json_string(body2, strlen(body2), "pass", pass, sizeof(pass)));
+    assert(strcmp(pass, "p,a,s,s") == 0);
+
+    /* Экранированная кавычка внутри SSID — законный JSON: "My \"Net\"".
+     * Сейчас такие имена отвергаются осознанно (см. omnia_web_json_string):
+     * лучше честный отказ, чем обрезанное имя сети. */
+    const char *body3 = "{\"ssid\":\"My \\\"Net\\\"\"}";
+    assert(!omnia_web_json_string(body3, strlen(body3), "ssid", ssid, sizeof(ssid)));
+
+    /* SSID по стандарту — до 32 байт. 33 отвергаем, 32 принимаем целиком. */
+    char big[64];
+    const int n = snprintf(big, sizeof(big), "{\"ssid\":\"%s\"}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456");
+    assert(n > 0);
+    assert(strlen("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456") == 33U);
+    assert(!omnia_web_json_string(big, (size_t)n, "ssid", ssid, sizeof(ssid)));
+    const int n2 = snprintf(big, sizeof(big), "{\"ssid\":\"%s\"}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+    assert(n2 > 0);
+    assert(omnia_web_json_string(big, (size_t)n2, "ssid", ssid, sizeof(ssid)));
+    assert(strlen(ssid) == 32U);
+    printf("[OK] SSID с запятой и пробелом разбирается без искажений\n");
+}
+
 int main(void)
 {
     printf("=== Web-API: чистая логика (без ESP-IDF) ===\n");
@@ -138,6 +186,7 @@ int main(void)
     test_mute_and_fs();
     test_source_and_tone();
     test_error_mapping();
+    test_ssid_with_comma();
     printf("=== ВСЕ ТЕСТЫ WEB-API ПРОЙДЕНЫ ===\n");
     return 0;
 }
