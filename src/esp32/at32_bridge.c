@@ -35,6 +35,7 @@ static uint8_t               g_seq_counter    = 1U;
  * g_tx_mutex permits only one sender/query operation at a time. */
 static omnia_bridge_transaction_t g_transaction;
 static omnia_at32_status_t     g_cached_status;
+static bool                    g_status_mclk_known = false; /* AT32 >= 2.4.9 присылает mclk_en */
 static int64_t                 g_status_rx_us = 0;
 static omnia_signal_meters_t   g_cached_meters;
 static omnia_bt_meta_evt_t     g_cached_bt_meta;
@@ -111,12 +112,15 @@ static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *paylo
         return;
     }
 
-    if (hdr->cmd == OMNIA_EVT_STATUS && flags == 0U && hdr->payload_len == sizeof(omnia_at32_status_t)) {
+    if (hdr->cmd == OMNIA_EVT_STATUS && flags == 0U &&
+        omnia_at32_status_len_is_compatible(hdr->payload_len)) {
         omnia_at32_status_t st;
-        memcpy(&st, payload, sizeof(st));
+        bool mclk_known = false;
+        (void)omnia_at32_status_from_wire(payload, hdr->payload_len, &st, &mclk_known);
 
         xSemaphoreTake(g_state_lock, portMAX_DELAY);
         g_cached_status = st;
+        g_status_mclk_known = mclk_known;
         g_status_rx_us = esp_timer_get_time();
         xSemaphoreGive(g_state_lock);
 
@@ -407,6 +411,15 @@ void omnia_at32_get_latest_status(omnia_at32_status_t *out_status)
     xSemaphoreGive(g_state_lock);
 }
 
+bool omnia_at32_status_mclk_known(void)
+{
+    if (!g_state_lock) return false;
+    xSemaphoreTake(g_state_lock, portMAX_DELAY);
+    const bool known = g_status_mclk_known;
+    xSemaphoreGive(g_state_lock);
+    return known;
+}
+
 bool omnia_at32_get_recent_status(omnia_at32_status_t *out_status, uint32_t max_age_ms)
 {
     if (!out_status || !g_state_lock) return false;
@@ -523,4 +536,10 @@ esp_err_t omnia_at32_send_bt_ctrl(omnia_bt_action_t action, uint8_t param)
         .param  = param
     };
     return omnia_at32_send_cmd_sync(OMNIA_CMD_BT_CTRL, &cmd, sizeof(cmd), 45U);
+}
+
+esp_err_t omnia_at32_set_mclk(bool enable)
+{
+    const omnia_mclk_cmd_t cmd = { .mclk_enable = enable ? 1U : 0U };
+    return omnia_at32_send_cmd_sync(OMNIA_CMD_MCLK_CFG, &cmd, sizeof(cmd), 150U);
 }

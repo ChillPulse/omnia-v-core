@@ -52,11 +52,31 @@ class BenchTest(unittest.TestCase):
             return self.reads.pop(0) if self.reads else b''
 
     def test_info_and_status_in_one_read(self):
-        info, status = bytes(18), bytes(25)
+        info, status = bytes(18), bytes(26)
         dev = self.FakeSerial([self.event(1, 0x85, 2, info) + self.event(7, 0x80, 0, status)])
         link = b.Link(dev)
         self.assertEqual(link.info(), info)
         self.assertEqual(link.status(), status)  # tail of the previous serial read was retained
+
+    def test_legacy_25_byte_status_still_accepted(self):
+        """AT32 2.4.0..2.4.8 присылает 25 байт без mclk_en — скрипт должен работать."""
+        legacy = bytes(25)
+        link = b.Link(self.FakeSerial([self.event(7, 0x80, 0, legacy)]))
+        self.assertEqual(link.status(), legacy)
+        self.assertIsNone(b.status_fields(legacy)['mclk_en'])
+
+    def test_status_fields_offsets(self):
+        """Раскладка omnia_at32_status_t (packed): проверяем ключевые смещения."""
+        raw = bytearray(26)
+        b.struct.pack_into('<I', raw, 0, 48000)
+        raw[6], raw[7], raw[8], raw[13] = 1, 0, 3, 0
+        b.struct.pack_into('<H', raw, 14, 7)
+        b.struct.pack_into('<f', raw, 16, -24.0)
+        raw[23], raw[24], raw[25] = 0, 2, 1
+        f = b.status_fields(bytes(raw))
+        self.assertEqual((f['fs_hz'], f['muted'], f['source'], f['clips']), (48000, 1, 3, 7))
+        self.assertAlmostEqual(f['vol_db'], -24.0, places=4)
+        self.assertEqual((f['k2'], f['amp_mute_mode'], f['mclk_en']), (0, 2, 1))
 
     def test_ack_requires_flags_and_success_status(self):
         ack = self.event(1, 0x82, 2, b'\x01\x00')

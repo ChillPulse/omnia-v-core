@@ -1,0 +1,44 @@
+/**
+ * @file    omnia_web.h
+ * @brief   HTTP-сервер управления OMNIA (esp_http_server).
+ *
+ *          Истина о состоянии — OMNIA_EVT_STATUS от AT32 (см.
+ *          docs/WEB_UI_ARCHITECTURE_RU.md). Веб-слой только шлёт команды и
+ *          отдаёт последний статус; никакого «оптимистичного» UI.
+ */
+
+#ifndef OMNIA_WEB_H
+#define OMNIA_WEB_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Заголовок, который обязана прислать любая изменяющая запрос: защита от CSRF
+ * из браузера на другом сайте. Значение фиксированное: "1". */
+#define OMNIA_WEB_CSRF_HEADER   "X-OMNIA"
+#define OMNIA_WEB_CSRF_VALUE    "1"
+
+/* Поднять HTTP-сервер (порт 80) и зарегистрировать все эндпоинты.
+ * Вызывать после omnia_wifi_start(): адрес берётся из активного интерфейса. */
+esp_err_t omnia_web_start(void);
+
+/* Остановить сервер (для сценария «переключение Wi-Fi»). */
+void omnia_web_stop(void);
+
+/* Подмена источника состояния для хостовых тестов; в прошивке — NULL. */
+typedef struct {
+    esp_err_t (*status_json)(char *out, size_t cap);
+    esp_err_t (*apply_cmd)(uint8_t cmd, const void *payload, size_t len, uint32_t timeout_ms);
+    esp_err_t (*tone)(bool on, float hz, float dbfs, uint8_t seconds);
+} omnia_web_hooks_t;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OMNIA_WEB_H */

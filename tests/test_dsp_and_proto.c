@@ -431,6 +431,41 @@ static void test_amp_control_protocol(void)
     printf("[OK] AMP_CTRL_CFG и статус усилителя: framing + CRC + поля\n");
 }
 
+
+/* Статус 2.4.9: 26 байт с mclk_en. Статус 2.4.0..2.4.8 — 25 байт.
+ * ESP32 обязан принимать обе длины, иначе обновление одного чипа ломает связь. */
+static void test_status_length_compat_and_mclk(void)
+{
+    omnia_at32_status_t st = {0}, out;
+    bool known = false;
+
+    st.sample_rate_hz = 44100U;
+    st.muted = 1U;
+    st.mclk_en = 1U;
+    st.amp_mute_mode = OMNIA_AMP_MUTE_ACTIVE_HIGH_PP;
+
+    _Static_assert(sizeof(omnia_at32_status_t) == OMNIA_AT32_STATUS_LEN_MCLK, "status size");
+    assert(omnia_at32_status_len_is_compatible(OMNIA_AT32_STATUS_LEN_LEGACY));
+    assert(omnia_at32_status_len_is_compatible(OMNIA_AT32_STATUS_LEN_MCLK));
+    assert(!omnia_at32_status_len_is_compatible(24U));
+    assert(!omnia_at32_status_len_is_compatible(27U));
+
+    /* Новый статус: mclk_en доходит, признак известности = true. */
+    assert(omnia_at32_status_from_wire(&st, sizeof(st), &out, &known));
+    assert(known && out.mclk_en == 1U && out.sample_rate_hz == 44100U && out.muted == 1U);
+
+    /* Старый 25-байтный статус: остальные поля читаются, mclk_en неизвестен. */
+    assert(omnia_at32_status_from_wire(&st, OMNIA_AT32_STATUS_LEN_LEGACY, &out, &known));
+    assert(!known && out.amp_mute_mode == OMNIA_AMP_MUTE_ACTIVE_HIGH_PP);
+
+    /* Мусорная длина не должна «утекать» в кэш статуса. */
+    assert(!omnia_at32_status_from_wire(&st, 40U, &out, &known));
+
+    /* Команда MCLK: ровно один байт, иначе AT32 ответит ERR_INVALID_ARG. */
+    _Static_assert(sizeof(omnia_mclk_cmd_t) == 1, "mclk cmd size");
+    printf("[OK] Совместимость EVT_STATUS 25/26 байт + поле mclk_en\n");
+}
+
 int main(void)
 {
     printf("=== Запуск модульных тестов OMNIA v2.2 (24-Bit Direct) ===\n");
@@ -443,6 +478,7 @@ int main(void)
     test_farrow_asrc_24bit_sine_and_drift_servo();
     test_usb_trigger_and_bt_meta_protocol();
     test_amp_control_protocol();
-    printf("=== ВСЕ 8 НАБОРОВ ТЕСТОВ УСПЕШНО ПРОЙДЕНЫ ===\n");
+    test_status_length_compat_and_mclk();
+    printf("=== ВСЕ 9 НАБОРОВ ТЕСТОВ УСПЕШНО ПРОЙДЕНЫ ===\n");
     return 0;
 }

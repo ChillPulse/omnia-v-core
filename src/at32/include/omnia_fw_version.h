@@ -18,7 +18,7 @@
 
 #define OMNIA_FW_MAJOR 2U
 #define OMNIA_FW_MINOR 4U
-#define OMNIA_FW_PATCH 0U
+#define OMNIA_FW_PATCH 9U
 
 #if !defined(OMNIA_FW_GIT_DESCRIBE)
 #define OMNIA_FW_GIT_DESCRIBE "unknown"

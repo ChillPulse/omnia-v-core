@@ -2,7 +2,8 @@
  *  @brief Минимальный драйвер TENSTAR 2.8" ST7789 через 8-битную шину 8080 (esp_lcd_i80_bus).
  *         Только для стендовой проверки экрана; полноценный LVGL UI — отдельный этап.
  *
- *         Медленные линии: LCD_CS / LCD_RST / LCD_BL — через PCF8574T @ 0x27 (I2C).
+ *         Медленные линии: LCD_CS / LCD_RST / SD_CS — через PCF8574T @ 0x27 (I2C).
+ *         Подсветка: GPIO17 через аппаратный LEDC (плавная яркость 0..100 %).
  *         Шина данных: D0..D7 = GPIO9..16, WR = GPIO38, DC = GPIO2.
  *         Кадровый буфер 240x320 RGB565 (~150 КБ) выделяется во внутренней SRAM (DMA).
  *
@@ -35,8 +36,12 @@ void omnia_lcd_update_status(uint32_t fs_hz, float vol_db);
 /* Индикация MUTE (перерисовывает только при изменении состояния). */
 void omnia_lcd_set_mute(bool muted);
 
-/* Подсветка: 0 = выкл, 1..100 = вкл (PCF8574T не умеет ШИМ — см. omnia_pins.h). */
+/* Подсветка: 0..100 % через ШИМ (LEDC, GPIO17). 0 = полностью погашено.
+ * До omnia_lcd_init() вернёт ESP_ERR_INVALID_STATE (ШИМ ещё не настроен). */
 esp_err_t omnia_lcd_set_backlight(uint8_t percent);
+
+/* Текущая заданная яркость 0..100 % (для Web-UI). */
+uint8_t omnia_lcd_get_backlight(void);
 
 /* Прямое управление выводом PCF8574T (например, LCD_CS). */
 esp_err_t omnia_lcd_pcf_set(uint8_t pin, bool high);
