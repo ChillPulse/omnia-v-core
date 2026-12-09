@@ -83,7 +83,11 @@ echo "== Host: Web Wi-Fi — синтаксис с IDF-заглушками =="
 # Ловит опечатки в полях событий ESP-IDF (например, ssid_len/rssi в
 # wifi_event_sta_disconnected_t) без сборки под xtensa. Заглушки в .arena/.
 if [ -d .arena/idfstub ]; then
-  gcc -fsyntax-only -Wall -Wextra -Werror -std=gnu17 \
+  # -O2 обязателен: -Wformat-truncation включается только с оптимизацией,
+  # а IDF собирает именно так и с -Werror=all. Без -O2 усечение snprintf
+  # (например "OMNIA %s" в буфер под короткое имя) проходит незамеченным.
+  gcc -fsyntax-only -O2 -Wall -Wextra -Werror -Wformat=2 -Wformat-truncation=2 \
+    -Wstringop-truncation -Wmaybe-uninitialized -std=gnu17 \
     -I.arena/idfstub -Ishared -Isrc/esp32/include -Isrc/esp32/web \
     src/esp32/web/omnia_wifi.c src/esp32/web/omnia_web.c src/esp32/omnia_mdns.c
   echo "[OK] omnia_wifi.c / omnia_web.c / omnia_mdns.c компилируются"
