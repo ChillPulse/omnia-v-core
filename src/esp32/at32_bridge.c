@@ -25,6 +25,13 @@ static const char *TAG = "omnia_at32_link";
 #define BRIDGE_TX_BUF_SIZE      1024
 #define BRIDGE_MAX_RETRIES      3
 #define BRIDGE_RX_PARTIAL_TIMEOUT_MS 250U /* experimental; processing gap */
+/* Keepalive. AT32 глушит тракт, если 3 с не видел НИ ОДНОГО кадра от ESP32
+ * (uart_link.c: OMNIA_UART_WATCHDOG_TIMEOUT_MS 3000). Раньше PING слал только
+ * omnia_tone — и при обычном стриминге (вход «Стример») тишина в UART длилась
+ * дольше 3 с: звук пропадал и возвращался рывками.
+ * 700 мс — с запасом: даже пара потерянных PING не доходят до порога. */
+#define BRIDGE_KEEPALIVE_MS     700U
+#define BRIDGE_KEEPALIVE_TIMEOUT_MS 150U   /* PING не критичен: не ждём долго */
 
 static SemaphoreHandle_t     g_tx_mutex       = NULL;
 static SemaphoreHandle_t     g_reply_sem      = NULL;
@@ -41,6 +48,11 @@ static omnia_signal_meters_t   g_cached_meters;
 static omnia_bt_meta_evt_t     g_cached_bt_meta;
 static uint8_t                 g_prev_vbus      = 0xFFU;
 static omnia_vbus_event_cb_t   g_vbus_cb        = NULL;
+static TaskHandle_t            g_keepalive_task = NULL;
+static volatile bool           g_keepalive_run  = false;
+/* Признак «сейчас идёт команда»: пока он взведён, keepalive молчит, чтобы не
+ * занимать g_tx_mutex и не задерживать ответ на действие пользователя. */
+static volatile bool           g_cmd_in_flight  = false;
 
 /* Сохраняемая в NVS настройка включаемой Триггер-функции звуковой карты USB-DAC */
 static omnia_usb_trigger_cfg_t g_usb_trig_cfg = {
@@ -171,6 +183,26 @@ static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *paylo
     }
 }
 
+/* Keepalive: PING каждые BRIDGE_KEEPALIVE_MS, пока не идёт другая команда.
+ *
+ * Почему отдельной задачей, а не из главного цикла: главный цикл может
+ * залипнуть на LCD/логе, а AT32 при этом уже считает свои 3 с.
+ * Почему PING, а не просто «что-нибудь»: AT32 на любой валидный кадр сбрасывает
+ * watchdog, а PING — самая дешёвая команда без payload. */
+static void keepalive_task(void *arg)
+{
+    (void)arg;
+    while (g_keepalive_run) {
+        if (!g_cmd_in_flight) {
+            (void)omnia_at32_send_cmd_sync(OMNIA_CMD_PING, NULL, 0U,
+                                           BRIDGE_KEEPALIVE_TIMEOUT_MS);
+        }
+        vTaskDelay(pdMS_TO_TICKS(BRIDGE_KEEPALIVE_MS));
+    }
+    g_keepalive_task = NULL;
+    vTaskDelete(NULL);
+}
+
 static void uart_rx_task(void *arg)
 {
     (void)arg;
@@ -232,8 +264,16 @@ esp_err_t omnia_at32_bridge_init(omnia_vbus_event_cb_t vbus_cb)
         ESP_LOGE(TAG, "Не удалось создать задачу UART RX");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "Канал связи с AT32F403 запущен (UART1 TX=GPIO%d, RX=GPIO%d @ %u бод)",
-             OMNIA_ESP_AT32_TX_GPIO, OMNIA_ESP_AT32_RX_GPIO, (unsigned)OMNIA_UART_DEFAULT_BAUD);
+    /* Keepalive: без него AT32 глушит звук через 3 с тишины в UART. */
+    g_keepalive_run = true;
+    if (xTaskCreatePinnedToCore(keepalive_task, "at32_keepalive", 3072, NULL, 5, NULL, 0) != pdPASS) {
+        g_keepalive_run = false;
+        ESP_LOGE(TAG, "Не удалось создать задачу keepalive — AT32 будет глушить звук");
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "Канал связи с AT32F403 запущен (UART1 TX=GPIO%d, RX=GPIO%d @ %u бод, PING %u мс)",
+             OMNIA_ESP_AT32_TX_GPIO, OMNIA_ESP_AT32_RX_GPIO,
+             (unsigned)OMNIA_UART_DEFAULT_BAUD, (unsigned)BRIDGE_KEEPALIVE_MS);
     return ESP_OK;
 }
 
@@ -262,12 +302,19 @@ static omnia_bridge_transaction_t bridge_finish(void)
 esp_err_t omnia_at32_send_cmd_sync(uint8_t cmd, const void *payload, uint16_t len, uint32_t timeout_ms)
 {
     uint8_t frame[OMNIA_PROTO_MAX_FRAME_SIZE];
+    /* PING от keepalive не считается «командой пользователя»: иначе флаг
+     * мигал бы каждые 700 мс и keepalive блокировал бы сам себя. */
+    const bool mark_busy = (cmd != OMNIA_CMD_PING);
+    if (mark_busy) {
+        g_cmd_in_flight = true;
+    }
     xSemaphoreTake(g_tx_mutex, portMAX_DELAY);
     const uint8_t seq = g_seq_counter++;
     const size_t frame_bytes = omnia_proto_build_frame(
         frame, sizeof(frame), OMNIA_FLAG_ACK_REQ, seq, cmd, payload, len);
     if (frame_bytes == 0U) {
         xSemaphoreGive(g_tx_mutex);
+        if (mark_busy) g_cmd_in_flight = false;
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -296,6 +343,9 @@ esp_err_t omnia_at32_send_cmd_sync(uint8_t cmd, const void *payload, uint16_t le
         ESP_LOGW(TAG, "Повтор отправки команды 0x%02X (попытка %d/%d)", cmd, attempt + 1, BRIDGE_MAX_RETRIES);
     }
     xSemaphoreGive(g_tx_mutex);
+    if (mark_busy) {
+        g_cmd_in_flight = false;
+    }
     return result;
 }
 

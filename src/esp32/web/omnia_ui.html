@@ -188,7 +188,11 @@
 <script>
 "use strict";
 const CSRF = {"X-OMNIA":"1","Content-Type":"application/json"};
-let state = null, busy = false, volTimer = null, volPending = null;
+let state = null;   /* busy расщеплён: см. scanBusy — команды не глотаются */
+/* Громкость: пока пользователь тянет ползунок или не пришёл ACK, старый
+ * /api/state не должен перетирать значение (отсюда были «откаты к −24 дБ»). */
+let volDragging = false, volPending = null, volAckPending = false, volTimer = null;
+let scanBusy = false;   /* только скан: он долгий и его нельзя запускать дважды */
 
 const $ = id => document.getElementById(id);
 
@@ -266,8 +270,18 @@ function render(){
     return;
   }
 
-  $("volTxt").textContent = state.vol_db.toFixed(1);
-  if (document.activeElement !== $("vol")) $("vol").value = state.vol_db;
+  /* Ползунок — «хозяин» значения, пока его тянут или пока не подтверждён ACK.
+   * Раньше условие было только про activeElement, но на телефоне фокус уходит
+   * с range сразу после touchend — и опрос каждую секунду возвращал бегунок
+   * к старому vol_db. */
+  const volLocal = (volPending !== null) ? volPending : null;
+  const volShow = (volLocal !== null) ? volLocal : state.vol_db;
+  $("volTxt").textContent = volShow.toFixed(1);
+  if (!volDragging && !volAckPending && volLocal === null) {
+    $("vol").value = state.vol_db;
+  } else {
+    $("vol").value = volShow;
+  }
   $("muteBtn").textContent = state.muted ? "СНЯТЬ MUTE" : "MUTE";
   $("muteBtn").classList.toggle("sel", state.muted);
 
@@ -363,12 +377,15 @@ function renderWifi(){
 }
 
 /* ---------- действия ---------- */
+/* Команды больше НЕ глотаются глобальным busy.
+ *
+ * Раньше busy взводился на каждую команду: если пользователь жал MUTE во время
+ * ещё не завершившегося запроса громкости, команда молча терялась — «кнопка не
+ * сработала». HTTP-сервер (max_open_sockets=4) и g_tx_mutex в мосте сами
+ * сериализуют доступ, поэтому лишний флаг в UI только вредил. */
 async function send(path, body){
-  if (busy) return;
-  busy = true;
   try { await api(path, body); await tick(); }
   catch(e){ toast(e.message, "bad"); }
-  finally { busy = false; }
 }
 
 async function tick(){
@@ -381,13 +398,34 @@ async function tick(){
   }
 }
 
+/* Ползунок громкости.
+ *
+ * Правила (каждое — из конкретного бага):
+ *  1) volDragging взводится на время жеста: опрос /api/state не трогает бегунок;
+ *  2) дебаунс 140 мс: во время движения уходит НЕ больше одного запроса;
+ *  3) отправляется только ПОСЛЕДНЕЕ значение (volPending), без очереди;
+ *  4) пока не пришёл ACK — volAckPending держит бегунок на локальном значении;
+ *  5) ошибка -> честно возвращаемся к состоянию с устройства.
+ */
+$("vol").onpointerdown = () => { volDragging = true; };
+$("vol").onpointerup = () => { volDragging = false; };
+$("vol").onblur = () => { volDragging = false; };
+
 $("vol").oninput = e => {
-  $("volTxt").textContent = (+e.target.value).toFixed(1);
-  volPending = +e.target.value;
+  const v = +e.target.value;
+  volPending = v;
+  $("volTxt").textContent = v.toFixed(1);   /* цифры только из своего значения */
   clearTimeout(volTimer);
   volTimer = setTimeout(() => {
-    if (volPending !== null){ send("/api/volume", {db:volPending}); volPending = null; }
-  }, 170);
+    if (volPending === null) return;
+    const send_val = volPending;
+    volPending = null;
+    volAckPending = true;
+    // без queue(): новый жест отменяет предыдущий запрос, а не ждёт его
+    api("/api/volume", {db:send_val})
+      .then(() => { volAckPending = false; tick(); })
+      .catch(err => { volAckPending = false; toast(err.message, "bad"); tick(); });
+  }, 140);
 };
 
 let blTimer = null;
@@ -490,18 +528,19 @@ function renderNets(r){
 }
 
 $("scanBtn").onclick = async () => {
-  if (busy) return;
-  $("scanNote").classList.remove("warn");
-  $("scanNote").textContent = "Сканирую…";
+  if (scanBusy) return;
+  scanBusy = true;                      /* защита от двойного тапа */
   try {
-    const r = await api("/api/wifi/scan?start=1");
-    if (r && r.busy){ pollScan(15); return; }
+    $("scanNote").classList.remove("warn");
+    $("scanNote").textContent = "Сканирую…";
+    await api("/api/wifi/scan?start=1");
+    await pollScan(15);
   } catch(e){
     $("scanNote").textContent = "Не удалось запустить скан: " + e.message;
     $("scanNote").classList.add("warn");
-    return;
+  } finally {
+    scanBusy = false;                   /* иначе кнопка сработала бы один раз */
   }
-  pollScan(15);
 };
 
 $("wifiSave").onclick = async () => {
