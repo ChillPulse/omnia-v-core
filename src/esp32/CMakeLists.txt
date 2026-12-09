@@ -31,9 +31,12 @@ set(OMNIA_ESP32_SOURCES
 )
 
 # Публичные заголовки компонента
+# esp32/ в списке нужен для lcd_st7789.h: его подключают и main.c, и web/omnia_web.c
+# (main.c находил заголовок «рядом с собой», web/ — нет, отсюда была ошибка сборки).
 set(OMNIA_ESP32_INCLUDE_DIRS
     esp32/include
     esp32/web
+    esp32
     ../shared
 )
 

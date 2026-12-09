@@ -19,6 +19,9 @@ static const char *TAG = "omnia_tone";
 #define TONE_HEARTBEAT_US      500000LL   /* PING, пока тон активен */
 #define TONE_STATUS_MAX_AGE_MS 2500U     /* та же граница, что у UI «offline» */
 
+/* Критическая секция портируется на многоядерный ESP32-S3: taskENTER_CRITICAL
+ * здесь требует portMUX_TYPE (в отличие от одноядерного FreeRTOS). */
+static portMUX_TYPE s_start_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool     s_running;
 /* «Захват» на время старта: между решением запустить и фактическим стартом
  * (5 команд AT32) UI не должен запустить второй тон. */
@@ -74,12 +77,12 @@ esp_err_t omnia_tone_stop(void)
 omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t seconds)
 {
     /* Атомарный захват: только один старт одновременно (httpd + консоль). */
-    taskENTER_CRITICAL();
+    taskENTER_CRITICAL(&s_start_mux);
     const bool busy = s_running || s_starting;
     if (!busy) {
         s_starting = true;
     }
-    taskEXIT_CRITICAL();
+    taskEXIT_CRITICAL(&s_start_mux);
     if (busy) {
         return OMNIA_TONE_ERR_ALREADY_RUNNING;
     }
