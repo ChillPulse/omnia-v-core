@@ -74,14 +74,19 @@ gcc -O2 -Wall -Wextra -Werror -Isrc/esp32/web \
   tests/test_web_assets.c src/esp32/web/omnia_ui_html.c -o /tmp/omnia-test-web-assets
 /tmp/omnia-test-web-assets
 
+echo "== Host: mDNS (вопрос/ответ, реальные байты пакета) =="
+gcc -O2 -Wall -Wextra -Werror -std=gnu17 -Isrc/esp32/include \
+  tests/test_mdns.c src/esp32/omnia_mdns_parse.c -o /tmp/omnia-test-mdns
+/tmp/omnia-test-mdns
+
 echo "== Host: Web Wi-Fi — синтаксис с IDF-заглушками =="
 # Ловит опечатки в полях событий ESP-IDF (например, ssid_len/rssi в
 # wifi_event_sta_disconnected_t) без сборки под xtensa. Заглушки в .arena/.
 if [ -d .arena/idfstub ]; then
   gcc -fsyntax-only -Wall -Wextra -Werror -std=gnu17 \
     -I.arena/idfstub -Ishared -Isrc/esp32/include -Isrc/esp32/web \
-    src/esp32/web/omnia_wifi.c src/esp32/web/omnia_web.c
-  echo "[OK] omnia_wifi.c / omnia_web.c компилируются"
+    src/esp32/web/omnia_wifi.c src/esp32/web/omnia_web.c src/esp32/omnia_mdns.c
+  echo "[OK] omnia_wifi.c / omnia_web.c / omnia_mdns.c компилируются"
 else
   echo "[SKIP] .arena/idfstub отсутствует (локальные заглушки, не в git)"
 fi

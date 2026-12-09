@@ -23,6 +23,8 @@ set(OMNIA_ESP32_SOURCES
     esp32/ir_nec.c
     esp32/ir_receiver.c
     esp32/lcd_st7789.c
+    esp32/omnia_mdns.c
+    esp32/omnia_mdns_parse.c
     esp32/omnia_tone.c
     esp32/rgb_lubdub.c
     esp32/web/omnia_ui_html.c      # АВТОГЕНЕРАЦИЯ: scripts/gen_web_assets.py

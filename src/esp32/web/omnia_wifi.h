@@ -21,6 +21,8 @@ extern "C" {
 #define OMNIA_WIFI_SSID_MAX     32
 #define OMNIA_WIFI_PASS_MAX     64
 #define OMNIA_WIFI_AP_SSID      "OMNIA-SETUP"
+#define OMNIA_WIFI_MDNS_HOST    "omnia"      /* -> http://omnia.local */
+#define OMNIA_WIFI_SCAN_MAX     20           /* сколько сетей отдаём в UI */
 #define OMNIA_WIFI_AP_PASS_LEN  8       /* пароль AP = 8 символов из MAC */
 
 typedef enum {
@@ -43,6 +45,15 @@ typedef struct {
     bool    ap_always;              /* держать AP и при успешном STA */
 } omnia_wifi_cfg_t;
 
+/* Одна найденная сеть — ровно то, что нужно для списка в UI. */
+typedef struct {
+    char    ssid[OMNIA_WIFI_SSID_MAX + 1];
+    int8_t  rssi;
+    uint8_t channel;
+    uint8_t authmode;               /* wifi_auth_mode_t, 0 = открытая */
+    uint8_t secure;                 /* authmode != OPEN */
+} omnia_wifi_ap_t;
+
 typedef struct {
     omnia_wifi_state_t state;
     char     ap_ssid[OMNIA_WIFI_SSID_MAX + 1];
@@ -51,6 +62,11 @@ typedef struct {
     uint8_t  sta_connected;
     uint32_t fallback_count;        /* сколько раз откатывались в AP */
     uint8_t  last_disconnect_reason;/* reason последнего DISCONNECTED (0 = не было) */
+    /* Скан сетей: результат последнего завершённого скана. */
+    uint8_t  scan_busy;
+    uint8_t  scan_count;
+    uint16_t scan_age_s;            /* сколько секунд результату (0 = только что) */
+    char     ip[16];                /* текущий адрес */
 } omnia_wifi_status_t;
 
 /* Инициализация esp_netif/esp_wifi и применение сохранённого конфига из NVS.
@@ -77,8 +93,20 @@ void omnia_wifi_get_ap_password(char *out, size_t out_cap);
  * Возвращает короткую русскую фразу; для неизвестного кода — «причина N». */
 void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap);
 
-/* Длина маски подсети и шлюз точки доступа (для подсказки в UI). */
+/* Шлюз точки доступа (для подсказки в UI). */
 #define OMNIA_WIFI_AP_IP "192.168.4.1"
+
+/* --- Скан эфира для выбора SSID в UI ---
+ * Асинхронно: esp_wifi_scan_start(block=false) и результат забирает обработчик
+ * WIFI_EVENT_SCAN_DONE. Синхронный вызов на 13 каналах держал бы HTTP-задачу
+ * секунды, а таймаут у браузера заметно короче.
+ * omnia_wifi_scan_start() -> ESP_OK | ESP_ERR_INVALID_STATE (уже идёт) |
+ *                            ESP_ERR_WIFI_STATE (STA ещё подключается). */
+esp_err_t omnia_wifi_scan_start(void);
+/* Название защиты по wifi_auth_mode_t: "open", "wpa2", "wpa2/wpa3", … */
+const char *omnia_wifi_auth_name(uint8_t authmode);
+/* Результат последнего скана (копия, безопасно вызывать из HTTP-задачи). */
+uint8_t omnia_wifi_scan_get(omnia_wifi_ap_t *out, uint8_t max);
 
 #ifdef __cplusplus
 }

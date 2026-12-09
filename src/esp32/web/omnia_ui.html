@@ -68,6 +68,15 @@
   details summary{cursor:pointer;color:var(--dim);font-size:13px;padding:4px 0}
   .kv{display:flex;justify-content:space-between;font-size:13px;color:var(--dim);padding:3px 0}
   .kv b{color:var(--txt);font-weight:500;font-variant-numeric:tabular-nums}
+.netlist{margin-top:8px;display:flex;flex-direction:column;gap:6px}
+.netlist:empty{display:none}
+.net{display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:10px;
+     background:#171b21;border:1px solid #262b33;cursor:pointer;text-align:left;color:inherit;
+     font:inherit;width:100%}
+.net:hover{border-color:#3b82f6}
+.net b{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net small{opacity:.65;font-size:12px;white-space:nowrap}
+.net .lock{opacity:.75;font-size:13px}
 </style>
 </head>
 <body>
@@ -136,12 +145,19 @@
   <div class="lbl">Wi-Fi</div>
   <div class="kv"><span>Состояние</span><b id="wifiState">—</b></div>
   <div class="kv"><span>Адрес</span><b id="wifiIp">—</b></div>
+  <div class="kv"><span>Имя в сети</span><b id="wifiMdns">—</b></div>
   <div class="kv"><span>Точка доступа</span><b id="wifiAp">—</b></div>
   <div class="kv hide" id="rssiRow"><span>Уровень</span><b id="wifiRssi">—</b></div>
+  <div class="note hide" id="apNote"></div>
   <div class="kv hide" id="reasonRow"><span>Причина отказа</span><b id="wifiReason">—</b></div>
   <details style="margin-top:10px">
     <summary>Подключить к домашнему роутеру</summary>
     <div style="margin-top:10px">
+      <div class="btns" style="margin-top:0">
+        <button id="scanBtn">Найти сети</button>
+      </div>
+      <div class="note" id="scanNote">Рядом с устройством. Список обновляется по нажатию.</div>
+      <div id="netList" class="netlist"></div>
       <input type="text" id="ssid" placeholder="Имя сети (SSID)" autocomplete="off" autocapitalize="off" spellcheck="false">
       <input type="password" id="pass" placeholder="Пароль" style="margin-top:8px" autocomplete="off">
       <div class="btns" style="margin-top:8px">
@@ -296,11 +312,26 @@ function renderWifi(){
   $("wifiState").textContent = names[w.state] || w.state || "—";
   $("wifiIp").textContent = w.ip || "—";
   $("wifiAp").textContent = w.ap_ssid || "—";
+  $("wifiMdns").textContent = "http://omnia.local/";
   $("rssiRow").classList.toggle("hide", !w.sta_connected);
   $("wifiRssi").textContent = (w.rssi || 0) + " dBm";
 
   /* Причина отказа: показываем только когда STA не подключён, но попытка была.
    * reason 0 = отключений не было, такой строке в UI делать нечего. */
+  /* STA подключён, но AP ещё держим (18 с после GOT_IP): предупреждаем, что
+   * страница, открытая по адресу точки доступа, скоро перестанет отвечать. */
+  const onAp = (w.state === "ap" || w.state === "fallback_ap" || (w.sta_connected && w.ap_ssid));
+  const note = $("apNote");
+  if (note){
+    if (w.sta_connected && onAp){
+      note.textContent = "Роутер подключён. Точка доступа выключится через несколько секунд — " +
+                         "дальше открывайте http://omnia.local/ или адрес " + (w.ip || "") + ".";
+      note.classList.remove("hide");
+    } else {
+      note.classList.add("hide");
+    }
+  }
+
   const reason = w.last_disconnect_reason || 0;
   const showReason = !w.sta_connected && reason > 0;
   $("reasonRow").classList.toggle("hide", !showReason);
@@ -402,6 +433,75 @@ $("toneBtn").onclick = async () => {
     toast(active ? "Тон остановлен" : "Тон включён (10 с)", "good");
   } catch(e){ toast(e.message, "bad"); }
   await tick();
+};
+
+/* ---------- скан сетей ---------- */
+function rssiBars(rssi){
+  if (rssi >= -55) return "▂▄▆█";
+  if (rssi >= -67) return "▂▄▆_";
+  if (rssi >= -78) return "▂▄__";
+  return "▂___";
+}
+
+async function pollScan(tries){
+  for (let i = 0; i < tries; i++){
+    await new Promise(r => setTimeout(r, 700));
+    let r;
+    try { r = await api("/api/wifi/scan"); } catch(e){ break; }
+    if (r && !r.busy){ renderNets(r); return; }
+    $("scanNote").textContent = "Сканирую… " + (i + 1);
+  }
+  $("scanNote").textContent = "Скан не завершился — попробуйте ещё раз.";
+  $("scanNote").classList.add("warn");
+}
+
+function renderNets(r){
+  const list = $("netList");
+  list.innerHTML = "";
+  const nets = (r && r.nets) || [];
+  if (!nets.length){
+    $("scanNote").textContent = "Сети не найдены. Проверьте, что 2,4 ГГц включён.";
+    return;
+  }
+  for (const n of nets){
+    const b = document.createElement("button");
+    b.className = "net";
+    const name = document.createElement("b");
+    name.textContent = n.ssid;
+    const sig = document.createElement("small");
+    sig.textContent = rssiBars(n.rssi) + " " + n.rssi + " dBm";
+    const lock = document.createElement("span");
+    lock.className = "lock";
+    lock.textContent = n.secure ? "🔒" : "○";
+    lock.title = n.auth || "";
+    b.appendChild(lock); b.appendChild(name); b.appendChild(sig);
+    b.onclick = () => {
+      $("ssid").value = n.ssid;
+      $("netList").innerHTML = "";
+      /* Если сеть открытая — пароль не нужен, и поле не должно мешать. */
+      $("pass").placeholder = n.secure ? "Пароль" : "Открытая сеть — пароль не нужен";
+      toast("Выбрано: " + n.ssid, "good");
+    };
+    list.appendChild(b);
+  }
+  $("scanNote").classList.remove("warn");
+  $("scanNote").textContent = "Найдено сетей: " + nets.length +
+    (r.age_s ? " (обновлено " + r.age_s + " с назад)" : "");
+}
+
+$("scanBtn").onclick = async () => {
+  if (busy) return;
+  $("scanNote").classList.remove("warn");
+  $("scanNote").textContent = "Сканирую…";
+  try {
+    const r = await api("/api/wifi/scan?start=1");
+    if (r && r.busy){ pollScan(15); return; }
+  } catch(e){
+    $("scanNote").textContent = "Не удалось запустить скан: " + e.message;
+    $("scanNote").classList.add("warn");
+    return;
+  }
+  pollScan(15);
 };
 
 $("wifiSave").onclick = async () => {

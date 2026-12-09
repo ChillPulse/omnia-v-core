@@ -41,20 +41,34 @@ static const char *TAG = "omnia_wifi";
 #define STA_LOST_TIMEOUT_MS     60000U    /* сколько терпим пропажу роутера */
 /* Пауза перед сменой режима Wi-Fi: HTTP-ответ должен уйти до разрыва сокета. */
 #define APPLY_DELAY_MS          300U
+/* После GOT_IP не гасим AP мгновенно: браузер должен успеть показать новый
+ * адрес и переподключиться, иначе пользователь видит «нет связи» и не понимает,
+ * что устройство уже в домашней сети. 18 с — внутри оговорённых 15–20 с. */
+#define AP_HOLD_AFTER_IP_MS     18000U
 
 /* Определены ниже, нужны выше: обработчику событий и omnia_wifi_start(). */
 static void configure_ap(void);
 static void apply_timer_cb(TimerHandle_t t);
+static void ap_hold_cb(TimerHandle_t t);
 
 static omnia_wifi_cfg_t    g_cfg;
 static omnia_wifi_status_t g_status;
 static EventGroupHandle_t  g_events;
 static TimerHandle_t       g_watchdog;
 static TimerHandle_t       g_apply_timer;
+static TimerHandle_t       g_ap_hold_timer;
 static char                g_ap_pass[OMNIA_WIFI_AP_PASS_LEN + 1];
 static esp_netif_t        *g_ap_netif;
 static esp_netif_t        *g_sta_netif;
 static bool                g_events_registered;
+
+/* Результат последнего скана. Заполняется в обработчике WIFI_EVENT_SCAN_DONE
+ * (задача Wi-Fi), читается из HTTP-задачи под спин-блокировкой: структура
+ * маленькая, копирование занимает микросекунды. */
+static omnia_wifi_ap_t     g_scan[OMNIA_WIFI_SCAN_MAX];
+static uint8_t             g_scan_n;
+static volatile uint32_t   g_scan_done_tick;   /* 0 = результата ещё не было */
+static portMUX_TYPE        g_scan_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* ==========================================================================
  *  Причины отказа роутера
@@ -92,6 +106,30 @@ static const char *reason_text(uint8_t reason)
     }
 }
 
+/* Название защиты для UI. WPA3 не поддерживается только в редких сборках,
+ * но пользователю важно видеть, чего ждать до ввода пароля. */
+static const char *auth_name(uint8_t authmode)
+{
+    switch (authmode) {
+    case 0:  return "open";
+    case 1:  return "wep";
+    case 2:  return "wpa";
+    case 3:  return "wpa2";
+    case 4:  return "wpa/wpa2";
+    case 5:  return "enterprise";
+    case 6:  return "wpa3";
+    case 7:  return "wpa2/wpa3";
+    case 8:  return "wapi";
+    case 9:  return "owe";
+    default: return "unknown";
+    }
+}
+
+const char *omnia_wifi_auth_name(uint8_t authmode)
+{
+    return auth_name(authmode);
+}
+
 void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap)
 {
     if (!out || out_cap == 0U) {
@@ -102,6 +140,98 @@ void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap)
         return;
     }
     snprintf(out, out_cap, "%s", reason_text(reason));
+}
+
+/* ==========================================================================
+ *  Скан эфира
+ * ========================================================================== */
+
+/* Забирает результат скана. Вызывается из обработчика события (задача Wi-Fi). */
+static void scan_collect(void)
+{
+    uint16_t n = 0;
+    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK || n == 0U) {
+        taskENTER_CRITICAL(&g_scan_mux);
+        g_scan_n = 0;
+        taskEXIT_CRITICAL(&g_scan_mux);
+        g_scan_done_tick = xTaskGetTickCount();
+        return;
+    }
+    if (n > OMNIA_WIFI_SCAN_MAX) {
+        n = OMNIA_WIFI_SCAN_MAX;
+    }
+    /* esp_wifi_scan_get_ap_records() освобождает внутренний буфер драйвера —
+     * вызывать обязательно, иначе следующий скан не начнётся. */
+    static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
+    uint16_t got = n;
+    if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
+        got = 0;
+    }
+
+    taskENTER_CRITICAL(&g_scan_mux);
+    g_scan_n = 0;
+    for (uint16_t i = 0; i < got && g_scan_n < OMNIA_WIFI_SCAN_MAX; ++i) {
+        /* Пустой SSID — служебная/скрытая сеть: в списке ей делать нечего. */
+        if (recs[i].ssid[0] == '\0') {
+            continue;
+        }
+        omnia_wifi_ap_t *a = &g_scan[g_scan_n];
+        memset(a, 0, sizeof(*a));
+        strncpy(a->ssid, (const char *)recs[i].ssid, sizeof(a->ssid) - 1U);
+        a->rssi     = recs[i].rssi;
+        a->channel  = recs[i].primary;
+        a->authmode = (uint8_t)recs[i].authmode;
+        a->secure   = (recs[i].authmode != WIFI_AUTH_OPEN) ? 1U : 0U;
+        g_scan_n++;
+    }
+    taskEXIT_CRITICAL(&g_scan_mux);
+
+    /* Сортировка по уровню — сильные сети первыми (вне критической секции). */
+    for (uint8_t i = 1; i < g_scan_n; ++i) {
+        const omnia_wifi_ap_t key = g_scan[i];
+        int j = (int)i - 1;
+        while (j >= 0 && g_scan[j].rssi < key.rssi) {
+            g_scan[j + 1] = g_scan[j];
+            --j;
+        }
+        g_scan[j + 1] = key;
+    }
+    g_scan_done_tick = xTaskGetTickCount();
+    ESP_LOGI(TAG, "Скан завершён: %u сетей", (unsigned)g_scan_n);
+}
+
+esp_err_t omnia_wifi_scan_start(void)
+{
+    if (g_status.scan_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    wifi_scan_config_t cfg = {0};
+    cfg.show_hidden = false;
+    /* active=true: на каждый канал шлём probe request — находит и сети,
+     * которые не светят SSID в beacon-кадрах. */
+    cfg.scan_type   = WIFI_SCAN_TYPE_ACTIVE;
+    cfg.scan_time.active.min = 40;    /* мс на канал: 13 каналов ~0.5-1.5 с */
+    cfg.scan_time.active.max = 120;
+    const esp_err_t err = esp_wifi_scan_start(&cfg, false);
+    if (err == ESP_OK) {
+        g_status.scan_busy = 1U;
+    }
+    return err;
+}
+
+uint8_t omnia_wifi_scan_get(omnia_wifi_ap_t *out, uint8_t max)
+{
+    if (!out || max == 0U) {
+        return 0;
+    }
+    taskENTER_CRITICAL(&g_scan_mux);
+    uint8_t n = g_scan_n;
+    if (n > max) {
+        n = max;
+    }
+    memcpy(out, g_scan, (size_t)n * sizeof(*out));
+    taskEXIT_CRITICAL(&g_scan_mux);
+    return n;
 }
 
 /* ==========================================================================
@@ -213,6 +343,10 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             if (g_events) xEventGroupClearBits(g_events, WIFI_CONNECTED_BIT);
             break;
         }
+        case WIFI_EVENT_SCAN_DONE:
+            g_status.scan_busy = 0U;
+            scan_collect();
+            break;
         case WIFI_EVENT_AP_START:
             ESP_LOGI(TAG, "AP «%s» поднят, пароль: %s", OMNIA_WIFI_AP_SSID, g_ap_pass);
             break;
@@ -228,11 +362,19 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (esp_wifi_sta_get_ap_info(&rec) == ESP_OK) {
             g_status.rssi = rec.rssi;
         }
-        /* STA заработал — если AP держали только как аварийный доступ, гасим его. */
+        /* STA заработал. AP гасим НЕ сразу: 18 с живут оба интерфейса, чтобы
+         * браузер получил новый IP и перерисовал страницу. Раньше режим
+         * переключался прямо здесь, и открытая вкладка «умирала» молча. */
         if (!g_cfg.ap_always && g_cfg.mode == OMNIA_WIFI_MODE_APSTA) {
-            g_cfg.mode = OMNIA_WIFI_MODE_STA;
-            esp_wifi_set_mode(WIFI_MODE_STA);
-            g_status.state = OMNIA_WIFI_STATE_STA_CONNECTED;
+            if (g_ap_hold_timer) {
+                (void)xTimerChangePeriod(g_ap_hold_timer,
+                                         pdMS_TO_TICKS(AP_HOLD_AFTER_IP_MS), 0);
+                ESP_LOGI(TAG, "Точка доступа «%s» останется ещё %u с (пока браузер "
+                              "переключится на новый адрес)",
+                         OMNIA_WIFI_AP_SSID, (unsigned)(AP_HOLD_AFTER_IP_MS / 1000U));
+            } else {
+                ap_hold_cb(NULL);
+            }
         }
         if (g_events) xEventGroupSetBits(g_events, WIFI_CONNECTED_BIT);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
@@ -334,9 +476,13 @@ esp_err_t omnia_wifi_start(void)
     /* Одноразовый таймер переключения режима: см. apply_timer_cb(). */
     g_apply_timer = xTimerCreate("wifi_apply", pdMS_TO_TICKS(APPLY_DELAY_MS), pdFALSE,
                                  NULL, apply_timer_cb);
+    g_ap_hold_timer = xTimerCreate("wifi_hold", pdMS_TO_TICKS(AP_HOLD_AFTER_IP_MS), pdFALSE,
+                                   NULL, ap_hold_cb);
 
     memset(&g_cfg, 0, sizeof(g_cfg));
     memset(&g_status, 0, sizeof(g_status));
+    g_scan_n = 0;
+    g_scan_done_tick = 0;
     g_cfg.mode = OMNIA_WIFI_MODE_AP;
     g_status.state = OMNIA_WIFI_STATE_AP;
 
@@ -372,6 +518,33 @@ esp_err_t omnia_wifi_start(void)
     }
     save_cfg();   /* фиксируем сгенерированный пароль AP, чтобы он не менялся */
     return ESP_OK;
+}
+
+/* Погасить AP, оставив только STA.
+ *
+ * Важно: при APSTA канал AP подчинён каналу STA (так работает coexistence в
+ * IDF), поэтому смена режима НЕ рвёт соединение с роутером — она лишь убирает
+ * лишний интерфейс. Пользователь в этот момент уже видит новый IP в UI. */
+static void ap_hold_cb(TimerHandle_t t)
+{
+    (void)t;
+    if (g_cfg.ap_always) {
+        return;   /* AP держим постоянно — так просил пользователь */
+    }
+    if (g_status.state != OMNIA_WIFI_STATE_STA_CONNECTED) {
+        return;   /* STA отвалился, пока ждали — AP трогать нельзя */
+    }
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "STA работает — точка доступа «%s» выключена", OMNIA_WIFI_AP_SSID);
+    } else {
+        /* На некоторых ревизиях IDF AP нельзя погасить без перезапуска STA.
+         * Тогда оставляем AP: доступ важнее «чистоты» режима. */
+        ESP_LOGW(TAG, "AP не выключилась (%s) — оставляем APSTA", esp_err_to_name(err));
+        return;
+    }
+    g_cfg.mode = OMNIA_WIFI_MODE_STA;
+    save_cfg();
 }
 
 /* Переключение режима, отложенное на APPLY_DELAY_MS.
@@ -413,6 +586,9 @@ static void apply_timer_cb(TimerHandle_t t)
              g_cfg.sta_ssid, (unsigned)strlen(g_cfg.sta_ssid),
              (unsigned)strlen(g_cfg.sta_pass));
     g_status.state = OMNIA_WIFI_STATE_STA_CONNECTING;
+    if (g_ap_hold_timer) {
+        (void)xTimerStop(g_ap_hold_timer, 0);   /* новый конфиг — старый отсчёт неактуален */
+    }
     esp_wifi_disconnect();
     esp_wifi_connect();
     /* Отсчёт отката начинаем здесь, а не в момент HTTP-запроса: до срабатывания
@@ -494,6 +670,12 @@ void omnia_wifi_get_status(omnia_wifi_status_t *out)
 {
     if (!out) return;
     *out = g_status;
+    omnia_wifi_get_ip(out->ip, sizeof(out->ip));
+    if (g_scan_done_tick != 0U) {
+        const uint32_t age_ms = (xTaskGetTickCount() - g_scan_done_tick) * portTICK_PERIOD_MS;
+        const uint32_t age_s = age_ms / 1000U;
+        out->scan_age_s = (age_s > 0xFFFFU) ? 0xFFFFU : (uint16_t)age_s;
+    }
     if (g_status.state == OMNIA_WIFI_STATE_STA_CONNECTED) {
         wifi_ap_record_t rec;
         if (esp_wifi_sta_get_ap_info(&rec) == ESP_OK) {
