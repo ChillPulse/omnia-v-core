@@ -90,6 +90,34 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('backlight', web)            # значение в /api/state (JSON-ключ)
         self.assertIn('api("/api/backlight"', ui)  # вызов из страницы
 
+    def test_web_assets_are_plain_c_array(self):
+        """Страница Web-UI — C-массив, а не EMBED_FILES.
+
+        Регресс: EMBED_FILES генерирует .S-файл, который PlatformIO не доставляет
+        до компилятора (сборка падала на Windows: "omnia_ui.html.S not found").
+        """
+        root_cmake = (ROOT / 'src/CMakeLists.txt').read_text()
+        comp_cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+
+        self.assertNotIn('EMBED_FILES', root_cmake)
+        self.assertIn('esp32/web/omnia_ui_html.c', comp_cmake)
+        # веб-слой берёт длину из константы, а не из символов _binary_*
+        self.assertIn('omnia_ui_html_len', web)
+        self.assertNotIn('_binary_omnia_ui', web)
+
+    def test_only_existing_headers_in_esp32_include(self):
+        """Все заголовки ESP32-части должны лежать в esp32/include/.
+
+        Иначе PlatformIO теряет их при сборке из подкаталогов (web/):
+        относительный путь «рядом с файлом» работает только для main.c.
+        """
+        sp = ROOT / 'src/esp32'
+        stray = sorted(h.name for h in sp.glob('*.h'))
+        self.assertEqual(stray, [], f'заголовки не в include/: {stray}')
+        for name in ('lcd_st7789.h', 'omnia_tone.h', 'omnia_esp32.h'):
+            self.assertTrue((sp / 'include' / name).is_file(), name)
+
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
         at32 = text.split('[env:at32f403_dsp]', 1)[1]

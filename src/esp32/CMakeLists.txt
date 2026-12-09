@@ -25,18 +25,18 @@ set(OMNIA_ESP32_SOURCES
     esp32/lcd_st7789.c
     esp32/omnia_tone.c
     esp32/rgb_lubdub.c
+    esp32/web/omnia_ui_html.c      # АВТОГЕНЕРАЦИЯ: scripts/gen_web_assets.py
     esp32/web/omnia_web.c
     esp32/web/omnia_web_api.c
     esp32/web/omnia_wifi.c
 )
 
 # Публичные заголовки компонента
-# esp32/ в списке нужен для lcd_st7789.h: его подключают и main.c, и web/omnia_web.c
-# (main.c находил заголовок «рядом с собой», web/ — нет, отсюда была ошибка сборки).
+# Все заголовки ESP32-части лежат в esp32/include/ — этот каталог гарантированно
+# виден из любого файла, включая web/ (иначе PlatformIO теряет lcd_st7789.h).
 set(OMNIA_ESP32_INCLUDE_DIRS
     esp32/include
     esp32/web
-    esp32
     ../shared
 )
 

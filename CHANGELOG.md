@@ -32,8 +32,9 @@
 - **`omnia_web_api`** (`src/esp32/web/omnia_web_api.c`): разбор плоского JSON,
   валидация команд и маппинг ошибок — чистый C без ESP-IDF, покрыт
   host-тестами (`tests/test_web_api.c`, в т.ч. под ASan/UBSan).
-- **Страница** (`src/esp32/web/omnia_ui.html`, встраивается в прошивку через
-  `EMBED_FILES`): громкость 0…−96 дБ с шагом 0,5 дБ, MUTE, Fs 44,1/48 кГц,
+- **Страница** (`src/esp32/web/omnia_ui.html`, встраивается генератором
+  `scripts/gen_web_assets.py` в C-массив `omnia_ui_html.c`): громкость 0…−96 дБ
+  с шагом 0,5 дБ, MUTE, Fs 44,1/48 кГц,
   переключение источников, сервисный тумблер MCLK, тестовый тон,
   настройка Wi-Fi и диагностика. Кнопка `PRESET_OP` и выключенные входы
   (BT/USB-DAC) **не отображаются**; повторный `POST` источника из старого
@@ -47,8 +48,13 @@
 - `scripts/omnia_bench.py`: `PROTO_VERSION=2`, `STATUS_WIRE_LEN=26`
   (принимает и 25 байт от старых прошивок), человекочитаемый `STATUS`,
   флаг `--mclk on|off` с проверкой фактического состояния после команды.
-- `src/CMakeLists.txt`: `EMBED_FILES "esp32/web/omnia_ui.html"`; зависимости
-  компонента дополнены `esp_wifi`, `esp_netif`, `esp_http_server`.
+- `src/esp32/CMakeLists.txt`: сгенерированный `omnia_ui_html.c` в списке
+  исходников; зависимости дополнены `esp_wifi`, `esp_netif`, `esp_http_server`.
+  **Почему не `EMBED_FILES`**: IDF генерирует для него `.S`-файл, который
+  PlatformIO не доставляет до компилятора — сборка падала на Windows
+  (`omnia_ui.html.S not found`). C-массив собирается одинаково везде.
+  После правки HTML нужно выполнить `python3 scripts/gen_web_assets.py`;
+  рассинхронизацию ловят `--check` и `tests/test_web_assets.c`.
 - **Плавная яркость экрана (ШИМ).** LCD_BL переведена с PCF8574T (только
   вкл/выкл) на прямой **GPIO17** через аппаратный LEDC (таймер 1, канал 1,
   5 кГц, 11 бит → 2048 шагов, `OMNIA_ESP_LCD_BL_PWM_*` в `shared/omnia_pins.h`).
@@ -63,6 +69,16 @@
   рабочий эндпоинт. `test_web_api.c` (JSON, диапазоны, коды ошибок), в
   `test_dsp_and_proto.c` — совместимость статуса 25/26 байт и размер
   `omnia_mclk_cmd_t`; в `test_bench.py` — legacy-статус и раскладка полей.
+
+### Исправления сборки (по логам локальной сборки заказчика)
+
+- `omnia_tone.c`: `taskENTER_CRITICAL()`/`taskEXIT_CRITICAL()` в многоядерном
+  ESP-IDF требуют `portMUX_TYPE` — добавлен `s_start_mux`
+  (`portMUX_INITIALIZER_UNLOCKED`), как в `audio_i2s_slave.c`.
+- `lcd_st7789.h` перенесён в `src/esp32/include/`: из `web/` он был не виден
+  (PlatformIO не подхватывал вложенный `src/esp32/CMakeLists.txt`).
+  Контрактный тест следит, чтобы заголовков вне `include/` не появлялось.
+- Web-UI: `EMBED_FILES` заменён на генерируемый C-массив (см. выше).
 
 Версия ядра DSP не меняется; wire-протокол расширен обратносовместимо
 (новое поле в конце статуса). **Требуется перепрошивка AT32 и ESP32.**

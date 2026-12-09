@@ -33,10 +33,11 @@
 
 static const char *TAG = "omnia_web";
 
-/* Страница лежит рядом с исходниками и встраивается IDF-ом (EMBED_FILES):
- * символ _binary_omnia_ui_html_start / _end. */
-extern const uint8_t omnia_ui_html_start[] asm("_binary_omnia_ui_html_start");
-extern const uint8_t omnia_ui_html_end[]   asm("_binary_omnia_ui_html_end");
+/* Страница — сгенерированный C-массив (scripts/gen_web_assets.py).
+ * Не EMBED_FILES: PlatformIO не доставляет .S-файл, который IDF для него
+ * генерирует, и сборка падает на Windows. Массив собирается везде. */
+extern const uint8_t  omnia_ui_html[];
+extern const uint32_t omnia_ui_html_len;
 
 #define OMNIA_WEB_STATUS_MAX_AGE_MS  2500U   /* > 2 периодов статуса AT32 (1 Гц), */
                                              /* docs: at32_age_ms > 2500 -> offline */
@@ -206,10 +207,9 @@ static esp_err_t build_state_json(char *out, size_t cap)
 
 static esp_err_t h_index(httpd_req_t *req)
 {
-    const size_t len = (size_t)(omnia_ui_html_end - omnia_ui_html_start);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    return httpd_resp_send(req, (const char *)omnia_ui_html_start, (ssize_t)len);
+    return httpd_resp_send(req, (const char *)omnia_ui_html, (ssize_t)omnia_ui_html_len);
 }
 
 static esp_err_t h_state(httpd_req_t *req)
