@@ -8,8 +8,9 @@
  *          выбор входа -> генератор -> UNMUTE. Ровно это делала стендовая
  *          консоль; Web-UI вызывает тот же код, чтобы поведение не разошлось.
  *
- *          Дополнительно: пока тон активен, ESP32 шлёт PING каждые 500 мс,
- *          иначе UART-watchdog AT32 приглушит тракт и тон «умрёт» сам.
+ *          Тон сам PING не шлёт: keepalive живёт в at32_bridge.c и работает
+ *          всегда, независимо от источника. Иначе UART-watchdog AT32 (3 с)
+ *          приглушил бы тракт и тон «умер» бы сам.
  */
 
 #ifndef OMNIA_TONE_H
@@ -46,7 +47,8 @@ omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t secon
 esp_err_t omnia_tone_stop(void);
 
 /* Периодический вызов из задачи (не чаще 100 мс): гасит тон по таймауту,
- * при пропаже телеметрии, включении K2 или DC-аварии, и шлёт keepalive PING. */
+ * при пропаже телеметрии, включении K2 или DC-аварии.
+ * Keepalive PING — забота at32_bridge.c (BRIDGE_KEEPALIVE_MS), не тона. */
 void omnia_tone_poll(void);
 
 bool     omnia_tone_is_running(void);

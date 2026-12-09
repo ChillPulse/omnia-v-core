@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "omnia_esp32.h"
@@ -321,16 +322,27 @@ typedef struct {
     uint8_t seconds;
 } tone_start_arg_t;
 
-/* Запуск тона вне httpd-задачи; результат пишем в лог (UI увидит факт по
- * /api/state: tone.active появится только после успешного старта). */
+/* Постоянный воркер запуска тона.
+ *
+ * Старт — это ~5 синхронных команд AT32 (до ~0,5 с), а httpd однопоточный:
+ * держать его нельзя, UI залипнет. Задача живёт всё время и берёт задания из
+ * очереди глубиной 1.
+ * Результат в лог; UI видит факт по /api/state (tone.active появится только
+ * после успешного старта). */
+static QueueHandle_t tone_queue;
+
 static void tone_start_task(void *pv)
 {
-    const tone_start_arg_t *a = (const tone_start_arg_t *)pv;
-    const omnia_tone_err_t err = omnia_tone_start(a->hz, a->dbfs, a->seconds);
-    if (err != OMNIA_TONE_OK) {
-        ESP_LOGW(TAG, "Тон не запущен: %s", omnia_tone_err_name(err));
+    (void)pv;
+    tone_start_arg_t a;
+    while (1) {
+        if (xQueueReceive(tone_queue, &a, portMAX_DELAY) == pdTRUE) {
+            const omnia_tone_err_t err = omnia_tone_start(a.hz, a.dbfs, a.seconds);
+            if (err != OMNIA_TONE_OK) {
+                ESP_LOGW(TAG, "Тон не запущен: %s", omnia_tone_err_name(err));
+            }
+        }
     }
-    vTaskDelete(NULL);
 }
 
 static esp_err_t h_tone(httpd_req_t *req)
@@ -380,12 +392,17 @@ static esp_err_t h_tone(httpd_req_t *req)
     /* Старт — это ~5 команд AT32 (до ~0,5 с), а httpd однопоточный: уводим в
      * задачу, иначе UI залипнет. Ошибки старта уйдут в лог, а UI увидит
      * отсутствие tone.active в /api/state. */
-    static tone_start_arg_t arg;
-    arg.hz = hz;
-    arg.dbfs = dbfs;
-    arg.seconds = (uint8_t)seconds;
-    if (xTaskCreate(tone_start_task, "omnia_tone_start", 4096, &arg, 4, NULL) != pdPASS) {
+    /* Раньше здесь создавалась НОВАЯ задача на каждый запрос, а omnia_tone_start()
+     * отказывал, пока идёт предыдущий старт. Двойной тап по «Тестовому тону»
+     * плодил висящие задачи. Теперь один раз создаём постоянного воркера с
+     * очередью глубиной 1: лишние запросы просто отклоняются. */
+    tone_start_arg_t arg = { .hz = hz, .dbfs = dbfs, .seconds = (uint8_t)seconds };
+    if (tone_queue == NULL) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
+    }
+    if (xQueueSend(tone_queue, &arg, 0) != pdTRUE) {
+        /* Воркер занят предыдущим стартом (~0,5 с) — просим повторить позже. */
+        return send_json(req, 409, "{\"ok\":false,\"error\":\"BUSY\"}");
     }
     return send_json(req, 202, "{\"ok\":true,\"starting\":true}");
 }
@@ -589,6 +606,23 @@ esp_err_t omnia_web_start(void)
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
     config.max_uri_handlers  = 24;
+
+    /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
+    if (tone_queue == NULL) {
+        tone_queue = xQueueCreate(1, sizeof(tone_start_arg_t));
+        if (!tone_queue) {
+            ESP_LOGE(TAG, "нет памяти под очередь тона");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    static bool tone_worker_started = false;
+    if (!tone_worker_started) {
+        if (xTaskCreate(tone_start_task, "omnia_tone_start", 4096, NULL, 4, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "не удалось создать воркер тона");
+            return ESP_ERR_NO_MEM;
+        }
+        tone_worker_started = true;
+    }
 
     const esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {

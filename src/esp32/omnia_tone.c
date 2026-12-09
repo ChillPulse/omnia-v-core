@@ -16,7 +16,6 @@
 
 static const char *TAG = "omnia_tone";
 
-#define TONE_HEARTBEAT_US      500000LL   /* PING, пока тон активен */
 #define TONE_STATUS_MAX_AGE_MS 2500U     /* та же граница, что у UI «offline» */
 
 /* Критическая секция портируется на многоядерный ESP32-S3: taskENTER_CRITICAL
@@ -27,7 +26,6 @@ static bool     s_running;
  * (5 команд AT32) UI не должен запустить второй тон. */
 static volatile bool s_starting;
 static int64_t  s_deadline_us;
-static int64_t  s_heartbeat_us;
 static float    s_freq_hz = OMNIA_TONE_DEFAULT_HZ;
 static float    s_dbfs    = OMNIA_TONE_DEFAULT_DBFS;
 
@@ -64,7 +62,6 @@ esp_err_t omnia_tone_stop(void)
     const esp_err_t err = omnia_at32_send_cmd_sync(OMNIA_CMD_MUTE, &mute, sizeof(mute), 80U);
 
     s_running = false;
-    s_heartbeat_us = 0;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "MUTE не подтверждён (%s): отключите питание, XSMT мог остаться включённым",
                  esp_err_to_name(err));
@@ -132,7 +129,6 @@ omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t secon
     s_running      = true;
     s_starting     = false;
     s_deadline_us  = esp_timer_get_time() + (int64_t)seconds * 1000000;
-    s_heartbeat_us = esp_timer_get_time();
     ESP_LOGW(TAG, "ТОН %.0f Гц, %u с (%.0f dBFS). Только стенд без усилителя!",
              (double)s_freq_hz, (unsigned)seconds, (double)s_dbfs);
     return OMNIA_TONE_OK;
@@ -145,10 +141,9 @@ void omnia_tone_poll(void)
     }
 
     const int64_t now = esp_timer_get_time();
-    if (now - s_heartbeat_us >= TONE_HEARTBEAT_US) {
-        s_heartbeat_us = now;
-        (void)omnia_at32_send_cmd_sync(OMNIA_CMD_PING, NULL, 0U, 100U);
-    }
+    /* PING здесь БОЛЬШЕ НЕ ШЛЁМ: keepalive переехал в at32_bridge.c и работает
+     * всегда, а не только при активном тоне. Два независимых источника PING
+     * давали бы лишний трафик и гонку за g_tx_mutex. */
 
     omnia_at32_status_t st;
     if (now >= s_deadline_us ||

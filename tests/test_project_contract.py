@@ -256,6 +256,70 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('esp_wifi_set_mode(WIFI_MODE_STA)', got_ip,
                          'AP нельзя гасить прямо в обработчике GOT_IP')
 
+    def test_keepalive_lives_in_bridge_not_tone(self):
+        """PING шлётся постоянно из at32_bridge, а не только при активном тоне.
+
+        Регресс с железа: вход «Тон» держался 3 с и звук пропадал — AT32 глушит
+        тракт, если 3 с не видел кадров (uart_link.c: OMNIA_UART_WATCHDOG_TIMEOUT_MS).
+        Keepalive жил в omnia_tone и работал только при активном тоне.
+        """
+        bridge = (ROOT / 'src/esp32/at32_bridge.c').read_text()
+        tone = (ROOT / 'src/esp32/omnia_tone.c').read_text()
+
+        # в мосте есть периодический PING и он короче watchdog AT32 (3000 мс)
+        import re
+        m = re.search(r'#define\s+BRIDGE_KEEPALIVE_MS\s+(\d+)U', bridge)
+        self.assertIsNotNone(m, 'BRIDGE_KEEPALIVE_MS не задан')
+        period = int(m.group(1))
+        self.assertLess(period, 3000, 'период PING должен быть меньше watchdog AT32')
+        self.assertGreaterEqual(period, 400, 'слишком частый PING забьёт UART')
+        self.assertIn('OMNIA_CMD_PING', bridge)
+        self.assertIn('keepalive_task', bridge)
+
+        # в тоне PING больше не отправляется
+        self.assertNotIn('OMNIA_CMD_PING', tone,
+                         'PING должен жить в at32_bridge, а не в omnia_tone')
+
+    def test_volume_slider_not_overwritten(self):
+        """Ползунок громкости: дебаунс, только последнее значение, без откатов.
+
+        Регресс с железа: бегунок дёргался и возвращался к −24 дБ, показывал
+        чужие цифры — опрос /api/state перетирал локальное значение.
+        """
+        import re
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        # состояние, защищающее от перезаписи
+        for flag in ('volDragging', 'volAckPending', 'volPending'):
+            self.assertIn(flag, ui, f'нет флага {flag}')
+        self.assertIn('!volDragging && !volAckPending', ui)
+
+        # Дебаунс ИМЕННО громкости — 120..150 мс. Ищем внутри блока обработчика
+        # громкости: рядом есть дебаунс подсветки (тоже 120 мс), и проверка
+        # «любая задержка в диапазоне» проходила бы даже при сломанной громкости.
+        start = ui.index('$("vol").oninput')
+        block = ui[start:ui.index('$("bl").oninput')]
+        delays = [int(x) for x in re.findall(r'\}, (\d+)\);', block)]
+        self.assertTrue(delays, 'в блоке громкости нет setTimeout с задержкой')
+        self.assertTrue(all(120 <= d <= 150 for d in delays),
+                        f'дебаунс громкости вне 120..150 мс: {delays}')
+        # ACK обязателен: без него ползунок отпускается раньше ответа устройства
+        self.assertIn('volAckPending = true', block)
+
+        # отправка громкости не идёт через send() с глобальным busy
+        self.assertIn('api("/api/volume"', ui)
+        self.assertNotIn('if (busy) return;', ui,
+                         'глобальный busy глотал команды — его не должно остаться')
+
+    def test_scan_dedups_repeater_ssid(self):
+        """Скан объединяет одинаковые SSID (роутер + репитер), беря сильнейший."""
+        merge = (ROOT / 'src/esp32/omnia_wifi_merge.c').read_text()
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        self.assertIn('omnia_wifi_scan_merge', wifi,
+                      'scan_collect должен использовать чистую функцию слияния')
+        self.assertIn('strcmp', merge)
+        self.assertIn('rssi > out[k].rssi', merge)
+
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
         at32 = text.split('[env:at32f403_dsp]', 1)[1]

@@ -13,6 +13,8 @@
 
 #include "omnia_wifi.h"
 
+#include "omnia_wifi_merge.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -162,42 +164,41 @@ static void scan_collect(void)
     }
     /* esp_wifi_scan_get_ap_records() освобождает внутренний буфер драйвера —
      * вызывать обязательно, иначе следующий скан не начнётся. */
-    static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
+    wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
     uint16_t got = n;
     if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
         got = 0;
     }
 
+    omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];
+    for (uint16_t i = 0; i < got && i < OMNIA_WIFI_SCAN_MAX; ++i) {
+        memset(&raw[i], 0, sizeof(raw[i]));
+        strncpy(raw[i].ssid, (const char *)recs[i].ssid, sizeof(raw[i].ssid) - 1U);
+        raw[i].rssi     = recs[i].rssi;
+        raw[i].channel  = recs[i].primary;
+        raw[i].authmode = (uint8_t)recs[i].authmode;
+    }
+
+    /* Слияние (дедупликация репитеров + сортировка) — чистая функция, покрыта
+     * host-тестом: роутер и репитер вещают один SSID с разных BSSID, а в списке
+     * нужна одна строка с сильнейшим уровнем. Работаем в локальном буфере, чтобы
+     * не держать блокировку во время строковых операций. */
+    omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];
+    const uint8_t out_n = omnia_wifi_scan_merge(raw, got, merged, OMNIA_WIFI_SCAN_MAX);
+
     taskENTER_CRITICAL(&g_scan_mux);
-    g_scan_n = 0;
-    for (uint16_t i = 0; i < got && g_scan_n < OMNIA_WIFI_SCAN_MAX; ++i) {
-        /* Пустой SSID — служебная/скрытая сеть: в списке ей делать нечего. */
-        if (recs[i].ssid[0] == '\0') {
-            continue;
-        }
-        omnia_wifi_ap_t *a = &g_scan[g_scan_n];
-        memset(a, 0, sizeof(*a));
-        strncpy(a->ssid, (const char *)recs[i].ssid, sizeof(a->ssid) - 1U);
-        a->rssi     = recs[i].rssi;
-        a->channel  = recs[i].primary;
-        a->authmode = (uint8_t)recs[i].authmode;
-        a->secure   = (recs[i].authmode != WIFI_AUTH_OPEN) ? 1U : 0U;
-        g_scan_n++;
+    g_scan_n = out_n;
+    for (uint8_t i = 0; i < out_n; ++i) {
+        memcpy(g_scan[i].ssid, merged[i].ssid, sizeof(g_scan[i].ssid));
+        g_scan[i].rssi     = merged[i].rssi;
+        g_scan[i].channel  = merged[i].channel;
+        g_scan[i].authmode = merged[i].authmode;
+        g_scan[i].secure   = merged[i].secure;
     }
     taskEXIT_CRITICAL(&g_scan_mux);
 
-    /* Сортировка по уровню — сильные сети первыми (вне критической секции). */
-    for (uint8_t i = 1; i < g_scan_n; ++i) {
-        const omnia_wifi_ap_t key = g_scan[i];
-        int j = (int)i - 1;
-        while (j >= 0 && g_scan[j].rssi < key.rssi) {
-            g_scan[j + 1] = g_scan[j];
-            --j;
-        }
-        g_scan[j + 1] = key;
-    }
     g_scan_done_tick = xTaskGetTickCount();
-    ESP_LOGI(TAG, "Скан завершён: %u сетей", (unsigned)g_scan_n);
+    ESP_LOGI(TAG, "Скан завершён: %u сетей (после объединения повторителей)", (unsigned)out_n);
 }
 
 esp_err_t omnia_wifi_scan_start(void)
