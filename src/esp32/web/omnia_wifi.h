@@ -50,6 +50,7 @@ typedef struct {
     int8_t   rssi;                  /* 0, если STA не подключён */
     uint8_t  sta_connected;
     uint32_t fallback_count;        /* сколько раз откатывались в AP */
+    uint8_t  last_disconnect_reason;/* reason последнего DISCONNECTED (0 = не было) */
 } omnia_wifi_status_t;
 
 /* Инициализация esp_netif/esp_wifi и применение сохранённого конфига из NVS.
@@ -71,6 +72,13 @@ void omnia_wifi_get_ip(char *out, size_t out_cap);
 
 /* Текущий пароль точки доступа (генерируется из MAC при первом запуске). */
 void omnia_wifi_get_ap_password(char *out, size_t out_cap);
+
+/* Расшифровка reason из WIFI_EVENT_STA_DISCONNECTED для логов и Web-UI.
+ * Возвращает короткую русскую фразу; для неизвестного кода — «причина N». */
+void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap);
+
+/* Длина маски подсети и шлюз точки доступа (для подсказки в UI). */
+#define OMNIA_WIFI_AP_IP "192.168.4.1"
 
 #ifdef __cplusplus
 }

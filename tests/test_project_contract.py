@@ -118,6 +118,60 @@ class ProjectContract(unittest.TestCase):
         for name in ('lcd_st7789.h', 'omnia_tone.h', 'omnia_esp32.h'):
             self.assertTrue((sp / 'include' / name).is_file(), name)
 
+    def test_wifi_disconnect_reason_logged_always(self):
+        """reason из STA_DISCONNECTED пишется в лог при любой попытке.
+
+        Регресс: лог был внутри if (state == STA_CONNECTED), поэтому провал
+        первой попытки (неверный пароль/WPA3/канал) не оставлял следов.
+        """
+        src = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        self.assertIn('g_status.last_disconnect_reason = d->reason;', src)
+        # лог не должен быть вложен в проверку «были подключены»
+        block = src[src.index('case WIFI_EVENT_STA_DISCONNECTED'):]
+        block = block[:block.index('case WIFI_EVENT_AP_START')]
+        log_at = block.index('ESP_LOGW(TAG, "STA')
+        guard_at = block.index('if (was_connected)')
+        self.assertLess(log_at, guard_at, 'ESP_LOGW должен быть до любых условий')
+
+    def test_wifi_ap_configured_after_fallback(self):
+        """После перехода в APSTA обязательно вызывается configure_ap().
+
+        Регресс: при старте в STA конфиг AP откладывался (ESP_ERR_WIFI_MODE),
+        и после отката softAP поднимался без SSID — «OMNIA-SETUP» исчезала
+        из списка сетей на телефоне.
+        """
+        src = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        for marker in ('case WIFI_EVENT_STA_DISCONNECTED', 'static void watchdog_cb'):
+            start = src.index(marker)
+            end = src.index('\n}\n', start)
+            block = src[start:end]
+            self.assertIn('WIFI_MODE_APSTA', block, marker)
+            self.assertIn('configure_ap();', block,
+                          f'{marker}: после set_mode(APSTA) нужен configure_ap()')
+
+    def test_wifi_apply_defers_mode_switch(self):
+        """Смена режима Wi-Fi откладывается, чтобы HTTP-ответ успел уйти.
+
+        esp_wifi_set_mode() рвёт TCP-сокет запроса -> «httpd_sock_err:
+        error in send : 113». Поэтому режим меняет таймер, а не сам apply().
+        """
+        src = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        self.assertIn('apply_timer_cb', src)
+        self.assertIn('xTimerChangePeriod(g_apply_timer', src)
+        self.assertIn('#define APPLY_DELAY_MS', src)
+        # в теле omnia_wifi_apply не должно быть прямого set_mode
+        start = src.index('esp_err_t omnia_wifi_apply')
+        end = src.index('\n}\n', start)
+        self.assertNotIn('esp_wifi_set_mode', src[start:end])
+
+    def test_web_state_exposes_disconnect_reason(self):
+        """В /api/state и /api/wifi есть last_disconnect_reason + текст."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertGreaterEqual(web.count('last_disconnect_reason'), 2)
+        self.assertGreaterEqual(web.count('last_disconnect_text'), 2)
+        # текст причины проходит через json_escape (кавычки/кириллица)
+        self.assertIn('json_escape(reason_text, reason_json', web)
+
     def test_selected_stlink_upload_profile(self):
         text = (ROOT / 'platformio.ini').read_text()
         at32 = text.split('[env:at32f403_dsp]', 1)[1]
