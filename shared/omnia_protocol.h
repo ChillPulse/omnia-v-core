@@ -391,10 +391,11 @@ typedef struct {
     uint8_t  usb_trigger_en;        /* 1 = авто-триггер USB-DAC включён пользователем */
     uint8_t  amp_pwr_enabled;       /* 1 = силовое реле питания УМЗЧ (PB2) сейчас включено */
     uint8_t  amp_mute_mode;         /* Текущий сервисный режим пина PB4 (omnia_amp_mute_mode_t) */
-    /* Поле добавлено в 2.4.9 (payload 25 -> 26 байт). ESP32 проверяет длину
-     * явно: статус старой прошивки AT32 (25 байт) не отвергается, а mclk_en
-     * остаётся неизвестным (см. omnia_at32_status_len_is_compatible ниже). */
+    /* Поле mclk_en добавлено в 2.4.9 (25 -> 26 байт); target_vol_db в 2.5.0
+     * (26 -> 30 байт). ESP32 принимает все три длины и использует sentinel для
+     * target_vol_db, если связана старая AT32-прошивка. */
     uint8_t  mclk_en;               /* 1 = MCLK 256fs реально выдаётся на PA3 (I2S2_MCK) */
+    float    target_vol_db;         /* Целевая громкость для подтверждения команды UI */
 } omnia_at32_status_t;
 
 /* 0x86: EVT_BT_META — Метаданные трека AVRCP 1.6 и кодек Bluetooth */
@@ -451,16 +452,18 @@ typedef struct {
 _Static_assert(sizeof(omnia_frame_hdr_t) == OMNIA_PROTO_HEADER_SIZE, "Header packing mismatch");
 #endif
 
-/* Длина EVT_STATUS на проводе. Статус 2.4.0..2.4.8 — 25 байт, с 2.4.9 — 26 байт
- * (+mclk_en). ESP32 принимает оба варианта, чтобы прошивки AT32 и ESP32 можно
- * было обновлять независимо. */
+/* Длина EVT_STATUS на проводе: 25 байт (до 2.4.9), 26 байт (2.4.9) и
+ * 30 байт (2.5.0+). ESP32 сохраняет обратную совместимость с обеими старыми длинами. */
 #define OMNIA_AT32_STATUS_LEN_LEGACY    25U
 #define OMNIA_AT32_STATUS_LEN_MCLK      26U
+#define OMNIA_AT32_STATUS_LEN_TARGET    30U
+#define OMNIA_STATUS_TARGET_VOL_UNKNOWN_DB (-127.0f)
 
 static inline bool omnia_at32_status_len_is_compatible(uint16_t payload_len)
 {
     return payload_len == OMNIA_AT32_STATUS_LEN_LEGACY ||
-           payload_len == OMNIA_AT32_STATUS_LEN_MCLK;
+           payload_len == OMNIA_AT32_STATUS_LEN_MCLK ||
+           payload_len == OMNIA_AT32_STATUS_LEN_TARGET;
 }
 
 /* Копирует статус с указанной на проводе длиной. Для старой прошивки AT32
@@ -471,6 +474,7 @@ static inline bool omnia_at32_status_from_wire(const void *payload, uint16_t pay
 {
     if (!payload || !out || !omnia_at32_status_len_is_compatible(payload_len)) return false;
     memset(out, 0, sizeof(*out));
+    out->target_vol_db = OMNIA_STATUS_TARGET_VOL_UNKNOWN_DB;
     memcpy(out, payload, payload_len);
     if (mclk_known) *mclk_known = (payload_len >= OMNIA_AT32_STATUS_LEN_MCLK);
     return true;

@@ -189,9 +189,9 @@
 "use strict";
 const CSRF = {"X-OMNIA":"1","Content-Type":"application/json"};
 let state = null;   /* busy расщеплён: см. scanBusy — команды не глотаются */
-/* Громкость: пока пользователь тянет ползунок или не пришёл ACK, старый
- * /api/state не должен перетирать значение (отсюда были «откаты к −24 дБ»). */
-let volDragging = false, volPending = null, volAckPending = false, volTimer = null;
+/* Громкость: после жеста значение держится до ACK и EVT_STATUS с той же целью;
+ * старый /api/state не должен возвращать бегунок (регресс «откат к −24 дБ»). */
+let volDragging = false, volPending = null, volAckPending = false, volAckReceived = false, volTargetDb = null, volCommandGeneration = 0, volTimer = null;
 let scanBusy = false;   /* только скан: он долгий и его нельзя запускать дважды */
 
 const $ = id => document.getElementById(id);
@@ -274,11 +274,25 @@ function render(){
    * Раньше условие было только про activeElement, но на телефоне фокус уходит
    * с range сразу после touchend — и опрос каждую секунду возвращал бегунок
    * к старому vol_db. */
+  /* EVT_STATUS несёт current_vol_db (рампа) и target_vol_db (подтверждённая цель).
+   * Локальное значение остаётся владельцем бегунка до ACK + статуса с этой целью. */
+  const volumeStatusConfirms = volTargetDb !== null &&
+    (Number.isFinite(state.vol_target_db) && state.vol_target_db >= -96
+      ? Math.abs(state.vol_target_db - volTargetDb) <= 0.26
+      : Number.isFinite(state.vol_db) && Math.abs(state.vol_db - volTargetDb) <= 0.26);
+  if (volAckPending && volAckReceived && volumeStatusConfirms) {
+    volAckPending = false;
+    volAckReceived = false;
+    volPending = null;
+    volTargetDb = null;
+  }
+  const targetKnown = Number.isFinite(state.vol_target_db) && state.vol_target_db >= -96;
   const volLocal = (volPending !== null) ? volPending : null;
-  const volShow = (volLocal !== null) ? volLocal : state.vol_db;
+  const volShow = (volLocal !== null) ? volLocal :
+    (targetKnown ? state.vol_target_db : state.vol_db);
   $("volTxt").textContent = volShow.toFixed(1);
   if (!volDragging && !volAckPending && volLocal === null) {
-    $("vol").value = state.vol_db;
+    $("vol").value = volShow;
   } else {
     $("vol").value = volShow;
   }
@@ -389,12 +403,22 @@ async function send(path, body){
 }
 
 async function tick(){
+  if (scanBusy) return;
   try {
     state = await api("/api/state");
     render();
   } catch(e){
+    if (scanBusy) return;  // сканирование Wi-Fi временно глушит ответы радио
     $("link").textContent = "нет сети";
     $("link").className = "off";
+  }
+}
+
+async function confirmVolumeStatus(generation){
+  for (let i = 0; i < 5 && generation === volCommandGeneration && volAckPending; i++){
+    await tick();
+    if (!volAckPending) return;
+    await new Promise(r => setTimeout(r, 25));
   }
 }
 
@@ -404,27 +428,48 @@ async function tick(){
  *  1) volDragging взводится на время жеста: опрос /api/state не трогает бегунок;
  *  2) дебаунс 140 мс: во время движения уходит НЕ больше одного запроса;
  *  3) отправляется только ПОСЛЕДНЕЕ значение (volPending), без очереди;
- *  4) пока не пришёл ACK — volAckPending держит бегунок на локальном значении;
+ *  4) после ACK блокировка ждёт EVT_STATUS с совпавшей целью громкости;
  *  5) ошибка -> честно возвращаемся к состоянию с устройства.
  */
-$("vol").onpointerdown = () => { volDragging = true; };
-$("vol").onpointerup = () => { volDragging = false; };
-$("vol").onblur = () => { volDragging = false; };
+$("vol").addEventListener("pointerdown", () => { volDragging = true; });
+window.addEventListener("pointerup", () => { volDragging = false; });
+window.addEventListener("pointercancel", () => { volDragging = false; });
 
 $("vol").oninput = e => {
   const v = +e.target.value;
   volPending = v;
+  if (volAckPending) {
+    volTargetDb = v;
+    volAckReceived = false;
+    ++volCommandGeneration;
+  }
   $("volTxt").textContent = v.toFixed(1);   /* цифры только из своего значения */
   clearTimeout(volTimer);
   volTimer = setTimeout(() => {
     if (volPending === null) return;
     const send_val = volPending;
-    volPending = null;
+    volTargetDb = send_val;
     volAckPending = true;
-    // без queue(): новый жест отменяет предыдущий запрос, а не ждёт его
+    volAckReceived = false;
+    const generation = ++volCommandGeneration;
+    // UI подтверждает значение только по EVT_STATUS с тем же target_vol_db.
     api("/api/volume", {db:send_val})
-      .then(() => { volAckPending = false; tick(); })
-      .catch(err => { volAckPending = false; toast(err.message, "bad"); tick(); });
+      .then(() => {
+        if (generation === volCommandGeneration) {
+          volAckReceived = true;
+          confirmVolumeStatus(generation);
+        }
+      })
+      .catch(err => {
+        if (generation === volCommandGeneration) {
+          volAckPending = false;
+          volAckReceived = false;
+          volPending = null;
+          volTargetDb = null;
+          toast(err.message, "bad");
+          tick();
+        }
+      });
   }, 140);
 };
 
@@ -467,7 +512,7 @@ $("mclkSw").onchange = async e => {
 $("toneBtn").onclick = async () => {
   const active = !!(state && state.tone && state.tone.active);
   try {
-    await api("/api/tone", active ? {on:false} : {on:true, hz:1000, dbfs:-6, seconds:10});
+    await api("/api/tone", active ? {on:false} : {on:true, hz:1000, dbfs:-12, seconds:10});
     toast(active ? "Тон остановлен" : "Тон включён (10 с)", "good");
   } catch(e){ toast(e.message, "bad"); }
   await tick();
@@ -540,6 +585,7 @@ $("scanBtn").onclick = async () => {
     $("scanNote").classList.add("warn");
   } finally {
     scanBusy = false;                   /* иначе кнопка сработала бы один раз */
+    await tick();                       /* восстановить свежий статус после скана */
   }
 };
 

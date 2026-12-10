@@ -67,16 +67,18 @@ class BenchTest(unittest.TestCase):
 
     def test_status_fields_offsets(self):
         """Раскладка omnia_at32_status_t (packed): проверяем ключевые смещения."""
-        raw = bytearray(26)
+        raw = bytearray(30)
         b.struct.pack_into('<I', raw, 0, 48000)
         raw[6], raw[7], raw[8], raw[13] = 1, 0, 3, 0
         b.struct.pack_into('<H', raw, 14, 7)
         b.struct.pack_into('<f', raw, 16, -24.0)
         raw[23], raw[24], raw[25] = 0, 2, 1
+        b.struct.pack_into('<f', raw, 26, -23.5)
         f = b.status_fields(bytes(raw))
         self.assertEqual((f['fs_hz'], f['muted'], f['source'], f['clips']), (48000, 1, 3, 7))
         self.assertAlmostEqual(f['vol_db'], -24.0, places=4)
         self.assertEqual((f['k2'], f['amp_mute_mode'], f['mclk_en']), (0, 2, 1))
+        self.assertAlmostEqual(f['vol_target_db'], -23.5, places=4)
 
     def test_ack_requires_flags_and_success_status(self):
         ack = self.event(1, 0x82, 2, b'\x01\x00')

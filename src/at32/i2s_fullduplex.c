@@ -254,20 +254,24 @@ void omnia_i2s_audio_init(omnia_dsp_ctx_t *dsp_ctx)
 }
 
 /**
- * @brief  Экспериментальная перестройка частоты Fs (бесщёлчковость не подтверждена):
- *         XSMT Mute -> стоп DMA -> пересчёт DSP под новый Fs -> рестарт I2S2 -> пауза стабилизации -> XSMT Unmute.
+ * @brief  Низкоуровневая перестройка Fs. Вызывающий код обязан сначала
+ *         завершить sample-counted DSP mute и опустить XSMT; здесь выход остаётся muted.
  */
 bool omnia_i2s_reconfigure_fs(uint32_t new_fs_hz, bool enable_mclk)
 {
     if (!omnia_policy_sample_rate(new_fs_hz)) {
         return false;
     }
+    /* Low-level reconfiguration is only legal after the sample-counted DSP fade
+     * and XSMT assertion have completed in the owning control sequence. */
+    if (g_dsp_ptr && !omnia_dsp_is_fully_muted(g_dsp_ptr)) {
+        return false;
+    }
     if (new_fs_hz == g_current_fs && enable_mclk == g_mclk_enabled) {
         return true;
     }
 
-    omnia_hw_set_dac_xsmt(false);
-    omnia_delay_ms(8U);
+    omnia_delay_ms(8U); /* XSMT was asserted by the safe owner before this call. */
 
     stop_i2s2_hardware();
     g_current_fs   = new_fs_hz;
@@ -280,11 +284,7 @@ bool omnia_i2s_reconfigure_fs(uint32_t new_fs_hz, bool enable_mclk)
     update_tone_generator_step(1000.0f, -12.0f);
 
     start_i2s2_hardware(g_current_fs, g_mclk_enabled);
-    omnia_delay_ms(20U);
-
-    if (g_dsp_ptr && !g_dsp_ptr->muted) {
-        omnia_hw_set_dac_xsmt(true);
-    }
+    omnia_delay_ms(20U); /* allow clocks to settle; owner performs 5-ms UNMUTE pre-delay */
     return true;
 }
 

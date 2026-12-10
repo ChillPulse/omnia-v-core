@@ -311,6 +311,40 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('if (busy) return;', ui,
                          'глобальный busy глотал команды — его не должно остаться')
 
+    def test_audio_mute_fs_and_status_sequences_are_sample_gated(self):
+        """PB0/XSMT and Fs may advance only after the DSP sample ramp completes."""
+        uart = (ROOT / 'src/at32/uart_link.c').read_text()
+        dsp = (ROOT / 'src/at32/dsp_engine.c').read_text()
+        i2s = (ROOT / 'src/at32/i2s_fullduplex.c').read_text()
+        self.assertIn('#define OMNIA_MUTE_FADE_MS 50U', uart)
+        self.assertIn('omnia_dsp_mute_ramp_complete(g_dsp)', uart)
+        dispatch = uart.split('static void dispatch_rx_frame', 1)[1]
+        mute = dispatch.split('case OMNIA_CMD_MUTE:', 1)[1].split('case OMNIA_CMD_UNMUTE:', 1)[0]
+        self.assertLess(mute.index('wait_for_mute_ramp()'), mute.index('omnia_hw_set_dac_xsmt(false)'))
+        unmute = dispatch.split('case OMNIA_CMD_UNMUTE:', 1)[1].split('case OMNIA_CMD_SET_VOLUME:', 1)[0]
+        self.assertLess(unmute.index('omnia_hw_set_dac_xsmt(true)'), unmute.index('omnia_delay_ms(5U)'))
+        self.assertLess(unmute.index('omnia_delay_ms(5U)'), unmute.index('omnia_dsp_set_mute'))
+        self.assertIn('omnia_dsp_is_fully_muted(g_dsp_ptr)', i2s)
+        self.assertIn('command_changes_state(hdr->cmd)', uart)
+        self.assertIn('send_status_now();', uart)
+        self.assertIn('mute_curve_lookup', dsp)
+
+    def test_fs_switch_tone_level_volume_confirmation_and_scan_guard(self):
+        uart = (ROOT / 'src/at32/uart_link.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        api = (ROOT / 'src/esp32/web/omnia_web_api.c').read_text()
+        tone_h = (ROOT / 'src/esp32/include/omnia_tone.h').read_text()
+        protocol = (ROOT / 'shared/omnia_protocol.h').read_text()
+        self.assertIn('switch_fs_preserving_mute(f->sample_rate_hz)', uart)
+        self.assertNotIn('OMNIA_STATUS_ERR_NOT_MUTED', uart.split('case OMNIA_CMD_SET_FS:', 1)[1].split('case OMNIA_CMD_SET_I2S_SOURCE:', 1)[0])
+        self.assertIn('.tone_level_dbfs = -12.0f', api)
+        self.assertIn('dbfs:-12', ui)
+        self.assertIn('OMNIA_TONE_DEFAULT_DBFS  (-12.0f)', tone_h)
+        self.assertIn('target_vol_db', protocol)
+        self.assertIn('confirmVolumeStatus(generation)', ui)
+        self.assertIn('if (scanBusy) return;', ui)
+        self.assertIn('if (scanBusy) return;  // сканирование Wi-Fi', ui)
+
     def test_scan_dedups_repeater_ssid(self):
         """Скан объединяет одинаковые SSID (роутер + репитер), беря сильнейший."""
         merge = (ROOT / 'src/esp32/omnia_wifi_merge.c').read_text()

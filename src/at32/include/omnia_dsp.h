@@ -75,6 +75,14 @@ typedef struct {
     float    target_gain_l;
     float    target_gain_r;
     float    gain_slewing_coeff;
+    /* Отдельный по-сэмпловый mute-envelope: 50 ms cosine S-curve. */
+    float    mute_gain_current;
+    float    mute_gain_start;
+    float    mute_gain_target;
+    uint32_t mute_ramp_elapsed;
+    uint32_t mute_ramp_total;
+    float    mute_curve_position;
+    float    mute_curve_step;
 
     /* Сглаживание обхода / A-B сравнения с компенсацией RMS */
     float    wet_mix_current;
@@ -182,8 +190,8 @@ bool omnia_dsp_load_aether_factory(omnia_dsp_ctx_t *ctx, uint8_t slot);
 
 /**
  * @brief  Сервисный сброс аварийной защиты от постоянки (DC Guard) и счётчика клипов.
- *         Вызывается по команде RESET_DC_FAULT; громкость не поднимается, пока
- *         gain- цели не восстановлены и muted актуален.
+ *         Вызывается по команде RESET_DC_FAULT; mute-envelope остаётся закрытым,
+ *         и снятие аварии само по себе не запускает UNMUTE.
  */
 void omnia_dsp_reset_dc_fault(omnia_dsp_ctx_t *ctx);
 
@@ -192,6 +200,9 @@ void omnia_dsp_set_sample_rate(omnia_dsp_ctx_t *ctx, uint32_t sample_rate_hz);
 void omnia_dsp_reset_states(omnia_dsp_ctx_t *ctx);
 
 void omnia_dsp_set_mute(omnia_dsp_ctx_t *ctx, bool mute, uint16_t ramp_ms);
+/* True только после того, как DMA/DSP обработал последний сэмпл рампы. */
+bool omnia_dsp_mute_ramp_complete(const omnia_dsp_ctx_t *ctx);
+bool omnia_dsp_is_fully_muted(const omnia_dsp_ctx_t *ctx);
 void omnia_dsp_set_volume(omnia_dsp_ctx_t *ctx, float vol_db, float replaygain_db, float balance, uint16_t ramp_ms);
 void omnia_dsp_set_bypass_mask(omnia_dsp_ctx_t *ctx, uint16_t active_mask, uint16_t ramp_ms);
 void omnia_dsp_set_ab_compare(omnia_dsp_ctx_t *ctx, bool bypass_compare);

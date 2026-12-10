@@ -7,7 +7,7 @@ int main(void)
     omnia_cmd_mute_t mute = { .ramp_ms = 25, .hard_xsmt = 1 }, decoded;
     assert(omnia_policy_decode_mute(&mute, sizeof mute, &decoded));
     assert(decoded.ramp_ms == 25 && decoded.hard_xsmt == 1);
-    assert(omnia_policy_decode_mute(NULL, 0, &decoded) && decoded.ramp_ms == 25);
+    assert(omnia_policy_decode_mute(NULL, 0, &decoded) && decoded.ramp_ms == 50);
     assert(!omnia_policy_decode_mute(&mute, 1, &decoded));
     assert(!omnia_policy_decode_mute(&mute, sizeof mute, NULL));
     mute.hard_xsmt = 2; assert(!omnia_policy_decode_mute(&mute, sizeof mute, &decoded));

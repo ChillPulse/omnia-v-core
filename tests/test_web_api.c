@@ -79,9 +79,9 @@ static void test_mute_and_fs(void)
     bool on = false;
     omnia_cmd_mute_t m;
     assert(omnia_web_parse_mute("{\"on\":true,\"hard\":true}", 24, &on, &m));
-    assert(on && m.ramp_ms == 25U && m.hard_xsmt == 1U);
+    assert(on && m.ramp_ms == 50U && m.hard_xsmt == 1U);
     assert(omnia_web_parse_mute("{\"on\":false}", 11, &on, &m));
-    assert(!on && m.ramp_ms == 35U && m.hard_xsmt == 0U);
+    assert(!on && m.ramp_ms == 50U && m.hard_xsmt == 0U);
     /* hard по умолчанию = true */
     assert(omnia_web_parse_mute("{\"on\":true}", 10, &on, &m) && m.hard_xsmt == 1U);
 
