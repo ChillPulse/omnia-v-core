@@ -109,12 +109,14 @@ omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t secon
     };
 
     esp_err_t err = omnia_at32_send_cmd_sync(OMNIA_CMD_MUTE, &mute, sizeof(mute), 80U);
-    if (err == ESP_OK) err = omnia_at32_set_volume(0.0f, 0.0f, 0.0f, 40U);
     if (err == ESP_OK) {
         err = omnia_at32_send_cmd_sync(OMNIA_CMD_SET_BYPASS_MASK, &bypass,
                                        sizeof(bypass), 80U);
     }
     if (err == ESP_OK) err = omnia_at32_set_input_source(OMNIA_SRC_ESP32_I2S);
+    /* I2S has been running from boot, but explicitly prime its DMA queue with
+     * silence before enabling the -12 dBFS generator or opening DAC XSMT. */
+    if (err == ESP_OK) err = omnia_audio_i2s_prime_zeros();
     if (err == ESP_OK) {
         omnia_audio_set_test_generator(true, s_freq_hz, s_dbfs);
         err = omnia_at32_send_cmd_sync(OMNIA_CMD_UNMUTE, &unmute, sizeof(unmute), 80U);

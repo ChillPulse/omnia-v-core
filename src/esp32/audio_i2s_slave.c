@@ -195,6 +195,28 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     return ESP_OK;
 }
 
+void omnia_audio_set_sample_rate(uint32_t fs_hz)
+{
+    if (fs_hz != 44100U && fs_hz != 48000U) return;
+    portENTER_CRITICAL(&g_tone_lock);
+    g_fs_hz = fs_hz;
+    portEXIT_CRITICAL(&g_tone_lock);
+}
+
+esp_err_t omnia_audio_i2s_prime_zeros(void)
+{
+    if (!g_tx_chan || !g_i2s_lock) return ESP_ERR_INVALID_STATE;
+
+    int32_t zeros[I2S_FEED_CHUNK_FRAMES * 2U] = {0};
+    size_t written = 0U;
+    xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
+    const esp_err_t err = i2s_channel_write(g_tx_chan, zeros, sizeof(zeros), &written,
+                                             pdMS_TO_TICKS(100));
+    xSemaphoreGive(g_i2s_lock);
+    return (err == ESP_OK && written == sizeof(zeros)) ? ESP_OK :
+           ((err != ESP_OK) ? err : ESP_ERR_INVALID_SIZE);
+}
+
 esp_err_t omnia_audio_i2s_reconfig_clock(uint32_t new_fs_hz)
 {
     if (!g_tx_chan) {

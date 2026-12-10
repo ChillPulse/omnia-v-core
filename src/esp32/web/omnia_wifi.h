@@ -64,6 +64,7 @@ typedef struct {
     uint8_t  last_disconnect_reason;/* reason последнего DISCONNECTED (0 = не было) */
     /* Скан сетей: результат последнего завершённого скана. */
     uint8_t  scan_busy;
+    uint8_t  scan_timed_out;         /* driver failed to deliver SCAN_DONE in time */
     uint8_t  scan_count;
     uint16_t scan_age_s;            /* сколько секунд результату (0 = только что) */
     char     ip[16];                /* текущий адрес */

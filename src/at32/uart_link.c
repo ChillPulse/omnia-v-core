@@ -281,6 +281,51 @@ static omnia_err_code_t execute_fs_switch(const omnia_cmd_set_fs_t *f)
     return switch_fs_preserving_mute(f->sample_rate_hz);
 }
 
+/* Source changes can stop/restart an I2S peripheral (and USB selection may also
+ * change Fs), so treat them like clock changes: fade to zero on DSP samples,
+ * hold DAC XSMT low during the reconfiguration, then restore the prior mute state. */
+static omnia_err_code_t switch_source_preserving_mute(const omnia_cmd_source_t *s)
+{
+    const omnia_i2s_source_t src = (omnia_i2s_source_t)s->source;
+    /* Validate source/parameters independently of current mute state; this
+     * function supplies the required sample-gated mute sequence itself. */
+    const omnia_err_code_t valid = omnia_policy_source(s, true,
+                                                       OMNIA_ENABLE_BT != 0,
+                                                       OMNIA_ENABLE_USB_DAC != 0);
+    if (valid != OMNIA_STATUS_OK) return valid;
+
+    const bool was_muted = g_dsp->muted;
+    const omnia_i2s_source_t old_src = omnia_i2s_get_source_mode();
+    const uint32_t old_fs = omnia_i2s_get_current_fs();
+    const bool old_mclk = omnia_i2s_is_mclk_enabled();
+    if (src == old_src) return OMNIA_STATUS_OK;
+
+    if (!was_muted) {
+        omnia_dsp_set_mute(g_dsp, true, OMNIA_MUTE_FADE_MS);
+        if (!wait_for_mute_ramp()) {
+            omnia_dsp_set_mute(g_dsp, true, 0U);
+            omnia_hw_set_dac_xsmt(false);
+            return OMNIA_STATUS_ERR_INVALID_ARG;
+        }
+    }
+    omnia_hw_set_dac_xsmt(false);
+
+    if (src == OMNIA_SRC_USB_DAC_UAC1) {
+        const uint32_t usb_fs = omnia_usb_dac_get_host_rate();
+        if (usb_fs != omnia_i2s_get_current_fs() &&
+            !omnia_i2s_reconfigure_fs(usb_fs, old_mclk)) {
+            (void)omnia_i2s_reconfigure_fs(old_fs, old_mclk);
+            (void)restore_mute_after_fs(was_muted);
+            return OMNIA_STATUS_ERR_INVALID_ARG;
+        }
+    }
+
+    omnia_i2s_set_source_mode(src, s->tone_freq_hz, s->tone_level_dbfs);
+    omnia_usb_trigger_notify_manual_source(src);
+    return restore_mute_after_fs(was_muted)
+        ? OMNIA_STATUS_OK : OMNIA_STATUS_ERR_INVALID_ARG;
+}
+
 bool omnia_uart_switch_fs_safely(uint32_t new_fs_hz)
 {
     return g_dsp && switch_fs_preserving_mute(new_fs_hz) == OMNIA_STATUS_OK;
@@ -395,18 +440,7 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
         if (len == sizeof(omnia_cmd_source_t)) {
             omnia_cmd_source_t source;
             memcpy(&source, pay, sizeof(source));
-            const omnia_cmd_source_t *s = &source;
-            const omnia_i2s_source_t src = (omnia_i2s_source_t)s->source;
-            res = omnia_policy_source(s, g_dsp->muted, OMNIA_ENABLE_BT != 0, OMNIA_ENABLE_USB_DAC != 0);
-            if (res != OMNIA_STATUS_OK) break;
-            omnia_usb_trigger_notify_manual_source(src);
-            if (src == OMNIA_SRC_USB_DAC_UAC1) {
-                const uint32_t usb_fs = omnia_usb_dac_get_host_rate();
-                if (usb_fs != omnia_i2s_get_current_fs()) {
-                    (void)omnia_i2s_reconfigure_fs(usb_fs, omnia_i2s_is_mclk_enabled());
-                }
-            }
-            omnia_i2s_set_source_mode(src, s->tone_freq_hz, s->tone_level_dbfs);
+            res = switch_source_preserving_mute(&source);
         } else {
             res = OMNIA_STATUS_ERR_INVALID_ARG;
         }
