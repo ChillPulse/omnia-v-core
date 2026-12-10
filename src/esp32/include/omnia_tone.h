@@ -52,6 +52,9 @@ esp_err_t omnia_tone_stop(void);
 void omnia_tone_poll(void);
 
 bool     omnia_tone_is_running(void);
+bool     omnia_tone_is_starting(void);
+bool     omnia_tone_is_stopping(void);
+bool     omnia_tone_is_busy(void);
 uint32_t omnia_tone_remaining_s(void);
 
 #ifdef __cplusplus

@@ -169,7 +169,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
             "\"backlight\":%u,"
-            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
+            "\"tone\":{\"active\":%s,\"starting\":%s,\"stopping\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
@@ -190,6 +190,8 @@ static esp_err_t build_state_json(char *out, size_t cap)
             (unsigned)st.amp_mute_mode,
             (unsigned)omnia_lcd_get_backlight(),
             omnia_tone_is_running() ? "true" : "false",
+            omnia_tone_is_starting() ? "true" : "false",
+            omnia_tone_is_stopping() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
@@ -199,11 +201,13 @@ static esp_err_t build_state_json(char *out, size_t cap)
     } else {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
-            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
+            "\"tone\":{\"active\":%s,\"starting\":%s,\"stopping\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
             omnia_tone_is_running() ? "true" : "false",
+            omnia_tone_is_starting() ? "true" : "false",
+            omnia_tone_is_stopping() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
@@ -386,8 +390,8 @@ static esp_err_t h_tone(httpd_req_t *req)
 
     /* Захват делает omnia_tone_start() атомарно; здесь только предварительная
      * проверка, чтобы ответить 409 не создавая задачу. */
-    if (omnia_tone_is_running()) {
-        return send_err(req, OMNIA_WEB_ERR_NOT_MUTED);
+    if (omnia_tone_is_busy()) {
+        return send_json(req, 409, "{\"ok\":false,\"error\":\"BUSY\"}");
     }
 
     /* Старт — это ~5 команд AT32 (до ~0,5 с), а httpd однопоточный: уводим в
@@ -500,13 +504,13 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
         if (httpd_query_key_value(query, "start", val, sizeof(val)) == ESP_OK) {
             const esp_err_t err = omnia_wifi_scan_start();
             if (err == ESP_ERR_INVALID_STATE) {
-                return send_json(req, 409, "{\"ok\":false,\"busy\":true}");
+                return send_json(req, 200, "{\"ok\":true,\"scanning\":true}");
             }
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "скан не запустился: %s", esp_err_to_name(err));
                 return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
             }
-            return send_json(req, 202, "{\"ok\":true,\"started\":true}");
+            return send_json(req, 200, "{\"ok\":true,\"scanning\":true}");
         }
     }
 
