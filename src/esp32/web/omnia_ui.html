@@ -205,16 +205,16 @@ function toast(msg, kind){
   toast._t = setTimeout(() => { t.className = ""; }, 2600);
 }
 
-async function api(path, body){
+async function api(path, body, timeoutMs=8000){
   const opt = body === undefined ? {method:"GET", headers:{"X-OMNIA":"1"}}
     : {method:"POST", headers:CSRF, body:JSON.stringify(body)};
   let r, j = null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
   opt.signal = controller.signal;
   try { r = await fetch(path, opt); }
   catch(e){ throw new Error(e.name === "AbortError" ? "таймаут запроса" : "нет связи с OMNIA"); }
-  finally { clearTimeout(timer); }
+  finally { if (timer !== null) clearTimeout(timer); }
   try { j = await r.json(); } catch(e){ /* пустой ответ */ }
   /* 202 = тон принят и запускается в фоне: это не ошибка. */
   if (!r.ok && r.status !== 202){
@@ -321,10 +321,15 @@ function render(){
                                       : "AT32 старше 2.4.9 — состояние неизвестно";
   $("mclkWarn").classList.toggle("hide", !m.known);
 
-  $("toneBtn").textContent = (state.tone && state.tone.active) ? "Остановить тон" : "Тестовый тон";
-  $("toneBtn").classList.toggle("sel", !!(state.tone && state.tone.active));
-  $("toneInfo").textContent = (state.tone && state.tone.active)
-    ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "";
+  const toneStarting = !!(state.tone && state.tone.starting);
+  const toneStopping = !!(state.tone && state.tone.stopping);
+  const toneActive = !!(state.tone && state.tone.active);
+  $("toneBtn").textContent = toneStarting ? "Запуск тона…" :
+    (toneStopping ? "Остановка…" : (toneActive ? "Остановить тон" : "Тестовый тон"));
+  $("toneBtn").disabled = !on || toneStarting || toneStopping;
+  $("toneBtn").classList.toggle("sel", toneActive);
+  $("toneInfo").textContent = toneStarting ? "Подготовка аудиотракта…" :
+    (toneActive ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "");
 
   $("dCpu").textContent = state.cpu_pct + " %";
   $("dClips").textContent = state.clips;
@@ -609,7 +614,7 @@ $("scanBtn").onclick = async () => {
   try {
     $("scanNote").classList.remove("warn");
     $("scanNote").textContent = "Сканирую…";
-    await api("/api/wifi/scan?start=1");
+    await api("/api/wifi/scan?start=1", undefined, 30000);
     await pollScan(35);
   } catch(e){
     $("scanNote").textContent = "Не удалось запустить скан: " + e.message;

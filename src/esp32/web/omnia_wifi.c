@@ -228,7 +228,8 @@ static void scan_collect(void)
 
 esp_err_t omnia_wifi_scan_start(void)
 {
-    scan_expire_if_stuck();
+    /* Keep the request path strictly non-blocking. A stale scan is expired by
+     * status polling; the start endpoint must never synchronously stop it. */
     if (g_status.scan_busy) {
         return ESP_ERR_INVALID_STATE;
     }

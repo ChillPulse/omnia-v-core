@@ -131,7 +131,10 @@ static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *paylo
         (void)omnia_at32_status_from_wire(payload, hdr->payload_len, &st, &mclk_known);
         /* I2S is a slave and follows AT32's clocks; the local tone oscillator
          * must use that same current Fs for its phase increment. */
-        omnia_audio_set_sample_rate(st.sample_rate_hz);
+        const esp_err_t fs_err = omnia_audio_set_sample_rate(st.sample_rate_hz);
+        if (fs_err != ESP_OK && fs_err != ESP_ERR_INVALID_ARG) {
+            ESP_LOGE(TAG, "Синхронизация Fs I2S TX не удалась: %s", esp_err_to_name(fs_err));
+        }
 
         xSemaphoreTake(g_state_lock, portMAX_DELAY);
         g_cached_status = st;

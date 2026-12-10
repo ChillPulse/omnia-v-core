@@ -416,7 +416,7 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(start.index('omnia_audio_i2s_prime_zeros()'),
                         start.index('omnia_audio_set_test_generator(true'))
         self.assertLess(start.index('omnia_audio_set_test_generator(true'),
-                        start.index('OMNIA_CMD_UNMUTE'))
+                        start.index('ensure_at32_unmuted(&unmute)'))
 
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         bridge = (ROOT / 'src/esp32/at32_bridge.c').read_text()
@@ -440,6 +440,37 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('audioPendingCount', ui)
         self.assertIn('muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted)', ui)
         self.assertIn('controller.abort()', ui)
+
+    def test_tone_start_stop_lifecycle_is_visible_and_mute_is_confirmed(self):
+        tone = (ROOT / 'src/esp32/omnia_tone.c').read_text()
+        self.assertIn('ensure_at32_unmuted(&unmute)', tone)
+        self.assertIn('s_pending_seconds = seconds', tone)
+        self.assertIn('s_running = false;  /* UI can clear the active state as stop begins. */', tone)
+        self.assertIn('s_stopping = false', tone)
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('starting', web)
+        self.assertIn('omnia_tone_is_stopping()', web)
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('toneStarting ? "Запуск тона…"', ui)
+        self.assertIn('toneStopping ? "Остановка…"', ui)
+        self.assertIn('$("toneBtn").disabled = !on || toneStarting || toneStopping', ui)
+
+    def test_tone_fs_change_restarts_and_flushes_i2s_dma(self):
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        setter = audio.split('esp_err_t omnia_audio_set_sample_rate', 1)[1]
+        self.assertIn('restart_i2s_tx_dma(fs_hz)', setter)
+        self.assertIn('i2s_channel_disable(g_tx_chan)', audio)
+        self.assertIn('i2s_del_channel(g_tx_chan)', audio)
+        self.assertIn('i2s_channel_preload_data', audio)
+        self.assertIn('audio_epoch != g_audio_epoch', audio)
+
+    def test_wifi_scan_start_is_fast_and_uses_polling_result(self):
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('scanning', web)
+        self.assertIn('send_json(req, 200', web[web.index('static esp_err_t h_wifi_scan'):])
+        self.assertIn('api("/api/wifi/scan?start=1", undefined, 30000)', ui)
+        self.assertIn('await pollScan(35)', ui)
 
     def test_legacy_and_deferred_default_off(self):
         text = (ROOT / 'src/at32/include/omnia_at32.h').read_text()
