@@ -162,6 +162,53 @@ static void test_bit_perfect_exact_passthrough(void)
     printf("[OK] Режим Bit-Perfect Direct: 100%% побитовое совпадение 32-bit сэмплов L/R\n");
 }
 
+static void test_sample_exact_mute_cosine_ramp(void)
+{
+    static omnia_dsp_delay_arena_t arena;
+    static omnia_dsp_ctx_t dsp;
+    const uint32_t sample_rates[] = { 44100U, 48000U };
+
+    for (size_t rate_idx = 0U; rate_idx < sizeof(sample_rates) / sizeof(sample_rates[0]); ++rate_idx) {
+        const uint32_t fs = sample_rates[rate_idx];
+        const uint32_t ramp_frames = (fs * 50U) / 1000U;
+        omnia_dsp_init(&dsp, &arena, fs);
+        omnia_dsp_set_mute(&dsp, false, 0U);
+
+        omnia_dsp_set_mute(&dsp, true, 50U);
+        assert(!omnia_dsp_mute_ramp_complete(&dsp));
+        assert(dsp.mute_ramp_total == ramp_frames);
+
+        int32_t in[2] = { 0x10000000, 0x10000000 };
+        int32_t out[2] = { 0, 0 };
+        for (uint32_t i = 0U; i < ramp_frames / 2U; ++i) {
+            omnia_dsp_process_block_i32(&dsp, in, out, 1U);
+        }
+        assert(!omnia_dsp_mute_ramp_complete(&dsp));
+        assert(dsp.mute_gain_current > 0.45f && dsp.mute_gain_current < 0.55f);
+
+        for (uint32_t i = ramp_frames / 2U; i + 1U < ramp_frames; ++i) {
+            omnia_dsp_process_block_i32(&dsp, in, out, 1U);
+        }
+        assert(!omnia_dsp_mute_ramp_complete(&dsp));
+        omnia_dsp_process_block_i32(&dsp, in, out, 1U);
+        assert(omnia_dsp_mute_ramp_complete(&dsp));
+        assert(dsp.mute_gain_current == 0.0f);
+        assert(omnia_dsp_is_fully_muted(&dsp));
+        assert(out[0] == 0 && out[1] == 0);
+
+        omnia_dsp_set_mute(&dsp, false, 50U);
+        assert(!omnia_dsp_mute_ramp_complete(&dsp));
+        for (uint32_t i = 0U; i + 1U < ramp_frames; ++i) {
+            omnia_dsp_process_block_i32(&dsp, in, out, 1U);
+        }
+        assert(!omnia_dsp_mute_ramp_complete(&dsp));
+        omnia_dsp_process_block_i32(&dsp, in, out, 1U);
+        assert(omnia_dsp_mute_ramp_complete(&dsp));
+        assert(dsp.mute_gain_current == 1.0f);
+    }
+    printf("[OK] MUTE/UNMUTE cosine S-curve completes on exact 50-ms sample at 44.1/48 kHz\n");
+}
+
 static void test_full_dsp_aether_subbass_mono_and_limiter(void)
 {
     static omnia_dsp_delay_arena_t arena;
@@ -432,8 +479,7 @@ static void test_amp_control_protocol(void)
 }
 
 
-/* Статус 2.4.9: 26 байт с mclk_en. Статус 2.4.0..2.4.8 — 25 байт.
- * ESP32 обязан принимать обе длины, иначе обновление одного чипа ломает связь. */
+/* Статус 2.5.0+: 30 байт с mclk_en и target_vol_db; старые 25/26 байт поддерживаются. */
 static void test_status_length_compat_and_mclk(void)
 {
     omnia_at32_status_t st = {0}, out;
@@ -444,26 +490,30 @@ static void test_status_length_compat_and_mclk(void)
     st.mclk_en = 1U;
     st.amp_mute_mode = OMNIA_AMP_MUTE_ACTIVE_HIGH_PP;
 
-    _Static_assert(sizeof(omnia_at32_status_t) == OMNIA_AT32_STATUS_LEN_MCLK, "status size");
+    st.target_vol_db = -23.5f;
+    _Static_assert(sizeof(omnia_at32_status_t) == OMNIA_AT32_STATUS_LEN_TARGET, "status size");
     assert(omnia_at32_status_len_is_compatible(OMNIA_AT32_STATUS_LEN_LEGACY));
     assert(omnia_at32_status_len_is_compatible(OMNIA_AT32_STATUS_LEN_MCLK));
+    assert(omnia_at32_status_len_is_compatible(OMNIA_AT32_STATUS_LEN_TARGET));
     assert(!omnia_at32_status_len_is_compatible(24U));
     assert(!omnia_at32_status_len_is_compatible(27U));
 
     /* Новый статус: mclk_en доходит, признак известности = true. */
     assert(omnia_at32_status_from_wire(&st, sizeof(st), &out, &known));
     assert(known && out.mclk_en == 1U && out.sample_rate_hz == 44100U && out.muted == 1U);
+    assert(out.target_vol_db == -23.5f);
 
     /* Старый 25-байтный статус: остальные поля читаются, mclk_en неизвестен. */
     assert(omnia_at32_status_from_wire(&st, OMNIA_AT32_STATUS_LEN_LEGACY, &out, &known));
     assert(!known && out.amp_mute_mode == OMNIA_AMP_MUTE_ACTIVE_HIGH_PP);
+    assert(out.target_vol_db == OMNIA_STATUS_TARGET_VOL_UNKNOWN_DB);
 
     /* Мусорная длина не должна «утекать» в кэш статуса. */
     assert(!omnia_at32_status_from_wire(&st, 40U, &out, &known));
 
     /* Команда MCLK: ровно один байт, иначе AT32 ответит ERR_INVALID_ARG. */
     _Static_assert(sizeof(omnia_mclk_cmd_t) == 1, "mclk cmd size");
-    printf("[OK] Совместимость EVT_STATUS 25/26 байт + поле mclk_en\n");
+    printf("[OK] Совместимость EVT_STATUS 25/26/30 байт + mclk и target volume\n");
 }
 
 int main(void)
@@ -473,6 +523,7 @@ int main(void)
     test_protocol_framing_and_noise_recovery();
     test_parser_partial_timeout();
     test_bit_perfect_exact_passthrough();
+    test_sample_exact_mute_cosine_ramp();
     test_full_dsp_aether_subbass_mono_and_limiter();
     test_room_speaker_delay_and_phase();
     test_farrow_asrc_24bit_sine_and_drift_servo();

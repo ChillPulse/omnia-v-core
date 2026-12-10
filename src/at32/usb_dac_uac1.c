@@ -691,7 +691,9 @@ void omnia_usb_dac_poll(uint32_t now_ms)
         s_rate_change_req = false;
         if (omnia_i2s_get_source_mode() == OMNIA_SRC_USB_DAC_UAC1 &&
             omnia_i2s_get_current_fs() != s_host_sample_rate) {
-            (void)omnia_i2s_reconfigure_fs(s_host_sample_rate, omnia_i2s_is_mclk_enabled());
+            if (omnia_uart_switch_fs_safely(s_host_sample_rate)) {
+                omnia_uart_send_status_now();
+            }
         }
     }
 
@@ -736,7 +738,9 @@ void omnia_usb_dac_poll(uint32_t now_ms)
                 }
 
                 if (omnia_i2s_get_current_fs() != s_host_sample_rate) {
-                    (void)omnia_i2s_reconfigure_fs(s_host_sample_rate, omnia_i2s_is_mclk_enabled());
+                    if (omnia_uart_switch_fs_safely(s_host_sample_rate)) {
+                        omnia_uart_send_status_now();
+                    }
                 }
                 omnia_i2s_set_source_mode(OMNIA_SRC_USB_DAC_UAC1, 1000.0f, -12.0f);
 

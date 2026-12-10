@@ -27,7 +27,7 @@ extern "C" {
 #define OMNIA_TONE_MIN_SECONDS   1U
 #define OMNIA_TONE_MAX_SECONDS   30U
 #define OMNIA_TONE_DEFAULT_HZ    1000.0f
-#define OMNIA_TONE_DEFAULT_DBFS  (-6.0f)
+#define OMNIA_TONE_DEFAULT_DBFS  (-12.0f)
 
 typedef enum {
     OMNIA_TONE_OK = 0,

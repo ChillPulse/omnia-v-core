@@ -12,6 +12,8 @@
 
 #define UART_RX_DMA_RING_SIZE   1024U
 #define UART_RX_PARTIAL_TIMEOUT_MS 250U /* experimental; measured processing gap, not wire timing */
+#define OMNIA_MUTE_FADE_MS 50U
+#define OMNIA_MUTE_WAIT_TIMEOUT_MS 100U
 
 static uint8_t              g_uart_rx_ring[UART_RX_DMA_RING_SIZE];
 static uint16_t             g_uart_rx_rd_idx = 0U;
@@ -165,7 +167,8 @@ void omnia_uart_send_status_now(void)
     st.cpu_load_percent  = omnia_i2s_get_cpu_load_pct();
     st.dc_fault_tripped  = g_dsp->dc_fault_tripped ? 1U : 0U;
     st.clip_events       = g_dsp->clip_events;
-    st.current_vol_db    = g_dsp->current_vol_db;  /* Сглаженное значение с панелью рампы */
+    st.current_vol_db    = g_dsp->current_vol_db;  /* Фактическое сглаженное значение */
+    st.target_vol_db     = g_dsp->target_vol_db;   /* Цель для подтверждения команды UI */
     st.usb_streaming     = omnia_usb_dac_is_streaming() ? 1U : 0U;
     st.bt_codec_id       = omnia_bt_receiver_get_codec();
     st.usb_trigger_en    = trig.enable_auto_switch;
@@ -211,6 +214,109 @@ static void send_sys_info(uint8_t seq)
     send_frame(OMNIA_FLAG_IS_ACK, seq, OMNIA_EVT_SYS_INFO, &info, sizeof(info));
 }
 
+
+/* Ожидаем именно счётчик обработанных DSP-сэмплов, а не истечение delay.
+ * ISR продолжает выдавать звук, пока основной цикл ждёт; timeout оставляет тракт безопасным. */
+static bool wait_for_mute_ramp(void)
+{
+    const uint32_t started = omnia_millis();
+    while (!omnia_dsp_mute_ramp_complete(g_dsp)) {
+        if ((uint32_t)(omnia_millis() - started) >= OMNIA_MUTE_WAIT_TIMEOUT_MS) {
+            return false;
+        }
+        omnia_delay_ms(1U);
+    }
+    return true;
+}
+
+static bool restore_mute_after_fs(bool was_muted)
+{
+    if (was_muted) {
+        omnia_hw_set_dac_xsmt(false);
+        return true;
+    }
+    if (g_dsp->dc_fault_tripped || omnia_hw_has_fault()) return false;
+    omnia_hw_set_dac_xsmt(true);
+    omnia_delay_ms(5U);
+    omnia_dsp_set_mute(g_dsp, false, OMNIA_MUTE_FADE_MS);
+    if (wait_for_mute_ramp()) return true;
+    omnia_dsp_set_mute(g_dsp, true, 0U);
+    omnia_hw_set_dac_xsmt(false);
+    return false;
+}
+
+static omnia_err_code_t switch_fs_preserving_mute(uint32_t new_fs_hz)
+{
+    if (!omnia_policy_sample_rate(new_fs_hz)) return OMNIA_STATUS_ERR_INVALID_ARG;
+
+    const bool was_muted = g_dsp->muted;
+    const uint32_t old_fs = omnia_i2s_get_current_fs();
+    const bool old_mclk = omnia_i2s_is_mclk_enabled();
+
+    if (!was_muted) {
+        omnia_dsp_set_mute(g_dsp, true, OMNIA_MUTE_FADE_MS);
+        if (!wait_for_mute_ramp()) {
+            omnia_dsp_set_mute(g_dsp, true, 0U);
+            omnia_hw_set_dac_xsmt(false);
+            return OMNIA_STATUS_ERR_INVALID_ARG;
+        }
+    }
+    /* PB0 low only once the last fade-out sample has left the DSP. */
+    omnia_hw_set_dac_xsmt(false);
+
+    if (!omnia_i2s_reconfigure_fs(new_fs_hz, old_mclk)) {
+        /* Revert the clock if a future HAL implementation fails after partial work. */
+        (void)omnia_i2s_reconfigure_fs(old_fs, old_mclk);
+        (void)restore_mute_after_fs(was_muted);
+        return OMNIA_STATUS_ERR_INVALID_ARG;
+    }
+
+    return restore_mute_after_fs(was_muted)
+        ? OMNIA_STATUS_OK : OMNIA_STATUS_ERR_INVALID_ARG;
+}
+
+static omnia_err_code_t execute_fs_switch(const omnia_cmd_set_fs_t *f)
+{
+    if (!omnia_policy_word_bits(f->word_bits)) return OMNIA_STATUS_ERR_INVALID_ARG;
+    return switch_fs_preserving_mute(f->sample_rate_hz);
+}
+
+bool omnia_uart_switch_fs_safely(uint32_t new_fs_hz)
+{
+    return g_dsp && switch_fs_preserving_mute(new_fs_hz) == OMNIA_STATUS_OK;
+}
+
+static bool command_changes_state(uint8_t cmd)
+{
+    switch (cmd) {
+    case OMNIA_CMD_MUTE:
+    case OMNIA_CMD_UNMUTE:
+    case OMNIA_CMD_SET_VOLUME:
+    case OMNIA_CMD_SET_FS:
+    case OMNIA_CMD_SET_I2S_SOURCE:
+    case OMNIA_CMD_AB_COMPARE:
+    case OMNIA_CMD_LOAD_HPF_HEADROOM:
+    case OMNIA_CMD_LOAD_ROOM_PEQ:
+    case OMNIA_CMD_LOAD_USER_PEQ:
+    case OMNIA_CMD_LOAD_ANTI_AD:
+    case OMNIA_CMD_LOAD_VBB:
+    case OMNIA_CMD_LOAD_AETHER:
+    case OMNIA_CMD_LOAD_LOUDNESS:
+    case OMNIA_CMD_LOAD_LIMITER:
+    case OMNIA_CMD_SET_BYPASS_MASK:
+    case OMNIA_CMD_USB_TRIGGER_CFG:
+    case OMNIA_CMD_BT_CTRL:
+    case OMNIA_CMD_AMP_CTRL_CFG:
+    case OMNIA_CMD_POWER_STATE:
+    case OMNIA_CMD_MCLK_CFG:
+    case OMNIA_CMD_RESET_DC_FAULT:
+    case OMNIA_CMD_LOAD_FACTORY_AETHER:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, uint32_t now_ms)
 {
     omnia_err_code_t res = OMNIA_STATUS_OK;
@@ -221,6 +327,9 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
         uint8_t prev_res = 0U;
         if (dedup_lookup(hdr->seq, hdr->cmd, pay, len, now_ms, &prev_res)) {
             send_ack(hdr->seq, hdr->cmd, (omnia_err_code_t)prev_res);  /* Повтор: отвечаем кэшированным результатом */
+            if (prev_res == OMNIA_STATUS_OK && command_changes_state(hdr->cmd)) {
+                omnia_uart_send_status_now();
+            }
             return;
         }
     }
@@ -232,9 +341,13 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
             res = OMNIA_STATUS_ERR_INVALID_ARG;
             break;
         }
-        omnia_dsp_set_mute(g_dsp, true, m.ramp_ms);
-        if (m.hard_xsmt) {
-            omnia_delay_ms(m.ramp_ms > 40U ? 40U : m.ramp_ms);
+        (void)m; /* Legacy ramp/hard flags cannot bypass the fixed safe hardware sequence. */
+        omnia_dsp_set_mute(g_dsp, true, OMNIA_MUTE_FADE_MS);
+        if (!wait_for_mute_ramp()) {
+            omnia_dsp_set_mute(g_dsp, true, 0U);
+            omnia_hw_set_dac_xsmt(false);
+            res = OMNIA_STATUS_ERR_INVALID_ARG;
+        } else {
             omnia_hw_set_dac_xsmt(false);
         }
         break;
@@ -245,8 +358,15 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
             res = OMNIA_STATUS_ERR_INVALID_ARG;
             break;
         }
+        (void)m;
         omnia_hw_set_dac_xsmt(true);
-        omnia_dsp_set_mute(g_dsp, false, m.ramp_ms);
+        omnia_delay_ms(5U);
+        omnia_dsp_set_mute(g_dsp, false, OMNIA_MUTE_FADE_MS);
+        if (!wait_for_mute_ramp()) {
+            omnia_dsp_set_mute(g_dsp, true, 0U);
+            omnia_hw_set_dac_xsmt(false);
+            res = OMNIA_STATUS_ERR_INVALID_ARG;
+        }
         break;
     }
 
@@ -263,17 +383,9 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
 
     case OMNIA_CMD_SET_FS:
         if (len == sizeof(omnia_cmd_set_fs_t)) {
-            /* Строгая защита Policy 1: менять Fs разрешено только при активном Mute! */
-            if (!g_dsp->muted) {
-                res = OMNIA_STATUS_ERR_NOT_MUTED;
-            } else {
-                omnia_cmd_set_fs_t f;
-                memcpy(&f, pay, sizeof(f));
-                if (!omnia_policy_word_bits(f.word_bits) ||
-                    !omnia_i2s_reconfigure_fs(f.sample_rate_hz, omnia_i2s_is_mclk_enabled())) {
-                    res = OMNIA_STATUS_ERR_INVALID_ARG;
-                }
-            }
+            omnia_cmd_set_fs_t f;
+            memcpy(&f, pay, sizeof(f));
+            res = execute_fs_switch(&f);
         } else {
             res = OMNIA_STATUS_ERR_INVALID_ARG;
         }
@@ -427,6 +539,7 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
             res = OMNIA_STATUS_ERR_NOT_MUTED;
         } else {
             const omnia_mclk_cmd_t *mc = (const omnia_mclk_cmd_t *)pay;
+            omnia_hw_set_dac_xsmt(false);
             if (mc->mclk_enable > 1U ||
                 !omnia_i2s_reconfigure_fs(omnia_i2s_get_current_fs(), mc->mclk_enable != 0U))
                 res = OMNIA_STATUS_ERR_INVALID_ARG;
@@ -469,6 +582,9 @@ static void dispatch_rx_frame(const omnia_frame_hdr_t *hdr, const uint8_t *pay, 
     if (want_ack) {
         dedup_store(hdr->seq, hdr->cmd, pay, len, (uint8_t)res, now_ms);
         send_ack(hdr->seq, hdr->cmd, res);
+    }
+    if (res == OMNIA_STATUS_OK && command_changes_state(hdr->cmd)) {
+        omnia_uart_send_status_now();
     }
 }
 

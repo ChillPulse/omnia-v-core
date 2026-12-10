@@ -114,7 +114,25 @@ static float calc_slew_coeff(uint32_t fs, float time_ms)
 }
 
 /* --- Расчёт коэффициентов биквада (Audio EQ Cookbook Роберта Бристоу-Джонсона) --- */
-#define OMNIA_BIQUAD_RAMP_SAMPLES 240U   /* ~5.0 мс @48 кГц: anti-click при перетирании PEQ */
+#define OMNIA_BIQUAD_RAMP_SAMPLES 240U /* ~5 ms @48 kHz */
+#define OMNIA_MUTE_CURVE_POINTS   64U
+
+/* Cosine half-wave lookup: avoids a cosf() in every audio sample on Cortex-M4F. */
+static const float s_mute_curve[OMNIA_MUTE_CURVE_POINTS + 1U] = {
+    0.000000000f, 0.000602272f, 0.002407637f, 0.005411745f, 0.009607360f,
+    0.014984373f, 0.021529832f, 0.029227967f, 0.038060234f, 0.048005353f,
+    0.059039368f, 0.071135695f, 0.084265194f, 0.098396234f, 0.113494773f,
+    0.129524437f, 0.146446609f, 0.164220523f, 0.182803358f, 0.202150348f,
+    0.222214883f, 0.242948628f, 0.264301632f, 0.286222453f, 0.308658284f,
+    0.331555073f, 0.354857661f, 0.378509910f, 0.402454839f, 0.426634763f,
+    0.450991430f, 0.475466163f, 0.500000000f, 0.524533837f, 0.549008570f,
+    0.573365237f, 0.597545161f, 0.621490090f, 0.645142339f, 0.668444927f,
+    0.691341716f, 0.713777547f, 0.735698368f, 0.757051372f, 0.777785117f,
+    0.797849652f, 0.817196642f, 0.835779477f, 0.853553391f, 0.870475563f,
+    0.886505227f, 0.901603766f, 0.915734806f, 0.928864305f, 0.940960632f,
+    0.951994647f, 0.961939766f, 0.970772033f, 0.978470168f, 0.985015627f,
+    0.990392640f, 0.994588255f, 0.997592363f, 0.999397728f, 1.000000000f,
+};
 
 static void biquad_snap_targets(omnia_biquad_state_t *st)
 {
@@ -426,10 +444,21 @@ static void update_loudness_filters(omnia_dsp_ctx_t *ctx)
     biquad_design_ctx(ctx, &ctx->loudness_high_hs, OMNIA_BIQUAD_HIGH_SHELF, ctx->sample_rate_hz, 9500.0f, 0.707f, high_db);
 }
 
+static float mute_curve_lookup(float position)
+{
+    if (position <= 0.0f) return 0.0f;
+    if (position >= (float)OMNIA_MUTE_CURVE_POINTS) return 1.0f;
+    const uint32_t index = (uint32_t)position;
+    const float fraction = position - (float)index;
+    const float a = s_mute_curve[index];
+    const float b = s_mute_curve[index + 1U];
+    return a + fraction * (b - a);
+}
+
 static void update_volume_targets(omnia_dsp_ctx_t *ctx, uint16_t ramp_ms)
 {
     ctx->gain_slewing_coeff = calc_slew_coeff(ctx->sample_rate_hz, (float)ramp_ms);
-    if (ctx->muted || ctx->dc_fault_tripped) {
+    if (ctx->dc_fault_tripped) {
         ctx->target_gain_l = 0.0f;
         ctx->target_gain_r = 0.0f;
         return;
@@ -607,6 +636,9 @@ void omnia_dsp_init(omnia_dsp_ctx_t *ctx, omnia_dsp_delay_arena_t *arena, uint32
     ctx->current_vol_db     = 0.0f;
     ctx->current_gain_l     = 0.0f;
     ctx->current_gain_r     = 0.0f;
+    ctx->mute_gain_current  = 0.0f;
+    ctx->mute_gain_start    = 0.0f;
+    ctx->mute_gain_target   = 0.0f;
     ctx->wet_mix_current    = 1.0f;
     ctx->wet_mix_target     = 1.0f;
     ctx->wet_mix_slew       = calc_slew_coeff(ctx->sample_rate_hz, 30.0f);
@@ -699,10 +731,46 @@ void omnia_dsp_set_sample_rate(omnia_dsp_ctx_t *ctx, uint32_t sample_rate_hz)
 
 void omnia_dsp_set_mute(omnia_dsp_ctx_t *ctx, bool mute, uint16_t ramp_ms)
 {
+    if (!ctx) return;
     dsp_enter_critical();
     ctx->muted = mute;
+    ctx->mute_gain_start = ctx->mute_gain_current;
+    ctx->mute_gain_target = mute ? 0.0f : 1.0f;
+    ctx->mute_ramp_elapsed = 0U;
+    ctx->mute_ramp_total = ((uint64_t)ctx->sample_rate_hz * ramp_ms) / 1000U;
+    ctx->mute_curve_position = 0.0f;
+    ctx->mute_curve_step = (ctx->mute_ramp_total != 0U)
+        ? ((float)OMNIA_MUTE_CURVE_POINTS / (float)ctx->mute_ramp_total) : 0.0f;
+    if (ramp_ms == 0U || ctx->mute_ramp_total == 0U ||
+        fabsf(ctx->mute_gain_target - ctx->mute_gain_current) < 1.0e-7f) {
+        ctx->mute_gain_current = ctx->mute_gain_target;
+        ctx->mute_ramp_total = 0U;
+        ctx->mute_ramp_elapsed = 0U;
+        ctx->mute_curve_position = (float)OMNIA_MUTE_CURVE_POINTS;
+        ctx->mute_curve_step = 0.0f;
+    }
     update_volume_targets(ctx, ramp_ms);
     dsp_exit_critical();
+}
+
+bool omnia_dsp_mute_ramp_complete(const omnia_dsp_ctx_t *ctx)
+{
+    if (!ctx) return false;
+    dsp_enter_critical();
+    const bool complete = (ctx->mute_ramp_total == 0U ||
+                           ctx->mute_ramp_elapsed >= ctx->mute_ramp_total);
+    dsp_exit_critical();
+    return complete;
+}
+
+bool omnia_dsp_is_fully_muted(const omnia_dsp_ctx_t *ctx)
+{
+    if (!ctx) return false;
+    dsp_enter_critical();
+    const bool muted = ctx->muted && ctx->mute_ramp_total == 0U &&
+                       ctx->mute_gain_current <= 1.0e-6f;
+    dsp_exit_critical();
+    return muted;
 }
 
 void omnia_dsp_set_volume(omnia_dsp_ctx_t *ctx, float vol_db, float replaygain_db, float balance, uint16_t ramp_ms)
@@ -879,7 +947,7 @@ void omnia_dsp_reset_dc_fault(omnia_dsp_ctx_t *ctx)
     ctx->dc_track_r       = 0.0f;
     ctx->limiter_env      = 1.0f;
     ctx->limiter_hold_gain = 1.0f;
-    /* Цели громкости пересчитаются с учётом текущего muted: защита не «протыкается» сама. */
+    /* Снимаем DC-гейт; mute-envelope остаётся закрытым, пока явно не придёт UNMUTE. */
     update_volume_targets(ctx, 25U);
     dsp_exit_critical();
 }
@@ -898,6 +966,7 @@ void omnia_dsp_process_block_i32(
     const bool gain_unity_settled =
         (!ctx->muted) &&
         (!ctx->dc_fault_tripped) &&
+        (ctx->mute_ramp_total == 0U) && (ctx->mute_gain_current >= 0.999999f) &&
         (fabsf(ctx->target_gain_l - 1.0f) < 1.0e-6f) &&
         (fabsf(ctx->target_gain_r - 1.0f) < 1.0e-6f) &&
         (fabsf(ctx->current_gain_l - 1.0f) < 1.0e-5f) &&
@@ -1375,6 +1444,24 @@ void omnia_dsp_process_block_i32(
             r = clampf(r + dith_r, -0.999999f, 0.999999f);
         }
 
+        if (ctx->mute_ramp_total != 0U) {
+            if (ctx->mute_ramp_elapsed < ctx->mute_ramp_total) {
+                ++ctx->mute_ramp_elapsed;
+                ctx->mute_curve_position += ctx->mute_curve_step;
+                const float curve = mute_curve_lookup(ctx->mute_curve_position);
+                ctx->mute_gain_current = ctx->mute_gain_start +
+                    (ctx->mute_gain_target - ctx->mute_gain_start) * curve;
+            }
+            if (ctx->mute_ramp_elapsed >= ctx->mute_ramp_total) {
+                ctx->mute_gain_current = ctx->mute_gain_target;
+                ctx->mute_ramp_total = 0U;
+                ctx->mute_ramp_elapsed = 0U;
+                ctx->mute_curve_position = (float)OMNIA_MUTE_CURVE_POINTS;
+                ctx->mute_curve_step = 0.0f;
+            }
+        }
+        l *= ctx->mute_gain_current;
+        r *= ctx->mute_gain_current;
         out_lr_interleaved[frame * 2U]      = float_to_i32_sat(l);
         out_lr_interleaved[frame * 2U + 1U] = float_to_i32_sat(r);
     }

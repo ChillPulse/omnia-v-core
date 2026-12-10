@@ -249,7 +249,7 @@ bool omnia_web_parse_mute(const char *body, size_t len, bool *on, omnia_cmd_mute
     (void)omnia_web_json_bool(body, len, "hard", &hard);
     *on = muted;
     *out = (omnia_cmd_mute_t){
-        .ramp_ms   = muted ? 25U : 35U,
+        .ramp_ms   = 50U,
         .hard_xsmt = (muted && hard) ? 1U : 0U,
     };
     return true;
@@ -314,7 +314,7 @@ bool omnia_web_parse_source(const char *body, size_t len, omnia_cmd_source_t *ou
     *out = (omnia_cmd_source_t){
         .source          = (uint8_t)src,
         .tone_freq_hz    = 1000.0f,
-        .tone_level_dbfs = -24.0f,
+        .tone_level_dbfs = -12.0f,
     };
     return true;
 }

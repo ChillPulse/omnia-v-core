@@ -58,7 +58,7 @@ esp_err_t omnia_tone_stop(void)
     /* Генератор гасим первым: даже если AT32 не ответит, звук уже не идёт. */
     omnia_audio_set_test_generator(false, s_freq_hz, s_dbfs);
 
-    const omnia_cmd_mute_t mute = { .ramp_ms = 25U, .hard_xsmt = 1U };
+    const omnia_cmd_mute_t mute = { .ramp_ms = 50U, .hard_xsmt = 1U };
     const esp_err_t err = omnia_at32_send_cmd_sync(OMNIA_CMD_MUTE, &mute, sizeof(mute), 80U);
 
     s_running = false;
@@ -102,8 +102,8 @@ omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t secon
     s_freq_hz = freq_hz;
     s_dbfs    = level_dbfs;
 
-    const omnia_cmd_mute_t mute   = { .ramp_ms = 25U, .hard_xsmt = 1U };
-    const omnia_cmd_mute_t unmute = { .ramp_ms = 35U, .hard_xsmt = 0U };
+    const omnia_cmd_mute_t mute   = { .ramp_ms = 50U, .hard_xsmt = 1U };
+    const omnia_cmd_mute_t unmute = { .ramp_ms = 50U, .hard_xsmt = 0U };
     const omnia_bypass_mask_t bypass = {
         .active_mask = OMNIA_DSP_ALL_BYPASSED, .ramp_ms = 35U,
     };

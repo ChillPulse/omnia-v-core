@@ -12,8 +12,9 @@ import time
 SYNC = b'\x55\xaa'
 MAX_PAYLOAD = 544
 PROTO_VERSION = 2          # должно совпадать с OMNIA_PROTO_VERSION в shared/omnia_protocol.h
-STATUS_WIRE_LEN = 26           # sizeof(omnia_at32_status_t) с 2.4.9: + флаг mclk_en
-STATUS_WIRE_LEN_LEGACY = 25    # AT32 2.4.0..2.4.8: без mclk_en (совместимость)
+STATUS_WIRE_LEN = 30           # текущий статус: mclk_en + target_vol_db
+STATUS_WIRE_LEN_MCLK = 26      # AT32 2.4.9..: с флагом mclk_en
+STATUS_WIRE_LEN_LEGACY = 25    # AT32 2.4.0..2.4.8: без mclk_en
 
 
 def frame(seq, command, payload=b''):
@@ -82,10 +83,10 @@ class Link:
             raise RuntimeError('AT32 отклонил команду 0x%02X: флаги 0x%02X, статус %u' % (cmd, flags, data[1]))
 
     def status(self):
-        # Принимаем и 26 байт (AT32 >= 2.4.9 с mclk_en), и 25 байт (старая прошивка):
-        # так стендовый скрипт работает с обеими версиями без «прошейте оба чипа».
+        # Принимаем все три совместимые версии статуса (25/26/30 байт).
         return self.wait(lambda s, c, f, p: c == 0x80 and f == 0
-                         and len(p) in (STATUS_WIRE_LEN_LEGACY, STATUS_WIRE_LEN), 4.0)[3]
+                         and len(p) in (STATUS_WIRE_LEN_LEGACY, STATUS_WIRE_LEN_MCLK,
+                                        STATUS_WIRE_LEN), 4.0)[3]
 
     def info(self):
         seq = self.send(0x33)
@@ -94,8 +95,8 @@ class Link:
 
 def status_fields(raw):
     """Разбор omnia_at32_status_t (packed, little-endian) по именам полей."""
-    if len(raw) < 25:
-        raise RuntimeError('Короткий статус AT32: %d байт, ожидалось 25..26' % len(raw))
+    if len(raw) not in (STATUS_WIRE_LEN_LEGACY, STATUS_WIRE_LEN_MCLK, STATUS_WIRE_LEN):
+        raise RuntimeError('Неподдерживаемая длина статуса AT32: %d байт' % len(raw))
     fs, mask = struct.unpack_from('<IH', raw, 0)
     fields = {
         'fs_hz': fs, 'dsp_mask': mask,
@@ -106,7 +107,8 @@ def status_fields(raw):
         'vol_db': struct.unpack_from('<f', raw, 16)[0],
         'usb_streaming': raw[20], 'bt_codec': raw[21], 'usb_trig_en': raw[22],
         'k2': raw[23], 'amp_mute_mode': raw[24],
-        'mclk_en': raw[25] if len(raw) >= 26 else None,   # None = прошивка AT32 старше 2.4.9
+        'mclk_en': raw[25] if len(raw) >= STATUS_WIRE_LEN_MCLK else None,
+        'vol_target_db': struct.unpack_from('<f', raw, 26)[0] if len(raw) >= STATUS_WIRE_LEN else None,
     }
     return fields
 

@@ -16,7 +16,7 @@ static inline bool omnia_policy_decode_mute(const void *data, size_t len, omnia_
 {
     if (!out) return false;
     if (len == 0U) {
-        *out = (omnia_cmd_mute_t){ .ramp_ms = 25U, .hard_xsmt = 0U };
+        *out = (omnia_cmd_mute_t){ .ramp_ms = 50U, .hard_xsmt = 0U };
         return true;
     }
     if (!data || len != sizeof(*out)) return false;

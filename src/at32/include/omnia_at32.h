@@ -98,6 +98,8 @@ uint32_t omnia_usb_dac_get_host_rate(void);
 void     omnia_uart_link_init(omnia_dsp_ctx_t *dsp_ctx);
 void     omnia_uart_link_poll(uint32_t now_ms);
 void     omnia_uart_send_status_now(void);
+/* Safe 44.1/48-kHz reconfiguration for non-UART triggers (e.g. USB host rate). */
+bool     omnia_uart_switch_fs_safely(uint32_t new_fs_hz);
 void     omnia_uart_send_bt_meta(const omnia_bt_meta_evt_t *meta);
 void     omnia_uart_send_usb_trigger_evt(const omnia_usb_trigger_evt_t *evt);
 

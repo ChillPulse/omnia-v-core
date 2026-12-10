@@ -163,7 +163,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
     if (fresh) {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":true,"
-            "\"fs_hz\":%lu,\"muted\":%s,\"vol_db\":%.1f,"
+            "\"fs_hz\":%lu,\"muted\":%s,\"vol_db\":%.1f,\"vol_target_db\":%.1f,"
             "\"source\":\"%s\",\"source_id\":%u,"
             "\"bit_perfect\":%s,\"vbus\":%s,\"usb_port\":%u,"
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
@@ -177,6 +177,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             (unsigned long)st.sample_rate_hz,
             st.muted ? "true" : "false",
             (double)st.current_vol_db,
+            (double)st.target_vol_db,
             omnia_web_source_name((omnia_i2s_source_t)st.active_i2s_src),
             (unsigned)st.active_i2s_src,
             st.bit_perfect_mode ? "true" : "false",
