@@ -83,11 +83,9 @@ void      omnia_at32_get_latest_bt_meta(omnia_bt_meta_evt_t *out_meta);
 
 /* ── Ведомый аудио-движок I2S Slave TX на Core 1 (32-bit Phillips Stereo) ─── */
 esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_hz);
-esp_err_t omnia_audio_i2s_reconfig_clock(uint32_t new_fs_hz);
-/* Track AT32 Fs and reset TX DMA before generating samples at the new rate. */
+/* Смена Fs без пересоздания канала: сброс фазы тона + 100 мс нулей в I2S,
+ * пока AT32 перестраивает свою I2S2. */
 esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz);
-/* Queue an initial zero-filled DMA chunk before opening the DAC mute gate. */
-esp_err_t omnia_audio_i2s_prime_zeros(void);
 void      omnia_audio_set_test_generator(bool enable, float freq_hz, float level_dbfs);
 size_t    omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames);
 

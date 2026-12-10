@@ -409,18 +409,22 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_i2s_set_source_mode(src', body)
         self.assertIn('restore_mute_after_fs(was_muted)', body)
 
-    def test_tone_preserves_volume_primes_silence_and_tracks_fs(self):
+    def test_tone_starts_without_waiting_for_unmute_and_tracks_fs(self):
+        """Тон стартует сразу: генератор и UNMUTE, без ожидания подтверждения."""
         tone = (ROOT / 'src/esp32/omnia_tone.c').read_text()
         start = tone.split('omnia_tone_err_t omnia_tone_start', 1)[1]
         self.assertNotIn('omnia_at32_set_volume(0.0f', start)
-        self.assertLess(start.index('omnia_audio_i2s_prime_zeros()'),
-                        start.index('omnia_audio_set_test_generator(true'))
+        self.assertNotIn('ensure_at32_unmuted', tone)
         self.assertLess(start.index('omnia_audio_set_test_generator(true'),
-                        start.index('ensure_at32_unmuted(&unmute)'))
+                        start.index('OMNIA_CMD_UNMUTE'))
+        self.assertIn('s_running  = true;', start.split('OMNIA_CMD_MUTE', 1)[0])
 
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         bridge = (ROOT / 'src/esp32/at32_bridge.c').read_text()
         self.assertIn('(2.0f * (float)M_PI * tone_hz) / (float)fs_hz', audio)
+        # Первые 60 мс генератор отдаёт нули: прогрев DMA до синуса.
+        self.assertIn('I2S_TONE_LEAD_MS    60U', audio)
+        self.assertIn('g_silence_frames = 0U', audio)
         self.assertIn('omnia_audio_set_sample_rate(st.sample_rate_hz)', bridge)
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         self.assertIn('Тон 1 кГц, −12 dBFS', ui)
@@ -441,36 +445,65 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted)', ui)
         self.assertIn('controller.abort()', ui)
 
-    def test_tone_start_stop_lifecycle_is_visible_and_mute_is_confirmed(self):
+    def test_tone_has_no_transient_start_stop_states(self):
+        """Кнопка активна сразу: промежуточных состояний start/stop больше нет."""
         tone = (ROOT / 'src/esp32/omnia_tone.c').read_text()
-        self.assertIn('ensure_at32_unmuted(&unmute)', tone)
-        self.assertIn('s_pending_seconds = seconds', tone)
-        self.assertIn('s_running = false;  /* UI can clear the active state as stop begins. */', tone)
-        self.assertIn('s_stopping = false', tone)
+        tone_h = (ROOT / 'src/esp32/include/omnia_tone.h').read_text()
+        self.assertNotIn('s_starting', tone)
+        self.assertNotIn('s_stopping', tone)
+        self.assertNotIn('omnia_tone_is_starting', tone_h + tone)
+        self.assertNotIn('omnia_tone_is_stopping', tone_h + tone)
+        self.assertIn('s_running = false', tone)
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
-        self.assertIn('starting', web)
-        self.assertIn('omnia_tone_is_stopping()', web)
+        self.assertNotIn('\"starting\":%s', web)
+        self.assertNotIn('tone.starting', web)
+        self.assertIn('omnia_tone_is_running()', web)
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        self.assertIn('toneStarting ? "Запуск тона…"', ui)
-        self.assertIn('toneStopping ? "Остановка…"', ui)
-        self.assertIn('$("toneBtn").disabled = !on || toneStarting || toneStopping', ui)
+        self.assertNotIn('Запуск тона…', ui)
+        self.assertIn('toneActive ? "Остановить тон" : "Тестовый тон"', ui)
 
-    def test_tone_fs_change_restarts_and_flushes_i2s_dma(self):
+    def test_tone_fs_change_keeps_i2s_channel_and_flushes_silence(self):
+        """Смена Fs не пересоздаёт канал: только сброс фазы и 100 мс нулей."""
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
-        setter = audio.split('esp_err_t omnia_audio_set_sample_rate', 1)[1]
-        self.assertIn('restart_i2s_tx_dma(fs_hz)', setter)
-        self.assertIn('i2s_channel_disable(g_tx_chan)', audio)
-        self.assertIn('i2s_del_channel(g_tx_chan)', audio)
-        self.assertIn('i2s_channel_preload_data', audio)
-        self.assertIn('audio_epoch != g_audio_epoch', audio)
+        setter = audio.split('esp_err_t omnia_audio_set_sample_rate', 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('i2s_del_channel', audio)
+        self.assertNotIn('i2s_new_channel(&chan_cfg, &g_tx_chan, NULL);\n    if (err != ESP_OK)', audio)
+        self.assertNotIn('restart_i2s_tx_dma', audio)
+        self.assertNotIn('audio_epoch', audio)
+        self.assertIn('g_tone_phase = 0.0f;', setter)
+        self.assertIn('I2S_FS_SETTLE_MS', setter)
+        self.assertIn('g_silence_frames = (fs_hz * I2S_FS_SETTLE_MS) / 1000U;', setter)
+        # Канал создаётся ровно один раз — при инициализации.
+        self.assertEqual(audio.count('i2s_new_channel('), 1)
 
-    def test_wifi_scan_start_is_fast_and_uses_polling_result(self):
+    def test_wifi_scan_request_is_instant_and_starts_in_background(self):
+        """HTTP только взводит заявку; драйвер трогает фоновая задача."""
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        self.assertIn('scanning', web)
-        self.assertIn('send_json(req, 200', web[web.index('static esp_err_t h_wifi_scan'):])
-        self.assertIn('api("/api/wifi/scan?start=1", undefined, 30000)', ui)
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        handler = web[web.index('static esp_err_t h_wifi_scan'):]
+        handler = handler.split('\n}', 1)[0]
+        self.assertIn('omnia_wifi_scan_request()', handler)
+        self.assertNotIn('esp_wifi_scan_start', handler)
+        self.assertIn('"{\\"ok\\":true,\\"scanning\\":true}"', handler)
+        self.assertIn('WIFI_SCAN_DELAY_MS   150U', wifi)
+        self.assertIn('xSemaphoreTake(g_scan_wake', wifi)
+        self.assertIn('api("/api/wifi/scan?start=1")', ui)
         self.assertIn('await pollScan(35)', ui)
+
+    def test_service_menu_holds_engineering_controls(self):
+        """Флагманский экран — только громкость, MUTE, вход и Fs."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        main = ui[:ui.index('Сервисное меню')]
+        for control in ('id="vol"', 'id="muteBtn"', 'id="srcBtns"', 'data-fs="44100"',
+                        'data-fs="48000"'):
+            self.assertIn(control, main)
+        for control in ('id="toneBtn"', 'id="mclkSw"', 'id="dCpu"', 'id="wifiSave"',
+                        'id="bl"'):
+            self.assertNotIn(control, main)
+            self.assertIn(control, ui)
+        self.assertIn('<details id="svcMenu">', ui)
+        self.assertIn('localStorage.getItem("omnia.svc")', ui)
 
     def test_legacy_and_deferred_default_off(self):
         text = (ROOT / 'src/at32/include/omnia_at32.h').read_text()

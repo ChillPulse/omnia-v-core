@@ -2,10 +2,12 @@
  * @file    omnia_tone.h
  * @brief   Стендовый тестовый тон — общий модуль для консоли и Web-UI.
  *
- *          Почему не команда AT32: генератор живёт на ESP32 (I2S-мастер), тон
- *          подаётся как обычный вход OMNIA_SRC_ESP32_I2S. Стартовый путь:
- *          MUTE -> bypass -> выбор входа -> нулевой I2S DMA chunk -> генератор
- *          на заданном dBFS -> UNMUTE. Пользовательская громкость не меняется.
+ *          Почему не команда AT32: генератор живёт на ESP32, тон подаётся как
+ *          обычный вход OMNIA_SRC_ESP32_I2S. Стартовый путь без ожиданий:
+ *          MUTE -> bypass -> выбор входа -> генератор (первые 60 мс — нули,
+ *          затем синус) -> UNMUTE. Кнопка активна сразу, подтверждение UNMUTE
+ *          не ждём: тон либо звучит, либо гаснет в omnia_tone_poll().
+ *          Пользовательская громкость не меняется.
  *          Web-UI и консоль вызывают один и тот же код.
  *
  *          Тон сам PING не шлёт: keepalive живёт в at32_bridge.c и работает
@@ -39,7 +41,7 @@ typedef enum {
 
 const char *omnia_tone_err_name(omnia_tone_err_t err);
 
-/* Запустить тон. Блокирующая: несколько команд AT32 с таймаутами (~0,5 с).
+/* Запустить тон. Блокирующая: несколько команд AT32 с таймаутами (~0,3 с).
  * Уровень ограничен сверху -1 dBFS, частота 20..20000 Гц, длительность 1..30 с. */
 omnia_tone_err_t omnia_tone_start(float freq_hz, float level_dbfs, uint8_t seconds);
 
@@ -52,9 +54,6 @@ esp_err_t omnia_tone_stop(void);
 void omnia_tone_poll(void);
 
 bool     omnia_tone_is_running(void);
-bool     omnia_tone_is_starting(void);
-bool     omnia_tone_is_stopping(void);
-bool     omnia_tone_is_busy(void);
 uint32_t omnia_tone_remaining_s(void);
 
 #ifdef __cplusplus

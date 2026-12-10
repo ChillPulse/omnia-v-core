@@ -111,75 +111,68 @@
   <div class="note" id="fsNote">Смена Fs перестраивает I2S2 на AT32; тракт на время перестройки глушится.</div>
 </section>
 
-<!-- Сервис -->
+<!-- Сервисное меню: всё инженерное, что не нужно при обычном прослушивании -->
 <section class="card">
-  <div class="lbl">Сервис</div>
-  <div class="mclk-row">
-    <div>
-      <div>MCLK на PA3</div>
-      <div class="note" id="mclkNote">256·Fs для PCM5102</div>
+  <details id="svcMenu">
+    <summary>Сервисное меню</summary>
+
+    <div class="lbl" style="margin-top:14px">Стендовый тон</div>
+    <div class="btns">
+      <button id="toneBtn">Тестовый тон</button>
     </div>
-    <label class="sw"><input type="checkbox" id="mclkSw"><span></span></label>
-  </div>
-  <div class="note warn" id="mclkWarn">Переключение MCLK требует MUTE: поток останавливается.</div>
-  <div class="btns" style="margin-top:12px">
-    <button id="toneBtn">Тестовый тон</button>
-  </div>
-  <div class="note">Тон 1 кГц, −12 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
-  <div class="note" id="toneInfo"></div>
-</section>
+    <div class="note">Тон 1 кГц, −12 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
+    <div class="note" id="toneInfo"></div>
 
-<!-- Экран -->
-<section class="card">
-  <div class="lbl">Экран</div>
-  <div class="row">
-    <span class="note">Яркость</span>
-    <b id="blTxt" style="font-variant-numeric:tabular-nums">—</b>
-  </div>
-  <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
-  <div class="note" id="blNote">ШИМ 5 кГц. Недоступно, если дисплей не подключён.</div>
-</section>
-
-<!-- Wi-Fi -->
-<section class="card">
-  <div class="lbl">Wi-Fi</div>
-  <div class="kv"><span>Состояние</span><b id="wifiState">—</b></div>
-  <div class="kv"><span>Адрес</span><b id="wifiIp">—</b></div>
-  <div class="kv"><span>Имя в сети</span><b id="wifiMdns">—</b></div>
-  <div class="kv"><span>Точка доступа</span><b id="wifiAp">—</b></div>
-  <div class="kv hide" id="rssiRow"><span>Уровень</span><b id="wifiRssi">—</b></div>
-  <div class="note hide" id="apNote"></div>
-  <div class="kv hide" id="reasonRow"><span>Причина отказа</span><b id="wifiReason">—</b></div>
-  <details style="margin-top:10px">
-    <summary>Подключить к домашнему роутеру</summary>
-    <div style="margin-top:10px">
-      <div class="btns" style="margin-top:0">
-        <button id="scanBtn">Найти сети</button>
+    <div class="lbl" style="margin-top:16px">Синхронизация</div>
+    <div class="mclk-row">
+      <div>
+        <div>MCLK на PA3</div>
+        <div class="note" id="mclkNote">256·Fs для PCM5102</div>
       </div>
-      <div class="note" id="scanNote">Рядом с устройством. Список обновляется по нажатию.</div>
-      <div id="netList" class="netlist"></div>
-      <input type="text" id="ssid" placeholder="Имя сети (SSID)" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <input type="password" id="pass" placeholder="Пароль" style="margin-top:8px" autocomplete="off">
-      <div class="btns" style="margin-top:8px">
-        <button id="wifiSave">Сохранить и подключить</button>
-        <button id="wifiForget">Забыть сеть</button>
-      </div>
-      <div class="note" id="wifiHint">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
+      <label class="sw"><input type="checkbox" id="mclkSw"><span></span></label>
     </div>
-  </details>
-</section>
+    <div class="note warn" id="mclkWarn">Переключение MCLK требует MUTE: поток останавливается.</div>
 
-<!-- Диагностика -->
-<section class="card">
-  <details>
-    <summary>Диагностика</summary>
-    <div style="margin-top:10px">
-      <div class="kv"><span>Загрузка CPU</span><b id="dCpu">—</b></div>
-      <div class="kv"><span>Клипы лимитера</span><b id="dClips">—</b></div>
-      <div class="kv"><span>DC-авария</span><b id="dDc">—</b></div>
-      <div class="kv"><span>VBUS USB</span><b id="dVbus">—</b></div>
-      <div class="kv"><span>Bit-perfect</span><b id="dBp">—</b></div>
+    <div class="lbl" style="margin-top:16px">Экран</div>
+    <div class="row">
+      <span class="note">Яркость</span>
+      <b id="blTxt" style="font-variant-numeric:tabular-nums">—</b>
     </div>
+    <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
+    <div class="note" id="blNote">ШИМ 5 кГц. Недоступно, если дисплей не подключён.</div>
+
+    <div class="lbl" style="margin-top:16px">Wi-Fi</div>
+    <div class="kv"><span>Состояние</span><b id="wifiState">—</b></div>
+    <div class="kv"><span>Адрес</span><b id="wifiIp">—</b></div>
+    <div class="kv"><span>Имя в сети</span><b id="wifiMdns">—</b></div>
+    <div class="kv"><span>Точка доступа</span><b id="wifiAp">—</b></div>
+    <div class="kv hide" id="rssiRow"><span>Уровень</span><b id="wifiRssi">—</b></div>
+    <div class="note hide" id="apNote"></div>
+    <div class="kv hide" id="reasonRow"><span>Причина отказа</span><b id="wifiReason">—</b></div>
+    <details style="margin-top:10px">
+      <summary>Подключить к домашнему роутеру</summary>
+      <div style="margin-top:10px">
+        <div class="btns" style="margin-top:0">
+          <button id="scanBtn">Найти сети</button>
+        </div>
+        <div class="note" id="scanNote">Рядом с устройством. Список обновляется по нажатию.</div>
+        <div id="netList" class="netlist"></div>
+        <input type="text" id="ssid" placeholder="Имя сети (SSID)" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input type="password" id="pass" placeholder="Пароль" style="margin-top:8px" autocomplete="off">
+        <div class="btns" style="margin-top:8px">
+          <button id="wifiSave">Сохранить и подключить</button>
+          <button id="wifiForget">Забыть сеть</button>
+        </div>
+        <div class="note" id="wifiHint">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
+      </div>
+    </details>
+
+    <div class="lbl" style="margin-top:16px">Диагностика</div>
+    <div class="kv"><span>Загрузка CPU</span><b id="dCpu">—</b></div>
+    <div class="kv"><span>Клипы лимитера</span><b id="dClips">—</b></div>
+    <div class="kv"><span>DC-авария</span><b id="dDc">—</b></div>
+    <div class="kv"><span>VBUS USB</span><b id="dVbus">—</b></div>
+    <div class="kv"><span>Bit-perfect</span><b id="dBp">—</b></div>
   </details>
 </section>
 
@@ -321,15 +314,12 @@ function render(){
                                       : "AT32 старше 2.4.9 — состояние неизвестно";
   $("mclkWarn").classList.toggle("hide", !m.known);
 
-  const toneStarting = !!(state.tone && state.tone.starting);
-  const toneStopping = !!(state.tone && state.tone.stopping);
   const toneActive = !!(state.tone && state.tone.active);
-  $("toneBtn").textContent = toneStarting ? "Запуск тона…" :
-    (toneStopping ? "Остановка…" : (toneActive ? "Остановить тон" : "Тестовый тон"));
-  $("toneBtn").disabled = !on || toneStarting || toneStopping;
+  $("toneBtn").textContent = toneActive ? "Остановить тон" : "Тестовый тон";
+  $("toneBtn").disabled = !on;
   $("toneBtn").classList.toggle("sel", toneActive);
-  $("toneInfo").textContent = toneStarting ? "Подготовка аудиотракта…" :
-    (toneActive ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "");
+  $("toneInfo").textContent = toneActive
+    ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "";
 
   $("dCpu").textContent = state.cpu_pct + " %";
   $("dClips").textContent = state.clips;
@@ -614,7 +604,7 @@ $("scanBtn").onclick = async () => {
   try {
     $("scanNote").classList.remove("warn");
     $("scanNote").textContent = "Сканирую…";
-    await api("/api/wifi/scan?start=1", undefined, 30000);
+    await api("/api/wifi/scan?start=1");
     await pollScan(35);
   } catch(e){
     $("scanNote").textContent = "Не удалось запустить скан: " + e.message;
@@ -643,6 +633,12 @@ $("wifiForget").onclick = async () => {
   try { await api("/api/wifi/forget", {}); toast("Сеть забыта", "good"); }
   catch(e){ toast(e.message, "bad"); }
 };
+
+/* Сервисное меню запоминает, раскрыто ли оно: инженерные функции не должны
+ * мешать на главном экране, но и открывать их заново каждый раз незачем. */
+const svc = $("svcMenu");
+svc.open = localStorage.getItem("omnia.svc") === "1";
+svc.addEventListener("toggle", () => localStorage.setItem("omnia.svc", svc.open ? "1" : "0"));
 
 renderSrc();
 tick();
