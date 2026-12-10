@@ -518,8 +518,10 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
 
     /* 20 сетей * ~64 байта + пролог < 2 КБ: помещается на стек httpd (8 КБ). */
     static char buf[2048];
-    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"busy\":%s,\"age_s\":%u,\"nets\":[",
-                     st.scan_busy ? "true" : "false", (unsigned)st.scan_age_s);
+    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"busy\":%s,\"timed_out\":%s,\"age_s\":%u,\"nets\":[",
+                     st.scan_busy ? "true" : "false",
+                     st.scan_timed_out ? "true" : "false",
+                     (unsigned)st.scan_age_s);
     for (uint8_t i = 0; i < n; ++i) {
         char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
         json_escape(aps[i].ssid, ssid, sizeof(ssid));

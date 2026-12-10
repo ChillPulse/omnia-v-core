@@ -125,7 +125,7 @@
   <div class="btns" style="margin-top:12px">
     <button id="toneBtn">Тестовый тон</button>
   </div>
-  <div class="note">Тон 1 кГц, −6 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
+  <div class="note">Тон 1 кГц, −12 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
   <div class="note" id="toneInfo"></div>
 </section>
 
@@ -193,6 +193,7 @@ let state = null;   /* busy расщеплён: см. scanBusy — команд�
  * старый /api/state не должен возвращать бегунок (регресс «откат к −24 дБ»). */
 let volDragging = false, volPending = null, volAckPending = false, volAckReceived = false, volTargetDb = null, volCommandGeneration = 0, volTimer = null;
 let scanBusy = false;   /* только скан: он долгий и его нельзя запускать дважды */
+let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
 
 const $ = id => document.getElementById(id);
 
@@ -208,7 +209,12 @@ async function api(path, body){
   const opt = body === undefined ? {method:"GET", headers:{"X-OMNIA":"1"}}
     : {method:"POST", headers:CSRF, body:JSON.stringify(body)};
   let r, j = null;
-  try { r = await fetch(path, opt); } catch(e){ throw new Error("нет связи с OMNIA"); }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  opt.signal = controller.signal;
+  try { r = await fetch(path, opt); }
+  catch(e){ throw new Error(e.name === "AbortError" ? "таймаут запроса" : "нет связи с OMNIA"); }
+  finally { clearTimeout(timer); }
   try { j = await r.json(); } catch(e){ /* пустой ответ */ }
   /* 202 = тон принят и запускается в фоне: это не ошибка. */
   if (!r.ok && r.status !== 202){
@@ -296,8 +302,9 @@ function render(){
   } else {
     $("vol").value = volShow;
   }
-  $("muteBtn").textContent = state.muted ? "СНЯТЬ MUTE" : "MUTE";
-  $("muteBtn").classList.toggle("sel", state.muted);
+  const shownMuted = (muteDesired !== null && audioPendingCount > 0) ? muteDesired : !!state.muted;
+  $("muteBtn").textContent = shownMuted ? "СНЯТЬ MUTE" : "MUTE";
+  $("muteBtn").classList.toggle("sel", shownMuted);
 
   document.querySelectorAll("#srcBtns button").forEach(b => {
     b.classList.toggle("sel", b.dataset.src === state.source);
@@ -317,7 +324,7 @@ function render(){
   $("toneBtn").textContent = (state.tone && state.tone.active) ? "Остановить тон" : "Тестовый тон";
   $("toneBtn").classList.toggle("sel", !!(state.tone && state.tone.active));
   $("toneInfo").textContent = (state.tone && state.tone.active)
-    ? ("Идёт, осталось " + state.tone.remaining_s + " с") : "";
+    ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "";
 
   $("dCpu").textContent = state.cpu_pct + " %";
   $("dClips").textContent = state.clips;
@@ -397,9 +404,24 @@ function renderWifi(){
  * ещё не завершившегося запроса громкости, команда молча терялась — «кнопка не
  * сработала». HTTP-сервер (max_open_sockets=4) и g_tx_mutex в мосте сами
  * сериализуют доступ, поэтому лишний флаг в UI только вредил. */
-async function send(path, body){
-  try { await api(path, body); await tick(); }
-  catch(e){ toast(e.message, "bad"); }
+function send(path, body){
+  /* Serialize state-changing audio commands instead of dropping taps or letting
+   * several status refreshes race. Every completion path refreshes device state. */
+  audioPendingCount++;
+  render();
+  const command = audioCommandTail.catch(() => {}).then(async () => {
+    await api(path, body);
+    await tick();
+  });
+  audioCommandTail = command.catch(() => {});
+  return command.catch(e => {
+    toast(e.message, "bad");
+    return tick();
+  }).finally(() => {
+    audioPendingCount = Math.max(0, audioPendingCount - 1);
+    if (audioPendingCount === 0) muteDesired = null;
+    render();
+  });
 }
 
 async function tick(){
@@ -492,7 +514,11 @@ $("bl").oninput = e => {
   }, 120);
 };
 
-$("muteBtn").onclick = () => send("/api/mute", {on:!state.muted, hard:true});
+$("muteBtn").onclick = () => {
+  if (!state) return;
+  muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted);
+  send("/api/mute", {on:muteDesired, hard:true});
+};
 
 document.querySelectorAll("button[data-fs]").forEach(b => {
   b.onclick = () => {
@@ -531,6 +557,11 @@ async function pollScan(tries){
     await new Promise(r => setTimeout(r, 700));
     let r;
     try { r = await api("/api/wifi/scan"); } catch(e){ break; }
+    if (r && r.timed_out){
+      $("scanNote").textContent = "Сканирование Wi-Fi не завершилось — повторите попытку.";
+      $("scanNote").classList.add("warn");
+      return;
+    }
     if (r && !r.busy){ renderNets(r); return; }
     $("scanNote").textContent = "Сканирую… " + (i + 1);
   }
@@ -579,7 +610,7 @@ $("scanBtn").onclick = async () => {
     $("scanNote").classList.remove("warn");
     $("scanNote").textContent = "Сканирую…";
     await api("/api/wifi/scan?start=1");
-    await pollScan(15);
+    await pollScan(35);
   } catch(e){
     $("scanNote").textContent = "Не удалось запустить скан: " + e.message;
     $("scanNote").classList.add("warn");

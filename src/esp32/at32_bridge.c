@@ -129,6 +129,9 @@ static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *paylo
         omnia_at32_status_t st;
         bool mclk_known = false;
         (void)omnia_at32_status_from_wire(payload, hdr->payload_len, &st, &mclk_known);
+        /* I2S is a slave and follows AT32's clocks; the local tone oscillator
+         * must use that same current Fs for its phase increment. */
+        omnia_audio_set_sample_rate(st.sample_rate_hz);
 
         xSemaphoreTake(g_state_lock, portMAX_DELAY);
         g_cached_status = st;

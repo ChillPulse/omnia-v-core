@@ -398,6 +398,49 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(name, boards)
         self.assertIn('не менять улучшенное ТЗ', boards)
 
+    def test_source_switch_is_sample_gated_and_restores_mute(self):
+        uart = (ROOT / 'src/at32/uart_link.c').read_text()
+        body = uart.split('static omnia_err_code_t switch_source_preserving_mute', 1)[1]
+        body = body.split('bool omnia_uart_switch_fs_safely', 1)[0]
+        self.assertIn('omnia_policy_source(s, true', body)
+        self.assertIn('omnia_dsp_set_mute(g_dsp, true, OMNIA_MUTE_FADE_MS)', body)
+        self.assertIn('if (!wait_for_mute_ramp())', body)
+        self.assertIn('omnia_hw_set_dac_xsmt(false)', body)
+        self.assertIn('omnia_i2s_set_source_mode(src', body)
+        self.assertIn('restore_mute_after_fs(was_muted)', body)
+
+    def test_tone_preserves_volume_primes_silence_and_tracks_fs(self):
+        tone = (ROOT / 'src/esp32/omnia_tone.c').read_text()
+        start = tone.split('omnia_tone_err_t omnia_tone_start', 1)[1]
+        self.assertNotIn('omnia_at32_set_volume(0.0f', start)
+        self.assertLess(start.index('omnia_audio_i2s_prime_zeros()'),
+                        start.index('omnia_audio_set_test_generator(true'))
+        self.assertLess(start.index('omnia_audio_set_test_generator(true'),
+                        start.index('OMNIA_CMD_UNMUTE'))
+
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        bridge = (ROOT / 'src/esp32/at32_bridge.c').read_text()
+        self.assertIn('(2.0f * (float)M_PI * tone_hz) / (float)fs_hz', audio)
+        self.assertIn('omnia_audio_set_sample_rate(st.sample_rate_hz)', bridge)
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('Тон 1 кГц, −12 dBFS', ui)
+
+    def test_wifi_scan_busy_state_has_watchdog_and_ui_timeout(self):
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('WIFI_SCAN_TIMEOUT_MS 20000U', wifi)
+        self.assertIn('scan_expire_if_stuck();', wifi)
+        self.assertIn('timed_out', web)
+        self.assertIn('r.timed_out', ui)
+
+    def test_audio_commands_serialize_and_mute_desire_tracks_rapid_taps(self):
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('audioCommandTail', ui)
+        self.assertIn('audioPendingCount', ui)
+        self.assertIn('muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted)', ui)
+        self.assertIn('controller.abort()', ui)
+
     def test_legacy_and_deferred_default_off(self):
         text = (ROOT / 'src/at32/include/omnia_at32.h').read_text()
         for feature in ('BT', 'USB_DAC'):

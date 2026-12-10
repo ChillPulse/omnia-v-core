@@ -70,7 +70,32 @@ static bool                g_events_registered;
 static omnia_wifi_ap_t     g_scan[OMNIA_WIFI_SCAN_MAX];
 static uint8_t             g_scan_n;
 static volatile uint32_t   g_scan_done_tick;   /* 0 = результата ещё не было */
+static volatile uint32_t   g_scan_started_tick;
+static volatile uint8_t    g_scan_timed_out;
 static portMUX_TYPE        g_scan_mux = portMUX_INITIALIZER_UNLOCKED;
+
+#define WIFI_SCAN_TIMEOUT_MS 20000U
+
+/* A missing driver completion event must not leave the HTTP/UI state busy
+ * forever. Stop any orphaned scan and expose a timeout instead of stale APs. */
+static void scan_expire_if_stuck(void)
+{
+    if (!g_status.scan_busy || g_scan_started_tick == 0U) return;
+    const uint32_t now = xTaskGetTickCount();
+    const uint32_t elapsed_ms = (now - g_scan_started_tick) * portTICK_PERIOD_MS;
+    if (elapsed_ms < WIFI_SCAN_TIMEOUT_MS) return;
+
+    (void)esp_wifi_scan_stop();
+    g_status.scan_busy = 0U;
+    g_scan_timed_out = 1U;
+    taskENTER_CRITICAL(&g_scan_mux);
+    g_scan_n = 0U;
+    taskEXIT_CRITICAL(&g_scan_mux);
+    g_scan_done_tick = now;
+    g_scan_started_tick = 0U;
+    ESP_LOGW(TAG, "Скан Wi-Fi отменён watchdog: WIFI_EVENT_SCAN_DONE не пришёл за %u мс",
+             (unsigned)WIFI_SCAN_TIMEOUT_MS);
+}
 
 /* ==========================================================================
  *  Причины отказа роутера
@@ -203,6 +228,7 @@ static void scan_collect(void)
 
 esp_err_t omnia_wifi_scan_start(void)
 {
+    scan_expire_if_stuck();
     if (g_status.scan_busy) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -216,6 +242,9 @@ esp_err_t omnia_wifi_scan_start(void)
     const esp_err_t err = esp_wifi_scan_start(&cfg, false);
     if (err == ESP_OK) {
         g_status.scan_busy = 1U;
+        g_scan_timed_out = 0U;
+        g_scan_started_tick = xTaskGetTickCount();
+        if (g_scan_started_tick == 0U) g_scan_started_tick = 1U;
     }
     return err;
 }
@@ -345,8 +374,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             break;
         }
         case WIFI_EVENT_SCAN_DONE:
-            g_status.scan_busy = 0U;
             scan_collect();
+            g_scan_started_tick = 0U;
+            g_status.scan_busy = 0U;
             break;
         case WIFI_EVENT_AP_START:
             ESP_LOGI(TAG, "AP «%s» поднят, пароль: %s", OMNIA_WIFI_AP_SSID, g_ap_pass);
@@ -484,6 +514,8 @@ esp_err_t omnia_wifi_start(void)
     memset(&g_status, 0, sizeof(g_status));
     g_scan_n = 0;
     g_scan_done_tick = 0;
+    g_scan_started_tick = 0;
+    g_scan_timed_out = 0U;
     g_cfg.mode = OMNIA_WIFI_MODE_AP;
     g_status.state = OMNIA_WIFI_STATE_AP;
 
@@ -670,7 +702,9 @@ esp_err_t omnia_wifi_forget(void)
 void omnia_wifi_get_status(omnia_wifi_status_t *out)
 {
     if (!out) return;
+    scan_expire_if_stuck();
     *out = g_status;
+    out->scan_timed_out = g_scan_timed_out;
     omnia_wifi_get_ip(out->ip, sizeof(out->ip));
     if (g_scan_done_tick != 0U) {
         const uint32_t age_ms = (xTaskGetTickCount() - g_scan_done_tick) * portTICK_PERIOD_MS;
