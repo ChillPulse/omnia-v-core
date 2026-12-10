@@ -169,7 +169,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
             "\"backlight\":%u,"
-            "\"tone\":{\"active\":%s,\"starting\":%s,\"stopping\":%s,\"remaining_s\":%lu},"
+            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
@@ -190,8 +190,6 @@ static esp_err_t build_state_json(char *out, size_t cap)
             (unsigned)st.amp_mute_mode,
             (unsigned)omnia_lcd_get_backlight(),
             omnia_tone_is_running() ? "true" : "false",
-            omnia_tone_is_starting() ? "true" : "false",
-            omnia_tone_is_stopping() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
@@ -201,13 +199,11 @@ static esp_err_t build_state_json(char *out, size_t cap)
     } else {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
-            "\"tone\":{\"active\":%s,\"starting\":%s,\"stopping\":%s,\"remaining_s\":%lu},"
+            "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
             omnia_tone_is_running() ? "true" : "false",
-            omnia_tone_is_starting() ? "true" : "false",
-            omnia_tone_is_stopping() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
@@ -321,19 +317,15 @@ static esp_err_t h_source(httpd_req_t *req)
     return post_cmd(req, OMNIA_CMD_SET_I2S_SOURCE, &s, sizeof(s));
 }
 
+/* POST /api/tone — стендовый тон. Старт больше НЕ ждёт подтверждения UNMUTE,
+ * но всё равно это ~4 синхронные команды AT32: httpd однопоточный, поэтому
+ * старт уходит в единственный воркер, а ответ 202 приходит сразу. */
 typedef struct {
     float   hz;
     float   dbfs;
     uint8_t seconds;
 } tone_start_arg_t;
 
-/* Постоянный воркер запуска тона.
- *
- * Старт — это ~5 синхронных команд AT32 (до ~0,5 с), а httpd однопоточный:
- * держать его нельзя, UI залипнет. Задача живёт всё время и берёт задания из
- * очереди глубиной 1.
- * Результат в лог; UI видит факт по /api/state (tone.active появится только
- * после успешного старта). */
 static QueueHandle_t tone_queue;
 
 static void tone_start_task(void *pv)
@@ -382,31 +374,16 @@ static esp_err_t h_tone(httpd_req_t *req)
     if (!(seconds >= 1.0f && seconds <= 30.0f)) {
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
-
     if (!(hz >= 20.0f && hz <= 20000.0f) ||
         !(dbfs >= OMNIA_WEB_TONE_MIN_DBFS && dbfs <= OMNIA_WEB_TONE_MAX_DBFS)) {
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
-
-    /* Захват делает omnia_tone_start() атомарно; здесь только предварительная
-     * проверка, чтобы ответить 409 не создавая задачу. */
-    if (omnia_tone_is_busy()) {
+    if (omnia_tone_is_running()) {
         return send_json(req, 409, "{\"ok\":false,\"error\":\"BUSY\"}");
     }
 
-    /* Старт — это ~5 команд AT32 (до ~0,5 с), а httpd однопоточный: уводим в
-     * задачу, иначе UI залипнет. Ошибки старта уйдут в лог, а UI увидит
-     * отсутствие tone.active в /api/state. */
-    /* Раньше здесь создавалась НОВАЯ задача на каждый запрос, а omnia_tone_start()
-     * отказывал, пока идёт предыдущий старт. Двойной тап по «Тестовому тону»
-     * плодил висящие задачи. Теперь один раз создаём постоянного воркера с
-     * очередью глубиной 1: лишние запросы просто отклоняются. */
     tone_start_arg_t arg = { .hz = hz, .dbfs = dbfs, .seconds = (uint8_t)seconds };
-    if (tone_queue == NULL) {
-        return send_err(req, OMNIA_WEB_ERR_AT32);
-    }
-    if (xQueueSend(tone_queue, &arg, 0) != pdTRUE) {
-        /* Воркер занят предыдущим стартом (~0,5 с) — просим повторить позже. */
+    if (tone_queue == NULL || xQueueSend(tone_queue, &arg, 0) != pdTRUE) {
         return send_json(req, 409, "{\"ok\":false,\"error\":\"BUSY\"}");
     }
     return send_json(req, 202, "{\"ok\":true,\"starting\":true}");
@@ -493,23 +470,18 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
 /* GET /api/wifi/scan — список сетей для выбора SSID в UI.
  *
  * Два режима в одном эндпоинте, чтобы UI не гадал:
- *   ?start=1  — запустить скан (асинхронно, ответ сразу);
+ *   ?start=1  — заявка на скан: обработчик только взводит флаг и отвечает
+ *               200 {"ok":true,"scanning":true} за микросекунды, драйвер
+ *               трогает фоновая задача через 150 мс;
  *   без флага — отдать последний результат.
- * Синхронный скан держал бы HTTP-задачу секунды и упирался в таймаут браузера. */
+ * esp_wifi_scan_start() нельзя звать из httpd: в STA он вешает сокет. */
 static esp_err_t h_wifi_scan(httpd_req_t *req)
 {
     char query[32];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         char val[8];
         if (httpd_query_key_value(query, "start", val, sizeof(val)) == ESP_OK) {
-            const esp_err_t err = omnia_wifi_scan_start();
-            if (err == ESP_ERR_INVALID_STATE) {
-                return send_json(req, 200, "{\"ok\":true,\"scanning\":true}");
-            }
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "скан не запустился: %s", esp_err_to_name(err));
-                return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
-            }
+            (void)omnia_wifi_scan_request();   /* уже идёт — тоже «scanning» */
             return send_json(req, 200, "{\"ok\":true,\"scanning\":true}");
         }
     }

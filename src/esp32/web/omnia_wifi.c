@@ -25,6 +25,8 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "freertos/timers.h"
 #include "nvs.h"
 
@@ -74,7 +76,15 @@ static volatile uint32_t   g_scan_started_tick;
 static volatile uint8_t    g_scan_timed_out;
 static portMUX_TYPE        g_scan_mux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Заявка на скан: HTTP-обработчик только взводит её и отвечает, а сам скан
+ * запускает фоновая задача. */
+static SemaphoreHandle_t   g_scan_wake;
+static volatile bool       g_scan_pending;
+
 #define WIFI_SCAN_TIMEOUT_MS 20000U
+/* Пауза между HTTP-ответом «scanning» и реальным esp_wifi_scan_start(): ответ
+ * должен уйти в сокет до того, как радио уйдёт в скан (в STA это рвало сессию). */
+#define WIFI_SCAN_DELAY_MS   150U
 
 /* A missing driver completion event must not leave the HTTP/UI state busy
  * forever. Stop any orphaned scan and expose a timeout instead of stale APs. */
@@ -226,28 +236,48 @@ static void scan_collect(void)
     ESP_LOGI(TAG, "Скан завершён: %u сетей (после объединения повторителей)", (unsigned)out_n);
 }
 
-esp_err_t omnia_wifi_scan_start(void)
+/* Заявка на скан — БЕЗ обращения к драйверу: обработчик HTTP обязан ответить
+ * мгновенно. Пустой скан-лист отдаётся по WIFI_EVENT_SCAN_DONE. */
+esp_err_t omnia_wifi_scan_request(void)
 {
-    /* Keep the request path strictly non-blocking. A stale scan is expired by
-     * status polling; the start endpoint must never synchronously stop it. */
-    if (g_status.scan_busy) {
+    if (g_status.scan_busy || g_scan_pending || !g_scan_wake) {
         return ESP_ERR_INVALID_STATE;
     }
-    wifi_scan_config_t cfg = {0};
-    cfg.show_hidden = false;
-    /* active=true: на каждый канал шлём probe request — находит и сети,
-     * которые не светят SSID в beacon-кадрах. */
-    cfg.scan_type   = WIFI_SCAN_TYPE_ACTIVE;
-    cfg.scan_time.active.min = 40;    /* мс на канал: 13 каналов ~0.5-1.5 с */
-    cfg.scan_time.active.max = 120;
-    const esp_err_t err = esp_wifi_scan_start(&cfg, false);
-    if (err == ESP_OK) {
-        g_status.scan_busy = 1U;
-        g_scan_timed_out = 0U;
-        g_scan_started_tick = xTaskGetTickCount();
-        if (g_scan_started_tick == 0U) g_scan_started_tick = 1U;
+    g_scan_pending = true;
+    if (xSemaphoreGive(g_scan_wake) != pdTRUE) {
+        g_scan_pending = false;
+        return ESP_ERR_INVALID_STATE;
     }
-    return err;
+    return ESP_OK;
+}
+
+/* Фоновая задача скана: будится заявкой, выдерживает 150 мс (ответ уже ушёл)
+ * и только тогда занимает радио. */
+static void wifi_scan_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        if (xSemaphoreTake(g_scan_wake, portMAX_DELAY) != pdTRUE) continue;
+        vTaskDelay(pdMS_TO_TICKS(WIFI_SCAN_DELAY_MS));
+        g_scan_pending = false;
+
+        wifi_scan_config_t cfg = {0};
+        cfg.show_hidden = false;
+        /* active=true: на каждый канал шлём probe request — находит и сети,
+         * которые не светят SSID в beacon-кадрах. */
+        cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+        cfg.scan_time.active.min = 40;    /* мс на канал: 13 каналов ~0.5-1.5 с */
+        cfg.scan_time.active.max = 120;
+        const esp_err_t err = esp_wifi_scan_start(&cfg, false);
+        if (err == ESP_OK) {
+            g_status.scan_busy = 1U;
+            g_scan_timed_out = 0U;
+            g_scan_started_tick = xTaskGetTickCount();
+            if (g_scan_started_tick == 0U) g_scan_started_tick = 1U;
+        } else {
+            ESP_LOGW(TAG, "Скан не запустился: %s", esp_err_to_name(err));
+        }
+    }
 }
 
 uint8_t omnia_wifi_scan_get(omnia_wifi_ap_t *out, uint8_t max)
@@ -541,6 +571,15 @@ esp_err_t omnia_wifi_start(void)
         (void)configure_sta();
     }
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    if (!g_scan_wake) {
+        g_scan_wake = xSemaphoreCreateBinary();
+        if (!g_scan_wake ||
+            xTaskCreate(wifi_scan_task, "wifi_scan", 4096, NULL, 5, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Не удалось создать задачу скана — скан недоступен");
+            g_scan_wake = NULL;
+        }
+    }
 
     if (g_cfg.mode == OMNIA_WIFI_MODE_AP) {
         ESP_LOGI(TAG, "Режим AP: сеть «%s», пароль «%s», адрес 192.168.4.1",

@@ -98,12 +98,11 @@ void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap);
 #define OMNIA_WIFI_AP_IP "192.168.4.1"
 
 /* --- Скан эфира для выбора SSID в UI ---
- * Асинхронно: esp_wifi_scan_start(block=false) и результат забирает обработчик
- * WIFI_EVENT_SCAN_DONE. Синхронный вызов на 13 каналах держал бы HTTP-задачу
- * секунды, а таймаут у браузера заметно короче.
- * omnia_wifi_scan_start() -> ESP_OK | ESP_ERR_INVALID_STATE (уже идёт) |
- *                            ESP_ERR_WIFI_STATE (STA ещё подключается). */
-esp_err_t omnia_wifi_scan_start(void);
+ * omnia_wifi_scan_request() только взводит заявку и возвращается сразу: сам
+ * esp_wifi_scan_start() (block=false) вызывает фоновая задача через 150 мс,
+ * когда HTTP-ответ уже ушёл. Результат забирает обработчик WIFI_EVENT_SCAN_DONE.
+ * Возвращает ESP_OK | ESP_ERR_INVALID_STATE (скан уже идёт или заявка принята). */
+esp_err_t omnia_wifi_scan_request(void);
 /* Название защиты по wifi_auth_mode_t: "open", "wpa2", "wpa2/wpa3", … */
 const char *omnia_wifi_auth_name(uint8_t authmode);
 /* Результат последнего скана (копия, безопасно вызывать из HTTP-задачи). */
