@@ -206,6 +206,39 @@ bool omnia_web_json_string(const char *body, size_t len, const char *key,
     return true;
 }
 
+void omnia_web_json_escape(const char *in, char *out, size_t out_cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    if (!out || out_cap == 0U) return;
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+
+    size_t o = 0U;
+    for (size_t i = 0U; in[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)in[i];
+        const size_t remaining = out_cap - o;
+        if (c == '"' || c == '\\') {
+            if (remaining < 3U) break; /* two escaped bytes + NUL */
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20U) {
+            if (remaining < 7U) break; /* \\u00XX + NUL */
+            out[o++] = '\\';
+            out[o++] = 'u';
+            out[o++] = '0';
+            out[o++] = '0';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 0x0fU];
+        } else {
+            if (remaining < 2U) break; /* byte + NUL */
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
 /* ==========================================================================
  *  Разборчики команд
  * ========================================================================== */

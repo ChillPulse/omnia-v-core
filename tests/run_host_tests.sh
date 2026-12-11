@@ -111,6 +111,29 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -o /tmp/omnia-test-web-api-san
 /tmp/omnia-test-web-api-san
 
+echo "== Host: Internet radio parser (HTTP/ICY/M3U/PLS) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_radio_parser.c src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-parser
+/tmp/omnia-test-radio-parser
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web tests/test_radio_parser.c src/esp32/web/omnia_radio_parser.c \
+  -o /tmp/omnia-test-radio-parser-san
+/tmp/omnia-test-radio-parser-san
+
+echo "== Host: minimp3 frame scratch stays off the radio task stack =="
+gcc -O2 -Wall -Wextra -Werror -fstack-usage -c tests/test_radio_decoder_stack.c \
+  -o /tmp/omnia-radio-decoder-stack.o
+python3 - <<'PY'
+from pathlib import Path
+usage_file = Path('/tmp/omnia-radio-decoder-stack.su')
+rows = [line.split('\t') for line in usage_file.read_text().splitlines()
+        if 'mp3dec_decode_frame' in line]
+assert len(rows) == 1, f'mp3dec_decode_frame stack record missing/duplicated: {rows}'
+usage = int(rows[0][1])
+assert usage <= 4096, f'mp3dec_decode_frame stack usage is {usage} bytes (limit 4096)'
+print(f'[OK] mp3dec_decode_frame stack usage: {usage} bytes (limit 4096)')
+PY
+
 echo "== Host: storage disabled =="
 gcc -O2 -Wall -Wextra -Werror -Itests/stubs -Ishared \
   tests/test_storage_disabled.c src/at32/spi_flash_sfdp.c -o /tmp/omnia-test-storage

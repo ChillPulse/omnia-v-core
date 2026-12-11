@@ -31,6 +31,7 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_ui_html.c      # АВТОГЕНЕРАЦИЯ: scripts/gen_web_assets.py
     esp32/web/omnia_web.c
     esp32/web/omnia_web_api.c
+    esp32/web/omnia_radio_parser.c
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
     esp32/web/omnia_radio.c

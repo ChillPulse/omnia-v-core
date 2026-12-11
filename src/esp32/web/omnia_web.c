@@ -14,6 +14,7 @@
 
 #include "omnia_web.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include "omnia_wifi.h"
 #include "omnia_ws.h"
 #include "omnia_radio.h"
+#include "omnia_radio_parser.h"
 
 static const char *TAG = "omnia_web";
 
@@ -54,6 +56,24 @@ extern const uint32_t omnia_ui_html_len;
 #define OMNIA_WEB_CMD_TIMEOUT_MS     400U
 
 static httpd_handle_t s_server;
+
+/* HTTPD executes URI handlers on one server task. Keep the comparatively large
+ * radio JSON/status workspace out of its 8 KiB task stack; the response is
+ * sent synchronously before the next handler can reuse this storage. */
+typedef struct {
+    omnia_radio_status_t status;
+    char station[OMNIA_RADIO_STATION_CAP * 2U];
+    char title[OMNIA_RADIO_TITLE_CAP * 2U];
+    char error[OMNIA_RADIO_STATION_CAP * 2U];
+    char url[OMNIA_RADIO_URL_CAP * 2U];
+    char custom_url[OMNIA_RADIO_URL_CAP];
+    char custom_name[OMNIA_RADIO_STATION_CAP];
+    char custom_url_json[OMNIA_RADIO_URL_CAP * 2U];
+    char custom_name_json[OMNIA_RADIO_STATION_CAP * 2U];
+    char body[2800];
+} radio_get_workspace_t;
+
+static radio_get_workspace_t s_radio_get_workspace;
 
 /* ==========================================================================
  *  Утилиты ответа
@@ -85,15 +105,16 @@ static esp_err_t send_err(httpd_req_t *req, omnia_web_err_t err)
 /* Чтение тела запроса в буфер (тело больше OMNIA_WEB_BODY_MAX отвергаем). */
 static int read_body(httpd_req_t *req, char *buf, size_t cap)
 {
-    if (req->content_len == 0 || req->content_len >= cap) {
+    if (!req || !buf || cap == 0U || req->content_len == 0U ||
+        req->content_len >= cap || req->content_len > (size_t)INT_MAX) {
         return -1;
     }
-    size_t received = 0;
+    size_t received = 0U;
     while (received < req->content_len) {
-        const int r = httpd_req_recv(req, buf + received, req->content_len - received);
-        if (r <= 0) {
-            return -1;
-        }
+        const size_t remaining = req->content_len - received;
+        if (remaining > (size_t)INT_MAX) return -1;
+        const int r = httpd_req_recv(req, buf + received, (int)remaining);
+        if (r <= 0 || (size_t)r > remaining) return -1;
         received += (size_t)r;
     }
     buf[received] = '\0';
@@ -210,12 +231,13 @@ static int16_t metrics_temp_c10(void)
 /* Хост из заголовка Origin (без схемы, порта и пути). */
 static void origin_host(const char *origin, char *out, size_t cap)
 {
+    if (!out || cap == 0U) return;
     out[0] = '\0';
     if (!origin || !*origin) return;
     const char *p = strstr(origin, "://");
     p = p ? p + 3 : origin;
-    size_t o = 0;
-    while (p[o] != '\0' && p[o] != '/' && p[o] != ':' && o + 1U < cap) {
+    size_t o = 0U;
+    while (p[o] != '\0' && p[o] != '/' && p[o] != ':' && o < cap - 1U) {
         out[o] = p[o];
         ++o;
     }
@@ -243,24 +265,11 @@ bool omnia_web_origin_allowed(const char *origin)
     return strcmp(host, OMNIA_WIFI_AP_IP) == 0;
 }
 
-/* Экранирование строки для JSON (SSID может содержать кавычки/юникод). */
+/* Экранирование строки для JSON (SSID может содержать кавычки/юникод).
+ * Реализация общая с host-тестами; cap==0 и NULL проверяются там же. */
 static void json_escape(const char *in, char *out, size_t cap)
 {
-    size_t o = 0;
-    for (size_t i = 0; in[i] != '\0' && o + 1U < cap; ++i) {
-        const unsigned char c = (unsigned char)in[i];
-        if (c == '"' || c == '\\') {
-            if (o + 2U >= cap) break;
-            out[o++] = '\\';
-            out[o++] = (char)c;
-        } else if (c < 0x20U) {
-            if (o + 6U >= cap) break;
-            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
-        } else {
-            out[o++] = (char)c;
-        }
-    }
-    out[o] = '\0';
+    omnia_web_json_escape(in, out, cap);
 }
 
 static const char *wifi_state_name(omnia_wifi_state_t st)
@@ -277,6 +286,8 @@ static const char *wifi_state_name(omnia_wifi_state_t st)
 /* Общий сборщик JSON состояния: его используют и GET /api/state, и WebSocket. */
 esp_err_t omnia_web_build_state(char *out, size_t cap)
 {
+    if (!out || cap == 0U) return ESP_ERR_INVALID_ARG;
+
     /* Страховка для случая «Web-UI ответил раньше LCD»: lcd_init() поднимает
      * подсветку на 100 %, а пользователь уже выбрал, скажем, 40 %. Применяем
      * запрошенное значение, как только подсветка стала доступна. */
@@ -409,9 +420,13 @@ static esp_err_t h_index(httpd_req_t *req)
  * «−96.0 … 6.0». Считаем десятые доли целым числом — вывод детерминирован. */
 static void fmt_db_tenths(char *out, size_t cap, float db)
 {
+    if (!out || cap == 0U) return;
+    /* A damaged/stale MCU status must not turn NaN/Inf into an undefined
+     * float-to-int conversion. Clamp before lroundf so its domain is bounded. */
+    if (!isfinite(db)) db = 0.0f;
+    if (db > 99.9f) db = 99.9f;
+    if (db < -99.9f) db = -99.9f;
     int t = (int)lroundf(db * 10.0f);
-    /* Пределы тракта: −96.0 … +6.0 дБ. Зажимаем ещё раз локально — тогда
-     * snprintf заведомо не обрежет вывод (и GCC это видит по буферу). */
     if (t > 999)  t = 999;
     if (t < -999) t = -999;
     const bool neg = (t < 0);
@@ -488,7 +503,8 @@ static esp_err_t h_info(httpd_req_t *req)
         (unsigned)info.fw_patch, (unsigned)info.sysclk_hz,
         (unsigned long)info.ext_flash_bytes, (unsigned)info.sram_size_kb,
         info.ext_flash_present ? "true" : "false");
-    return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
+    return (n > 0 && (size_t)n < sizeof(buf)) ? send_json(req, 200, buf)
+                                                 : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
 static esp_err_t post_cmd(httpd_req_t *req, uint8_t cmd,
@@ -717,7 +733,8 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
         wifi.sta_connected ? "true" : "false",
         (unsigned long)wifi.fallback_count,
         (unsigned)wifi.last_disconnect_reason, reason_json);
-    return (n > 0) ? send_json(req, 200, buf) : send_err(req, OMNIA_WEB_ERR_AT32);
+    return (n > 0 && (size_t)n < sizeof(buf)) ? send_json(req, 200, buf)
+                                                 : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
 /* GET /api/wifi/scan — список сетей для выбора SSID в UI.
@@ -752,7 +769,8 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
                      st.scan_busy ? "true" : "false",
                      st.scan_timed_out ? "true" : "false",
                      (unsigned)st.scan_status, (unsigned)st.scan_age_s);
-    for (uint8_t i = 0; i < n; ++i) {
+    if (o < 0 || (size_t)o >= sizeof(buf)) return send_err(req, OMNIA_WEB_ERR_AT32);
+    for (uint8_t i = 0; i < n && i < OMNIA_WIFI_SCAN_MAX; ++i) {
         char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
         json_escape(aps[i].ssid, ssid, sizeof(ssid));
         /* Текущая сеть помечается в списке; когда скан её пропустил, она добавлена в кэш. */
@@ -770,13 +788,13 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
                                omnia_wifi_auth_name(aps[i].authmode), bssid,
                                current ? "true" : "false");
         if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) {
-            break;
+            return send_err(req, OMNIA_WEB_ERR_AT32);
         }
         o += w;
     }
-    if ((size_t)o + 4U < sizeof(buf)) {
-        o += snprintf(buf + o, sizeof(buf) - (size_t)o, "]}");
-    }
+    const size_t remaining = sizeof(buf) - (size_t)o;
+    const int tail = snprintf(buf + o, remaining, "]}");
+    if (tail < 0 || (size_t)tail >= remaining) return send_err(req, OMNIA_WEB_ERR_AT32);
     return send_json(req, 200, buf);
 }
 
@@ -856,25 +874,24 @@ static const char *radio_state_name(omnia_radio_state_t state)
 
 static esp_err_t h_radio_get(httpd_req_t *req)
 {
-    omnia_radio_status_t st;
-    omnia_radio_get_status(&st);
-    char station[192], title[320], error[192], url[768];
-    json_escape(st.station, station, sizeof(station));
-    json_escape(st.title, title, sizeof(title));
-    json_escape(st.error, error, sizeof(error));
-    json_escape(st.url, url, sizeof(url));
-    char custom_url[384], custom_name[96], custom_url_json[768], custom_name_json[192];
-    omnia_radio_get_custom(custom_url, sizeof(custom_url), custom_name, sizeof(custom_name));
-    json_escape(custom_url, custom_url_json, sizeof(custom_url_json));
-    json_escape(custom_name, custom_name_json, sizeof(custom_name_json));
-    char body[2800];
-    const int n = snprintf(body, sizeof(body),
+    radio_get_workspace_t *w = &s_radio_get_workspace;
+    omnia_radio_get_status(&w->status);
+    json_escape(w->status.station, w->station, sizeof(w->station));
+    json_escape(w->status.title, w->title, sizeof(w->title));
+    json_escape(w->status.error, w->error, sizeof(w->error));
+    json_escape(w->status.url, w->url, sizeof(w->url));
+    omnia_radio_get_custom(w->custom_url, sizeof(w->custom_url),
+                           w->custom_name, sizeof(w->custom_name));
+    json_escape(w->custom_url, w->custom_url_json, sizeof(w->custom_url_json));
+    json_escape(w->custom_name, w->custom_name_json, sizeof(w->custom_name_json));
+    const int n = snprintf(w->body, sizeof(w->body),
         "{\"ok\":true,\"state\":\"%s\",\"station\":\"%s\","
         "\"title\":\"%s\",\"error\":\"%s\",\"url\":\"%s\","
         "\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
-        radio_state_name(st.state), station, title, error, url, custom_url_json, custom_name_json);
-    return n > 0 && (size_t)n < sizeof(body) ? send_json(req, 200, body)
-                                             : send_err(req, OMNIA_WEB_ERR_AT32);
+        radio_state_name(w->status.state), w->station, w->title, w->error,
+        w->url, w->custom_url_json, w->custom_name_json);
+    return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)
+                                                : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
 static esp_err_t h_radio_post(httpd_req_t *req)

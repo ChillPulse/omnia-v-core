@@ -1813,8 +1813,16 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
     int i = 0, igr, frame_size = 0, success = 1;
     const uint8_t *hdr;
     bs_t bs_frame[1];
+#ifdef MINIMP3_STATIC_SCRATCH
+    /* Optional for single-owner embedded decoders: this scratch is ~17 KiB.
+     * Keeping it static avoids exhausting small RTOS task stacks. Calls must
+     * not be concurrent when this option is enabled. */
+    static mp3dec_scratch_t scratch;
+    memset(&scratch, 0, sizeof(scratch));
+#else
     mp3dec_scratch_t scratch;
     memset(scratch.ist_pos, 0, sizeof(scratch.ist_pos)); /* avoid use-of-uninitialized-value (scfsi reuse) */
+#endif
 
     if (mp3_bytes > 4 && dec->header[0] == 0xff && hdr_compare(dec->header, mp3))
     {

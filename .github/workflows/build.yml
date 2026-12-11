@@ -24,7 +24,7 @@ jobs:
       - name: gcc -fanalyzer on all host-buildable units
         run: |
           set -e
-          for f in src/at32/dsp_engine.c src/at32/asrc_farrow.c src/at32/dsp_validation.c src/esp32/bench_command.c src/esp32/ir_nec.c; do
+          for f in src/at32/dsp_engine.c src/at32/asrc_farrow.c src/at32/dsp_validation.c src/esp32/bench_command.c src/esp32/ir_nec.c src/esp32/web/omnia_radio_parser.c src/esp32/web/omnia_web_api.c; do
             echo "== analyzer: $f =="
             gcc -O2 -Wall -Wextra -fanalyzer -Ishared -Isrc/at32/include -Isrc/esp32/include -c "$f" -o /tmp/$(basename "$f" .c).o
           done
