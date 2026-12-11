@@ -2,36 +2,57 @@
 #include "omnia_radio.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_heap_caps.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "omnia_protocol.h"
+#include "omnia_radio_parser.h"
+/* This task is the exclusive MP3 decoder owner. minimp3's frame scratch is
+ * ~17 KiB, so opt into its non-reentrant static-scratch mode. */
+#define MINIMP3_STATIC_SCRATCH
 #define MINIMP3_IMPLEMENTATION
 #include "../third_party/minimp3.h"
 
 static const char *TAG = "omnia_radio";
 #define RADIO_COMPRESSED_WORK_BYTES (64U * 1024U)
-#define RADIO_HTTP_CHUNK_BYTES     2048
-#define RADIO_TASK_STACK_BYTES     20480U
-#define RADIO_NVS_NS               "radio_cfg"
-#define RADIO_NVS_URL              "user_url"
-#define RADIO_NVS_NAME             "user_name"
+#define RADIO_HTTP_CHUNK_BYTES      2048U
+#define RADIO_TASK_STACK_BYTES      20480U
+#define RADIO_NVS_NS                "radio_cfg"
+#define RADIO_NVS_URL               "user_url"
+#define RADIO_NVS_NAME              "user_name"
+#define RADIO_PCM_SAMPLES_PER_FRAME 1152U
 
 typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
-typedef struct { radio_cmd_kind_t kind; char url[384]; char station[96]; } radio_cmd_t;
+typedef struct {
+    radio_cmd_kind_t kind;
+    uint32_t generation;
+    char url[OMNIA_RADIO_URL_CAP];
+    char station[OMNIA_RADIO_STATION_CAP];
+} radio_cmd_t;
+
+typedef struct {
+    radio_cmd_t command;
+    char url[OMNIA_RADIO_URL_CAP];
+    char station[OMNIA_RADIO_STATION_CAP];
+    char next_url[OMNIA_RADIO_URL_CAP];
+    uint8_t audio_chunk[RADIO_HTTP_CHUNK_BYTES];
+    size_t compressed_len;
+} radio_worker_buffers_t;
 
 static omnia_static_pools_t *s_pools;
 static QueueHandle_t s_queue;
+static SemaphoreHandle_t s_submit_lock;
+static radio_cmd_t s_submit_command;
+static uint32_t s_submit_generation;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static omnia_radio_status_t s_state;
 static volatile bool s_paused;
@@ -39,43 +60,27 @@ static volatile bool s_stop_requested;
 static bool s_pause_muted;
 static char *s_decode_buffer;
 static size_t s_decode_capacity;
-static int32_t *s_pcm_block;
+static int32_t s_pcm_block_storage[RADIO_PCM_SAMPLES_PER_FRAME * 2U];
+static int32_t *s_pcm_block = s_pcm_block_storage;
 static mp3dec_t s_mp3;
-/* Keep a full MP3 frame out of the radio task stack: HTTPS parsing and decode
- * share this task while esp_http_client_perform() dispatches data callbacks. */
+static radio_worker_buffers_t s_worker;
+static omnia_radio_parser_t s_parser;
+/* Large, re-used stream/decoder workspaces are static rather than nested on the
+ * radio task stack while TLS, HTTP callbacks and MP3 decode are active. */
 static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
-static uint8_t s_playlist[4096];
-static size_t s_playlist_len;
-static size_t s_compressed_len;
-static bool s_playlist_mode;
-static bool s_audio_mode;
-static uint32_t s_icy_interval;
-static uint32_t s_icy_audio_left;
-static uint32_t s_icy_meta_left;
-static bool s_icy_length_next;
-static char s_icy_meta[1024];
-static size_t s_icy_meta_len;
-static char s_content_type[64];
-static char s_icy_name[96];
 static uint32_t s_fs_hz = 48000U;
 
-
-static const char *find_ci(const char *text, const char *needle)
+static size_t bounded_strlen(const char *text, size_t cap)
 {
-    if (!text || !needle || !*needle) return text;
-    for (const char *p = text; *p; ++p) {
-        size_t i = 0U;
-        while (needle[i] && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) ++i;
-        if (needle[i] == '\0') return p;
-    }
-    return NULL;
+    if (!text) return cap;
+    size_t n = 0U;
+    while (n < cap && text[n] != '\0') ++n;
+    return n;
 }
 
 static void copy_text(char *dst, size_t cap, const char *src)
 {
-    if (cap == 0U) return;
-    if (!src) src = "";
-    snprintf(dst, cap, "%s", src);
+    omnia_radio_copy_text(dst, cap, src);
 }
 
 static bool radio_active(void)
@@ -85,10 +90,14 @@ static bool radio_active(void)
 
 static bool has_suffix_ci(const char *text, const char *suffix)
 {
-    const size_t n = strlen(text), m = strlen(suffix);
-    if (n < m) return false;
-    for (size_t i = 0; i < m; ++i)
-        if (tolower((unsigned char)text[n - m + i]) != tolower((unsigned char)suffix[i])) return false;
+    if (!text || !suffix) return false;
+    const size_t n = bounded_strlen(text, OMNIA_RADIO_URL_CAP);
+    const size_t m = strlen(suffix);
+    if (n == OMNIA_RADIO_URL_CAP || n < m) return false;
+    for (size_t i = 0U; i < m; ++i) {
+        if (tolower((unsigned char)text[n - m + i]) !=
+            tolower((unsigned char)suffix[i])) return false;
+    }
     return true;
 }
 
@@ -100,29 +109,50 @@ static void set_state(omnia_radio_state_t state, const char *error)
     portEXIT_CRITICAL(&s_state_mux);
 }
 
-static void update_title(const char *title)
+/* The mailbox item is static as well: Play/Stop calls may come from HTTPD or
+ * other tasks, so serialize the small copy before xQueueOverwrite(). */
+static esp_err_t queue_command(radio_cmd_kind_t kind,
+                               const char *url, const char *station)
 {
-    while (*title == ' ' || *title == '\'' || *title == '"') ++title;
-    char clean[sizeof(s_state.title)];
-    size_t n = 0;
-    while (title[n] && title[n] != '\'' && title[n] != '"' && n + 1U < sizeof(clean)) {
-        const unsigned char c = (unsigned char)title[n];
-        clean[n] = (c >= 0x20U || c >= 0x80U) ? (char)c : ' ';
-        ++n;
+    if (!s_queue || !s_submit_lock ||
+        xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
     }
-    clean[n] = '\0';
-    if (n == 0U) return;
+
+    ++s_submit_generation;
+    if (s_submit_generation == 0U) ++s_submit_generation;
+    s_submit_command.kind = kind;
+    s_submit_command.generation = s_submit_generation;
+    copy_text(s_submit_command.url, sizeof(s_submit_command.url), url);
+    copy_text(s_submit_command.station, sizeof(s_submit_command.station), station);
+    s_stop_requested = true;
+    s_paused = false;
+    s_pause_muted = false;
+    omnia_audio_pcm_clear();
+
     portENTER_CRITICAL(&s_state_mux);
-    copy_text(s_state.title, sizeof(s_state.title), clean);
+    s_state.state = (kind == RADIO_CMD_PLAY) ? OMNIA_RADIO_CONNECTING : OMNIA_RADIO_STOPPED;
+    s_state.error[0] = '\0';
+    if (kind == RADIO_CMD_PLAY) {
+        s_state.title[0] = '\0';
+        copy_text(s_state.url, sizeof(s_state.url), s_submit_command.url);
+        copy_text(s_state.station, sizeof(s_state.station), s_submit_command.station);
+    }
     portEXIT_CRITICAL(&s_state_mux);
+
+    const BaseType_t queued = xQueueOverwrite(s_queue, &s_submit_command);
+    xSemaphoreGive(s_submit_lock);
+    return queued == pdPASS ? ESP_OK : ESP_FAIL;
 }
 
-static void parse_icy_title(void)
+static void update_title(const char *title)
 {
-    const char *p = find_ci(s_icy_meta, "StreamTitle=");
-    if (!p) return;
-    p += strlen("StreamTitle=");
-    update_title(p);
+    if (!title || !*title) return;
+    /* Parser already bounds and sanitizes the title; avoid a nested stack copy
+     * while in the HTTP data callback. */
+    portENTER_CRITICAL(&s_state_mux);
+    copy_text(s_state.title, sizeof(s_state.title), title);
+    portEXIT_CRITICAL(&s_state_mux);
 }
 
 static esp_err_t set_audio_rate(uint32_t hz)
@@ -188,74 +218,105 @@ static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uin
 static void decode_available(void)
 {
     if (!s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
-        s_compressed_len > s_decode_capacity) {
+        s_worker.compressed_len > s_decode_capacity) {
         set_state(OMNIA_RADIO_ERROR, "MP3 ring buffer is not initialized");
         s_stop_requested = true;
         return;
     }
     size_t used = 0U;
-    while (used < s_compressed_len && radio_active()) {
+    while (used < s_worker.compressed_len && radio_active()) {
         mp3dec_frame_info_t info;
+        const size_t available = s_worker.compressed_len - used;
         const int samples = mp3dec_decode_frame(&s_mp3,
-            (const uint8_t *)s_decode_buffer + used, (int)(s_compressed_len - used),
+            (const uint8_t *)s_decode_buffer + used, (int)available,
             s_decoded, &info);
         if (info.frame_bytes <= 0) break;
+        if ((size_t)info.frame_bytes > available) {
+            set_state(OMNIA_RADIO_ERROR, "повреждённый MP3-фрейм");
+            s_stop_requested = true;
+            break;
+        }
         if (samples > 0) write_decoded_pcm(s_decoded, samples, info.channels, (uint32_t)info.hz);
         used += (size_t)info.frame_bytes;
     }
     if (used > 0U) {
-        memmove(s_decode_buffer, s_decode_buffer + used, s_compressed_len - used);
-        s_compressed_len -= used;
+        memmove(s_decode_buffer, s_decode_buffer + used, s_worker.compressed_len - used);
+        s_worker.compressed_len -= used;
     }
-    if (s_compressed_len > s_decode_capacity - RADIO_HTTP_CHUNK_BYTES) {
-        /* Corrupt/no-sync stream: discard to the next possible MPEG sync area. */
-        memmove(s_decode_buffer, s_decode_buffer + s_compressed_len - 4U, 4U);
-        s_compressed_len = 4U;
+    if (s_worker.compressed_len > s_decode_capacity - RADIO_HTTP_CHUNK_BYTES) {
+        /* Corrupt/no-sync stream: retain only a bounded tail for the next sync. */
+        if (s_worker.compressed_len >= 4U) {
+            memmove(s_decode_buffer,
+                    s_decode_buffer + s_worker.compressed_len - 4U, 4U);
+            s_worker.compressed_len = 4U;
+        } else {
+            s_worker.compressed_len = 0U;
+        }
     }
 }
 
 static void audio_bytes(const uint8_t *data, size_t len)
 {
-    if (!s_audio_mode || len == 0U) return;
+    if (!s_parser.audio_mode || len == 0U) return;
     if (!data || !s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
-        s_compressed_len > s_decode_capacity) {
+        s_worker.compressed_len > s_decode_capacity) {
         set_state(OMNIA_RADIO_ERROR, "radio input buffer is not initialized");
         s_stop_requested = true;
         return;
     }
     size_t i = 0U;
     while (i < len && radio_active()) {
-        if (s_icy_interval > 0U) {
-            if (s_icy_length_next) {
-                s_icy_meta_left = (uint32_t)data[i++] * 16U;
-                s_icy_meta_len = 0U;
-                s_icy_length_next = false;
-                if (s_icy_meta_left == 0U) s_icy_audio_left = s_icy_interval;
-                continue;
-            }
-            if (s_icy_meta_left > 0U) {
-                const uint8_t c = data[i++];
-                if (s_icy_meta_len + 1U < sizeof(s_icy_meta)) s_icy_meta[s_icy_meta_len++] = (char)c;
-                if (--s_icy_meta_left == 0U) {
-                    s_icy_meta[s_icy_meta_len] = '\0';
-                    parse_icy_title();
-                    s_icy_audio_left = s_icy_interval;
-                }
-                continue;
-            }
-        }
         size_t take = len - i;
-        if (s_icy_interval > 0U && take > s_icy_audio_left) take = s_icy_audio_left;
-        if (take > s_decode_capacity - s_compressed_len) take = s_decode_capacity - s_compressed_len;
-        if (take == 0U) { decode_available(); continue; }
-        memcpy(s_decode_buffer + s_compressed_len, data + i, take);
-        s_compressed_len += take;
-        i += take;
-        if (s_icy_interval > 0U) {
-            s_icy_audio_left -= (uint32_t)take;
-            if (s_icy_audio_left == 0U) s_icy_length_next = true;
+        const size_t available = s_decode_capacity - s_worker.compressed_len;
+        if (take > available) take = available;
+        if (take == 0U) {
+            decode_available();
+            if (s_worker.compressed_len > s_decode_capacity) {
+                set_state(OMNIA_RADIO_ERROR, "radio compressed buffer overflow");
+                s_stop_requested = true;
+                return;
+            }
+            continue;
         }
+        memcpy(s_decode_buffer + s_worker.compressed_len, data + i, take);
+        s_worker.compressed_len += take;
+        i += take;
         decode_available();
+    }
+}
+
+static void audio_stream_bytes(const uint8_t *data, size_t len)
+{
+    if (!s_parser.audio_mode || len == 0U) return;
+    if (!data) {
+        set_state(OMNIA_RADIO_ERROR, "radio HTTP data is null");
+        s_stop_requested = true;
+        return;
+    }
+    if (s_parser.icy_interval == 0U) {
+        audio_bytes(data, len);
+        return;
+    }
+
+    size_t offset = 0U;
+    while (offset < len && radio_active()) {
+        size_t consumed = 0U;
+        size_t audio_len = 0U;
+        if (!omnia_radio_icy_feed(&s_parser, data + offset, len - offset,
+                                  &consumed, s_worker.audio_chunk,
+                                  sizeof(s_worker.audio_chunk), &audio_len)) {
+            set_state(OMNIA_RADIO_ERROR, "повреждённые ICY-метаданные");
+            s_stop_requested = true;
+            return;
+        }
+        if (s_parser.title_updated) update_title(s_parser.title);
+        if (audio_len > 0U) audio_bytes(s_worker.audio_chunk, audio_len);
+        if (consumed == 0U && audio_len == 0U) {
+            set_state(OMNIA_RADIO_ERROR, "ICY-парсер не продвинул поток");
+            s_stop_requested = true;
+            return;
+        }
+        offset += consumed;
     }
 }
 
@@ -273,40 +334,33 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
     switch (evt->event_id) {
     case HTTP_EVENT_ON_HEADER:
         if (evt->header_key && evt->header_value) {
-            if (strcasecmp(evt->header_key, "icy-metaint") == 0) {
-                s_icy_interval = (uint32_t)strtoul(evt->header_value, NULL, 10);
-                s_icy_audio_left = s_icy_interval;
-            } else if (strcasecmp(evt->header_key, "icy-name") == 0) {
-                copy_text(s_icy_name, sizeof(s_icy_name), evt->header_value);
+            if (!omnia_radio_parser_header(&s_parser, evt->header_key, evt->header_value)) {
+                ESP_LOGW(TAG, "invalid HTTP radio header: %s", evt->header_key);
+                set_state(OMNIA_RADIO_ERROR, "некорректный HTTP/ICY-заголовок");
+                s_stop_requested = true;
+                return ESP_ERR_INVALID_ARG;
+            }
+            if (s_parser.station[0] != '\0') {
                 portENTER_CRITICAL(&s_state_mux);
-                copy_text(s_state.station, sizeof(s_state.station), s_icy_name);
+                copy_text(s_state.station, sizeof(s_state.station), s_parser.station);
                 portEXIT_CRITICAL(&s_state_mux);
-            } else if (strcasecmp(evt->header_key, "Content-Type") == 0) {
-                copy_text(s_content_type, sizeof(s_content_type), evt->header_value);
-                if (find_ci(s_content_type, "mpegurl") || find_ci(s_content_type, "scpls") ||
-                    find_ci(s_content_type, "application/pls+xml") || find_ci(s_content_type, "text/plain")) {
-                    s_playlist_mode = true;
-                    s_audio_mode = false;
-                } else if (find_ci(s_content_type, "audio/") ||
-                           find_ci(s_content_type, "application/octet-stream")) {
-                    s_playlist_mode = false; /* final redirect may have reached the MP3 stream */
-                    s_audio_mode = true;
-                }
             }
         }
         break;
     case HTTP_EVENT_ON_DATA:
         if (!radio_active()) return ESP_FAIL;
-        if (s_playlist_mode || !s_audio_mode) {
-            if (s_playlist_len >= sizeof(s_playlist)) return ESP_ERR_INVALID_SIZE;
-            size_t n = (size_t)evt->data_len;
-            if (n > sizeof(s_playlist) - 1U - s_playlist_len) n = sizeof(s_playlist) - 1U - s_playlist_len;
-            if (n > 0U) memcpy(s_playlist + s_playlist_len, evt->data, n);
-            s_playlist_len += n;
-            s_playlist[s_playlist_len] = '\0';
+        if (s_parser.playlist_mode || !s_parser.audio_mode) {
+            if (!omnia_radio_playlist_append(s_parser.playlist, sizeof(s_parser.playlist),
+                                             &s_parser.playlist_len,
+                                             (const uint8_t *)evt->data,
+                                             (size_t)evt->data_len)) {
+                set_state(OMNIA_RADIO_ERROR, "плейлист слишком велик");
+                s_stop_requested = true;
+                return ESP_ERR_INVALID_SIZE;
+            }
         } else {
             if (!s_paused) set_state(OMNIA_RADIO_PLAYING, "");
-            audio_bytes((const uint8_t *)evt->data, (size_t)evt->data_len);
+            audio_stream_bytes((const uint8_t *)evt->data, (size_t)evt->data_len);
         }
         break;
     case HTTP_EVENT_ON_FINISH:
@@ -320,25 +374,10 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
 
 static bool extract_playlist_url(const char *body, char *out, size_t cap)
 {
-    const char *p = body;
-    while (*p) {
-        while (*p && (isspace((unsigned char)*p) || *p == '#' || *p == '[')) {
-            if (*p == '#') { while (*p && *p != '\n') ++p; }
-            else ++p;
-        }
-        if (!*p) break;
-        if (strncasecmp(p, "File1=", 6U) == 0) p += 6;
-        if (strncasecmp(p, "File", 4U) == 0) { while (*p && *p != '\n') ++p; continue; }
-        const char *end = p;
-        while (*end && *end != '\r' && *end != '\n' && *end != ' ' && *end != '\t') ++end;
-        const size_t n = (size_t)(end - p);
-        if (n > 7U && (strncasecmp(p, "http://", 7U) == 0 || strncasecmp(p, "https://", 8U) == 0) && n < cap) {
-            memcpy(out, p, n); out[n] = '\0'; return true;
-        }
-        p = end;
-        while (*p && *p != '\n') ++p;
-    }
-    return false;
+    if (!body) return false;
+    const size_t len = bounded_strlen(body, OMNIA_RADIO_PLAYLIST_CAP);
+    if (len == OMNIA_RADIO_PLAYLIST_CAP) return false;
+    return omnia_radio_playlist_extract_url((const uint8_t *)body, len, out, cap);
 }
 
 static void store_error(const char *message)
@@ -354,29 +393,19 @@ static void run_station(const radio_cmd_t *cmd)
         store_error("радио не инициализировано");
         return;
     }
-    char url[sizeof(cmd->url)];
-    char station[sizeof(cmd->station)];
-    copy_text(url, sizeof(url), cmd->url);
-    copy_text(station, sizeof(station), cmd->station);
+    copy_text(s_worker.url, sizeof(s_worker.url), cmd->url);
+    copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
 
     for (int playlist_depth = 0; playlist_depth < 3 && radio_active(); ++playlist_depth) {
-        s_playlist_len = 0U;
-        s_compressed_len = 0U;
-        s_playlist_mode = has_suffix_ci(url, ".m3u") || has_suffix_ci(url, ".m3u8") || has_suffix_ci(url, ".pls");
-        s_audio_mode = !s_playlist_mode;
-        s_icy_interval = 0U;
-        s_icy_audio_left = 0U;
-        s_icy_length_next = false;
-        s_icy_meta_len = 0U;
-        s_content_type[0] = '\0';
-        s_icy_name[0] = '\0';
-        s_playlist[0] = '\0';
-        s_playlist_len = 0U;
-        s_playlist_len = 0U;
+        s_worker.compressed_len = 0U;
+        const bool playlist_url = has_suffix_ci(s_worker.url, ".m3u") ||
+                                  has_suffix_ci(s_worker.url, ".m3u8") ||
+                                  has_suffix_ci(s_worker.url, ".pls");
+        omnia_radio_parser_init(&s_parser, playlist_url);
         mp3dec_init(&s_mp3);
 
         esp_http_client_config_t config = {
-            .url = url,
+            .url = s_worker.url,
             .event_handler = http_event,
             .user_data = NULL,
             .timeout_ms = 5000,
@@ -400,17 +429,17 @@ static void run_station(const radio_cmd_t *cmd)
             store_error(err == ESP_OK ? "радиостанция вернула HTTP ошибку" : "сетевая ошибка потока");
             return;
         }
-        if (s_playlist_mode || (!s_audio_mode && s_playlist_len > 0U)) {
-            char next[384];
-            s_playlist[s_playlist_len] = '\0';
-            if (!extract_playlist_url((const char *)s_playlist, next, sizeof(next))) {
+        if (s_parser.playlist_mode || (!s_parser.audio_mode && s_parser.playlist_len > 0U)) {
+            if (!extract_playlist_url((const char *)s_parser.playlist,
+                                      s_worker.next_url, sizeof(s_worker.next_url))) {
                 store_error("в плейлисте нет URL потока"); return;
             }
-            copy_text(url, sizeof(url), next);
+            copy_text(s_worker.url, sizeof(s_worker.url), s_worker.next_url);
             continue;
         }
         portENTER_CRITICAL(&s_state_mux);
-        copy_text(s_state.station, sizeof(s_state.station), s_icy_name[0] ? s_icy_name : station);
+        copy_text(s_state.station, sizeof(s_state.station),
+                  s_parser.station[0] ? s_parser.station : s_worker.station);
         portEXIT_CRITICAL(&s_state_mux);
         return; /* live response normally ends only on Stop/network error */
     }
@@ -420,25 +449,28 @@ static void run_station(const radio_cmd_t *cmd)
 static void radio_task(void *arg)
 {
     (void)arg;
-    radio_cmd_t cmd;
     while (1) {
-        if (xQueueReceive(s_queue, &cmd, portMAX_DELAY) != pdTRUE) continue;
-        if (cmd.kind == RADIO_CMD_STOP) {
+        if (xQueueReceive(s_queue, &s_worker.command, portMAX_DELAY) != pdTRUE) continue;
+        if (xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) continue;
+        if (s_worker.command.generation != s_submit_generation) {
+            /* A newer Play/Stop replaced this item while it was being received. */
+            xSemaphoreGive(s_submit_lock);
+            continue;
+        }
+        if (s_worker.command.kind == RADIO_CMD_STOP) {
+            /* queue_command already stopped the active request and updated UI state. */
             s_stop_requested = true;
             s_paused = false;
             s_pause_muted = false;
-            omnia_audio_pcm_clear();
-            set_state(OMNIA_RADIO_STOPPED, "");
+            xSemaphoreGive(s_submit_lock);
             continue;
         }
+        /* Clear cancellation only if this is still the newest mailbox command.
+         * A concurrent submission then sets it again after we release the lock. */
         s_stop_requested = false;
         s_paused = false;
-        portENTER_CRITICAL(&s_state_mux);
-        copy_text(s_state.url, sizeof(s_state.url), cmd.url);
-        copy_text(s_state.station, sizeof(s_state.station), cmd.station);
-        s_state.title[0] = '\0';
-        portEXIT_CRITICAL(&s_state_mux);
-        run_station(&cmd);
+        xSemaphoreGive(s_submit_lock);
+        run_station(&s_worker.command);
     }
 }
 
@@ -454,32 +486,34 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
         ? pools->compressed_size : RADIO_COMPRESSED_WORK_BYTES;
     if (decode_capacity < 8192U) return ESP_ERR_NO_MEM;
 
-    int32_t *pcm_block = heap_caps_malloc(1152U * 2U * sizeof(int32_t),
-                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!pcm_block) return ESP_ERR_NO_MEM;
     QueueHandle_t queue = xQueueCreate(1U, sizeof(radio_cmd_t));
-    if (!queue) {
-        heap_caps_free(pcm_block);
+    if (!queue) return ESP_ERR_NO_MEM;
+    SemaphoreHandle_t submit_lock = xSemaphoreCreateMutex();
+    if (!submit_lock) {
+        vQueueDelete(queue);
         return ESP_ERR_NO_MEM;
     }
 
-    /* Publish all worker dependencies before making the task runnable. */
+    /* Publish all worker dependencies before making the task runnable. The
+     * frame scratch, parser and URL workspaces live in static storage. */
     s_pools = pools;
     s_decode_buffer = (char *)pools->compressed_ring;
     s_decode_capacity = decode_capacity;
-    s_pcm_block = pcm_block;
+    s_worker.compressed_len = 0U;
     s_queue = queue;
+    s_submit_lock = submit_lock;
+    memset(&s_submit_command, 0, sizeof(s_submit_command));
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
     /* HTTPS TLS plus the synchronous MP3 data callback needs a generous stack. */
     if (xTaskCreate(radio_task, "omnia_radio", RADIO_TASK_STACK_BYTES, NULL, 6U, NULL) != pdPASS) {
         s_queue = NULL;
-        s_pcm_block = NULL;
+        s_submit_lock = NULL;
         s_decode_buffer = NULL;
         s_decode_capacity = 0U;
         s_pools = NULL;
         vQueueDelete(queue);
-        heap_caps_free(pcm_block);
+        vSemaphoreDelete(submit_lock);
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "MP3 Internet radio worker initialized; compressed buffer is in PSRAM");
@@ -488,29 +522,16 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
 
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
-    if (!s_queue || !s_decode_buffer || !s_pcm_block || !url) return ESP_ERR_INVALID_STATE;
-    if (strncasecmp(url, "http://", 7U) != 0 && strncasecmp(url, "https://", 8U) != 0) return ESP_ERR_INVALID_ARG;
-    if (strlen(url) >= sizeof(((radio_cmd_t *)0)->url)) return ESP_ERR_INVALID_SIZE;
-    radio_cmd_t cmd = { .kind = RADIO_CMD_PLAY };
-    copy_text(cmd.url, sizeof(cmd.url), url);
-    copy_text(cmd.station, sizeof(cmd.station), station && *station ? station : url);
+    if (!s_queue || !s_decode_buffer || !s_pcm_block) return ESP_ERR_INVALID_STATE;
+    if (!url) return ESP_ERR_INVALID_ARG;
+    const size_t url_len = bounded_strlen(url, OMNIA_RADIO_URL_CAP);
+    if (url_len >= OMNIA_RADIO_URL_CAP) return ESP_ERR_INVALID_SIZE;
+    if (!omnia_radio_url_is_http((const uint8_t *)url, url_len)) return ESP_ERR_INVALID_ARG;
     if (s_pause_muted) {
         const omnia_cmd_mute_t unmute = { .ramp_ms = 50U, .hard_xsmt = 0U };
         (void)omnia_at32_send_cmd_sync(OMNIA_CMD_UNMUTE, &unmute, sizeof(unmute), 400U);
     }
-    s_stop_requested = true;
-    s_paused = false;
-    s_pause_muted = false;
-    omnia_audio_pcm_clear();
-    portENTER_CRITICAL(&s_state_mux);
-    s_state.state = OMNIA_RADIO_CONNECTING;
-    s_state.error[0] = '\0';
-    s_state.title[0] = '\0';
-    copy_text(s_state.url, sizeof(s_state.url), cmd.url);
-    copy_text(s_state.station, sizeof(s_state.station), cmd.station);
-    portEXIT_CRITICAL(&s_state_mux);
-    (void)xQueueOverwrite(s_queue, &cmd);
-    return ESP_OK;
+    return queue_command(RADIO_CMD_PLAY, url, station && *station ? station : url);
 }
 
 esp_err_t omnia_radio_set_paused(bool paused)
@@ -541,13 +562,7 @@ esp_err_t omnia_radio_set_paused(bool paused)
 
 void omnia_radio_stop(void)
 {
-    if (!s_queue) return;
-    s_stop_requested = true;
-    s_paused = false;
-    omnia_audio_pcm_clear();
-    set_state(OMNIA_RADIO_STOPPED, "");
-    radio_cmd_t cmd = { .kind = RADIO_CMD_STOP };
-    (void)xQueueOverwrite(s_queue, &cmd);
+    (void)queue_command(RADIO_CMD_STOP, NULL, NULL);
 }
 
 void omnia_radio_get_status(omnia_radio_status_t *out)
@@ -561,8 +576,12 @@ void omnia_radio_get_status(omnia_radio_status_t *out)
 
 esp_err_t omnia_radio_save_custom(const char *url, const char *station)
 {
-    if (!url || (strncasecmp(url, "http://", 7U) != 0 && strncasecmp(url, "https://", 8U) != 0) ||
-        strlen(url) >= 384U || (station && strlen(station) >= 96U)) return ESP_ERR_INVALID_ARG;
+    if (!url) return ESP_ERR_INVALID_ARG;
+    const size_t url_len = bounded_strlen(url, OMNIA_RADIO_URL_CAP);
+    if (url_len >= OMNIA_RADIO_URL_CAP) return ESP_ERR_INVALID_SIZE;
+    if (!omnia_radio_url_is_http((const uint8_t *)url, url_len)) return ESP_ERR_INVALID_ARG;
+    if (station && bounded_strlen(station, OMNIA_RADIO_STATION_CAP) >= OMNIA_RADIO_STATION_CAP)
+        return ESP_ERR_INVALID_SIZE;
     nvs_handle_t h;
     esp_err_t err = nvs_open(RADIO_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;

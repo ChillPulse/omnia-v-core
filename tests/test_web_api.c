@@ -47,6 +47,40 @@ static void test_json_flat_object(void)
     printf("[OK] JSON: плоский объект, типы, лимиты\n");
 }
 
+static void test_json_escape_bounds(void)
+{
+    char escaped[64];
+    omnia_web_json_escape("stopped", escaped, sizeof(escaped));
+    assert(strcmp(escaped, "stopped") == 0);
+    omnia_web_json_escape("skipped", escaped, sizeof(escaped));
+    assert(strcmp(escaped, "skipped") == 0);
+    omnia_web_json_escape("quote:\" slash:\\ control:\n", escaped, sizeof(escaped));
+    assert(strcmp(escaped, "quote:\\\" slash:\\\\ control:\\u000a") == 0);
+
+    char long_status[2048];
+    memset(long_status, '\\', sizeof(long_status) - 1U);
+    long_status[sizeof(long_status) - 1U] = '\0';
+    struct {
+        uint32_t before;
+        char text[17];
+        uint32_t after;
+    } guarded = { .before = 0x11223344U, .after = 0x55667788U };
+    omnia_web_json_escape(long_status, guarded.text, sizeof(guarded.text));
+    assert(strlen(guarded.text) <= sizeof(guarded.text) - 1U);
+    assert(guarded.text[sizeof(guarded.text) - 1U] == '\0');
+    assert(guarded.before == 0x11223344U && guarded.after == 0x55667788U);
+
+    char one[1] = {'X'};
+    omnia_web_json_escape(long_status, one, sizeof(one));
+    assert(one[0] == '\0');
+    char zero_cap[2] = {'L', 'R'};
+    omnia_web_json_escape(long_status, &zero_cap[1], 0U);
+    assert(zero_cap[0] == 'L' && zero_cap[1] == 'R');
+    omnia_web_json_escape(NULL, escaped, sizeof(escaped));
+    assert(escaped[0] == '\0');
+    puts("[OK] JSON escaping: long status strings and exact output boundaries");
+}
+
 static void test_volume_policy(void)
 {
     omnia_cmd_volume_t v;
@@ -182,6 +216,7 @@ int main(void)
 {
     printf("=== Web-API: чистая логика (без ESP-IDF) ===\n");
     test_json_flat_object();
+    test_json_escape_bounds();
     test_volume_policy();
     test_mute_and_fs();
     test_source_and_tone();

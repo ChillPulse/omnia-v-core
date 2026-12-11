@@ -66,6 +66,9 @@ bool omnia_web_json_bool(const char *body, size_t len, const char *key, bool *ou
 /* Строка по ключу (без экранирования; кавычки обязательны). */
 bool omnia_web_json_string(const char *body, size_t len, const char *key,
                            char *out, size_t out_cap);
+/* Escape a C string as JSON string content (without quotes). The output is
+ * always NUL-terminated when out != NULL and out_cap > 0. */
+void omnia_web_json_escape(const char *in, char *out, size_t out_cap);
 
 /* --- Разборчики команд (валидируют и заполняют payload протокола) --- */
 bool omnia_web_parse_volume(const char *body, size_t len, omnia_cmd_volume_t *out);

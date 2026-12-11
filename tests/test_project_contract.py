@@ -259,7 +259,12 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(radio, r'#define RADIO_TASK_STACK_BYTES\s+20480U')
         self.assertIn('RADIO_TASK_STACK_BYTES', radio)
         self.assertIn('static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
+        self.assertIn('#define MINIMP3_STATIC_SCRATCH', radio)
+        self.assertIn('uint32_t generation;', radio)
+        self.assertIn('s_worker.command.generation != s_submit_generation', radio)
         self.assertNotRegex(radio, r'int16_t\s+decoded\[MINIMP3_MAX_SAMPLES_PER_FRAME\]')
+        minimp3 = (ROOT / 'src/esp32/third_party/minimp3.h').read_text()
+        self.assertIn('static mp3dec_scratch_t scratch;', minimp3)
 
     def test_radio_first_data_guards_and_i2s_prerequisites(self):
         """Reject null HTTP events/ring locks before touching stream buffers."""
@@ -270,7 +275,8 @@ class ProjectContract(unittest.TestCase):
                       radio.index('static bool extract_playlist_url(')]
         self.assertIn('if (!evt)', event)
         self.assertIn('(evt->data_len < 0 || (evt->data_len > 0 && !evt->data))', event)
-        self.assertIn('if (n > 0U) memcpy(s_playlist + s_playlist_len, evt->data, n);', event)
+        self.assertIn('omnia_radio_playlist_append(', event)
+        self.assertNotIn('memcpy(s_playlist +', event)
         self.assertIn('!g_ring_lock', audio)
         self.assertIn('!g_pools->pcm_ring', audio)
         self.assertIn('if (g_ring_lock && g_pools)', audio)
@@ -280,13 +286,19 @@ class ProjectContract(unittest.TestCase):
     def test_radio_mvp_has_stream_pipeline_and_browser_controls(self):
         """Network Radio uses PSRAM MP3 buffering, HTTP APIs and browser-side discovery."""
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        parser = (ROOT / 'src/esp32/web/omnia_radio_parser.c').read_text()
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
-        for token in ('esp_http_client_perform', 'icy-metaint', 'StreamTitle=',
-                      'MP3', 'OMNIA_CMD_SET_FS', 'omnia_audio_pcm_write',
-                      'pools->compressed_ring', 'extract_playlist_url'):
+        for token in ('esp_http_client_perform', 'MP3', 'OMNIA_CMD_SET_FS',
+                      'omnia_audio_pcm_write', 'pools->compressed_ring',
+                      'extract_playlist_url'):
             self.assertIn(token, radio)
+        self.assertIn('icy-metaint', parser)
+        self.assertIn('StreamTitle', parser)
+        self.assertIn('static omnia_radio_parser_t s_parser;', radio)
+        self.assertIn('static radio_worker_buffers_t s_worker;', radio)
+        self.assertIn('esp32/web/omnia_radio_parser.c', cmake)
         self.assertIn('"/api/radio"', web)
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
