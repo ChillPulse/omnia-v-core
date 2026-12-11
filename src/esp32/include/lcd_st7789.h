@@ -43,6 +43,10 @@ esp_err_t omnia_lcd_set_backlight(uint8_t percent);
 /* Текущая заданная яркость 0..100 % (для Web-UI). */
 uint8_t omnia_lcd_get_backlight(void);
 
+/* Готов ли канал ШИМ подсветки (экран подключён и настроен). Если false,
+ * set_backlight() запоминает значение, но применить его пока некуда. */
+bool omnia_lcd_backlight_ready(void);
+
 /* Прямое управление выводом PCF8574T (например, LCD_CS). */
 esp_err_t omnia_lcd_pcf_set(uint8_t pin, bool high);
 

@@ -205,6 +205,11 @@ uint8_t omnia_lcd_get_backlight(void)
     return s_lcd_bl_pct;
 }
 
+bool omnia_lcd_backlight_ready(void)
+{
+    return s_bl_pwm_ready;
+}
+
 /*----------------------------------------------------------------------------*/
 static const uint8_t *glyph_for(char c)
 {

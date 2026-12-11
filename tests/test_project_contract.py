@@ -583,6 +583,52 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('copy_ssid(raw[i].ssid, sizeof(raw[i].ssid), recs[i].ssid, sizeof(recs[i].ssid));', wifi)
         self.assertIn('copy_ssid(ssid, sizeof(ssid), rec.ssid, sizeof(rec.ssid));', wifi)
 
+    def test_backlight_keeps_requested_value_without_display(self):
+        """Яркость: запрошенное значение в RAM+NVS и отдаётся даже без экрана."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        lcd = (ROOT / 'src/esp32/lcd_st7789.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        # Запрошенная яркость хранится отдельно от применённой и живёт в NVS.
+        self.assertIn('static uint8_t s_bl_target', web)
+        self.assertIn('nvs_set_u8(h, OMNIA_WEB_BL_KEY, pct)', web)
+        self.assertIn('nvs_get_u8(h, OMNIA_WEB_BL_KEY, &pct)', web)
+        self.assertIn('uint8_t omnia_web_backlight_target(void)', web)
+        self.assertIn('bool omnia_web_backlight_applied(void)', web)
+        self.assertIn('bool omnia_lcd_backlight_ready(void)', lcd)
+        # В состоянии — target + applied, причём и при online:false.
+        self.assertIn('\\"backlight\\":%u,\\"backlight_applied\\":%s', web)
+        self.assertEqual(web.count('omnia_web_backlight_applied()'), 3)
+        self.assertEqual(web.count('(unsigned)omnia_web_backlight_target()'), 2)
+        # Команда всегда запоминает значение и отвечает applied, а не ошибкой.
+        self.assertIn('s_bl_target = want;', web)
+        self.assertIn('bl_save(want);', web)
+        self.assertNotIn('OMNIA_WEB_ERR_AT32);\n    }\n    omnia_ws_notify();', web)
+        # UI держит бегунок за пользователем, как у громкости.
+        self.assertIn('let blDragging = false, blPending = null;', ui)
+        self.assertIn('if (!blDragging && blPending === null) {', ui)
+        self.assertIn('blPending = v;', ui)
+        self.assertIn('addEventListener("pointerdown"', ui)
+
+    def test_header_is_product_branding_with_transport_badge(self):
+        """Шапка: DSP V-Core • Active / No Link + видимый бейдж канала."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+        self.assertIn('<h1>DSP V-Core</h1>', header)
+        self.assertIn('id="link"', header)
+        self.assertIn('id="tr"', header)
+        self.assertNotIn('AT32', header)
+        self.assertIn('"DSP V-Core • Active"', ui)
+        self.assertIn('"DSP V-Core • No Link"', ui)
+        self.assertNotIn('AT32 на связи', ui)
+        # Канал связи виден текстом, а не только в title.
+        self.assertIn('tr.textContent = wsConnected ? "WebSocket" : "HTTP";', ui)
+        self.assertIn('#tr.ws{', ui)
+        self.assertIn('#tr.http{', ui)
+        # AT32 остаётся только в диагностике сервисного меню.
+        self.assertIn('id="dBus"', ui)
+        self.assertIn('AT32 отвечает', ui)
+        self.assertIn('id="dTr"', ui)
+
     def test_service_menu_holds_engineering_controls(self):
         """Флагманский экран — только громкость, MUTE, вход и Fs."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
