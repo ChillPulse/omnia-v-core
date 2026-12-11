@@ -460,7 +460,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_tone_is_running()', web)
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         self.assertNotIn('Запуск тона…', ui)
-        self.assertIn('toneActive ? "Остановить тон" : "Тестовый тон"', ui)
+        # Кнопка сквозного тона переключается мгновенно, без «стартую…».
+        self.assertIn('toneActive ? "Остановить тон" : "Сквозной тон (10 с)"', ui)
 
     def test_tone_fs_change_keeps_i2s_channel_and_flushes_silence(self):
         """Смена Fs не пересоздаёт канал: только сброс фазы и 100 мс нулей."""
@@ -653,6 +654,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="srcBtns"', player)
         self.assertIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
+        # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
+        for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
+            self.assertIn(badge, player)
         # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
         self.assertIn('data-fs="44100"', dsp)
@@ -669,12 +673,44 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
         # Сервисное меню: тон, MCLK, диагностика, Live OSD.
         service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
         self.assertIn('id="toneBtn"', service)
+        self.assertIn('id="at32ToneBtn"', service)
+        self.assertIn('Внутренний тон AT32', service)
+        self.assertIn('Сквозной тестовый тон ESP32', service)
         self.assertIn('id="mclkSw"', service)
         self.assertIn('id="dCpu"', service)
         self.assertIn('id="osdSw"', service)
         # Возврат из сервисного меню — тоже без перезагрузки.
         self.assertIn('$("backFromService").onclick = () => showScreen("settings");', ui)
+
+    def test_player_sources_are_honest_stubs_without_tone_on_home(self):
+        """Главная: активен «Стример», USB-DAC/MicroSD/BT — отключённые заготовки.
+
+        Стендовый тон с главного экрана убран намеренно (регресс с железа: вход
+        «Тон» легко включить случайно, и звук пропадает) — он живёт только в
+        сервисном меню, где рядом написано «только стенд».
+        """
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        self.assertNotIn('Тон', player)
+        # Заготовки входов объявлены данными, а не разметкой.
+        self.assertIn('const SRC = [', ui)
+        start = ui.index('const SRC = [')
+        srcs = ui[start:ui.index('];', start)]
+        self.assertIn('{id:"esp32", name:"Стример",  on:true}', srcs)
+        for stub, label in (('usb', 'USB-DAC'), ('sd', 'MicroSD'), ('bt', 'Bluetooth')):
+            self.assertIn(f'{{id:"{stub}"', srcs)
+            self.assertIn(f'name:"{label}"', srcs)
+        self.assertNotIn('id:"tone"', srcs)
+        # Отключённая заготовка не отправляет команду и помечена классом stub.
+        self.assertIn('b.classList.add("stub");', ui)
+        self.assertIn('"#srcBtns button:not(.stub), button[data-fs], #muteBtn, #toneBtn, #at32ToneBtn"', ui)
+        # Внутренний тон AT32 — режим источника, а не новый эндпоинт.
+        self.assertIn('send("/api/source", {src: at32 ? "esp32" : "tone"});', ui)
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertEqual(web.count('"/api/tone"'), 1)
+        self.assertNotIn('/api/tone/at32', web)
 
     def test_personas_and_ring_modes_are_client_side(self):
         """4 темы §8.2 и режимы кольца §8.4 — только в браузере, без API."""
@@ -808,6 +844,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="srcBtns"', player)
         self.assertIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
+        # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
+        for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
+            self.assertIn(badge, player)
         # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
         self.assertIn('data-fs="44100"', dsp)
@@ -824,7 +863,11 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
         # Сервисное меню: тон, MCLK, диагностика, Live OSD.
         service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
         self.assertIn('id="toneBtn"', service)
+        self.assertIn('id="at32ToneBtn"', service)
+        self.assertIn('Внутренний тон AT32', service)
+        self.assertIn('Сквозной тестовый тон ESP32', service)
         self.assertIn('id="mclkSw"', service)
         self.assertIn('id="dCpu"', service)
         self.assertIn('id="osdSw"', service)

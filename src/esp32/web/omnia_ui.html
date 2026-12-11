@@ -113,6 +113,15 @@
     --txt:#f4f4f6; --dim:#a8abb3; --acc:#ff5722; --warn:#ffb454;
   }
   .dsp-card.ready .badge{border-color:var(--acc);color:#bfe8ff}
+  /* Метаданные трека: частота, кодек и честная цепочка сигнала (§5). */
+  .pmeta{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:9px}
+  /* Заготовки входов: видно, что кнопка есть, но драйвера ещё нет. */
+  button.stub{border-style:dashed;background:transparent;color:var(--dim);opacity:.55}
+  /* Сервисные генераторы: две независимые колонки тона (§8.5). */
+  .gen{border:1px solid var(--line);border-radius:11px;padding:12px;background:var(--card2)}
+  .gen-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
+    margin-bottom:6px;font-size:14px;font-weight:600}
+  .gen code{font-size:11px;color:var(--acc);background:transparent}
 
   /* ---------- экраны SPA ---------- */
   .screen{display:none}
@@ -178,6 +187,8 @@
     margin-right:5px;animation:pulse 1.6s infinite}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
   #osd .kv{padding:1px 0;font-size:11px}
+  #osdClose{background:transparent;border:0;color:#9fd8ff;font-size:15px;line-height:1;
+    padding:0 6px;cursor:pointer}
   #osd .kv b{font-weight:600}
   @media (max-width:460px){
     #osd{width:158px;font-size:10px;right:10px}
@@ -192,7 +203,7 @@
     <span>Network Audio Streamer</span>
   </div>
   <div class="statusline">
-    <span id="link">Link…</span>
+    <span id="link" title="Состояние аудиоядра DSP">DSP V-Core • …</span>
     <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
     <nav id="nav" aria-label="Экраны">
       <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
@@ -222,6 +233,11 @@
     <div class="art">OMNIA · NOW PLAYING</div>
     <div class="track" id="pTrack">—</div>
     <div class="artist" id="pArtist">источник: —</div>
+    <div class="pmeta">
+      <span class="badge" id="pFs">—</span>
+      <span class="badge" id="pCodec">PCM 24-bit</span>
+      <span class="badge" id="pChain">цепочка сигнала</span>
+    </div>
     <div class="transport">
       <button id="pPrev" aria-label="Предыдущий" title="Предыдущий">
         <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3 6l9 6V6z"/></svg>
@@ -253,6 +269,9 @@
   <section class="card">
     <div class="lbl">Источник</div>
     <div class="btns" id="srcBtns"></div>
+    <div class="note" id="srcNote">Активен вход <b>Стример</b> (сеть и Web-радио).
+      USB-DAC, MicroSD и Bluetooth — заготовки: они появятся вместе с
+      драйверами, поэтому кнопки отключены и не отправляют команд.</div>
   </section>
 
   <section class="card">
@@ -443,12 +462,33 @@
   </section>
 
   <section class="card">
-    <div class="lbl">Стендовый тон</div>
-    <div class="btns">
-      <button id="toneBtn">Тестовый тон</button>
+    <div class="lbl">Тестовые генераторы</div>
+    <div class="note" style="margin:0 0 10px">Только стенд без усилителя. Тон 1 кГц, −12 dBFS, автостоп по таймауту.</div>
+
+    <div class="gen">
+      <div class="gen-head"><span>Внутренний тон AT32</span>
+        <span class="badge" id="at32ToneBadge">—</span></div>
+      <div class="note" style="margin:0 0 9px">Синус генерирует само аудиоядро
+        (<code>OMNIA_SRC_INTERNAL_TONE</code>) — проверка ЦАПа и тракта без ESP32
+        в сигнальном пути.</div>
+      <div class="btns">
+        <button id="at32ToneBtn">Внутренний тон</button>
+      </div>
+      <div class="note" id="at32ToneNote">Выключается кнопкой ещё раз.</div>
     </div>
-    <div class="note">Тон 1 кГц, −12 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
-    <div class="note" id="toneInfo"></div>
+
+    <div class="gen" style="margin-top:12px">
+      <div class="gen-head"><span>Сквозной тестовый тон ESP32 → AT32</span>
+        <span class="badge" id="toneInfo">—</span></div>
+      <div class="note" style="margin:0 0 9px">Тон подаёт ESP32 по I2S и он звучит
+        ровно столько, сколько разрешил таймаут — проверка всей цепочки от
+        источника до усилителя.</div>
+      <div class="btns">
+        <button id="toneBtn">Сквозной тон (10 с)</button>
+      </div>
+      <div class="note" id="toneNote">Старт занимает пару секунд: тракт
+        разглучается плавной рампой.</div>
+    </div>
   </section>
 
   <section class="card">
@@ -492,7 +532,9 @@
 
 <!-- Плавающий OSD: поверх любого экрана, данные из того же состояния (WS/HTTP). -->
 <aside id="osd" class="hide" aria-live="off">
-  <div class="osd-head"><span><i class="dot"></i>Live OSD</span><span id="osdTr">—</span></div>
+  <div class="osd-head"><span><i class="dot"></i>Live OSD</span>
+    <button id="osdClose" title="Выключить OSD" aria-label="Выключить OSD">×</button>
+    <span id="osdTr">—</span></div>
   <div class="kv"><span>CPU AT32</span><b id="o1">—</b></div>
   <div class="kv"><span>ESP32 Heap</span><b id="o2">—</b></div>
   <div class="kv"><span>ESP32 PSRAM</span><b id="o3">—</b></div>
@@ -644,18 +686,31 @@ document.querySelectorAll("#ringBtns button").forEach(b => {
 });
 
 /* ---------- отрисовка ---------- */
-const SRC = [{id:"esp32",name:"Стример"},{id:"bt",name:"Bluetooth",off:true},
-             {id:"usb",name:"USB-DAC",off:true},{id:"tone",name:"Тон"}];
+/* Входы пользователя. «Тон» с главного экрана убран намеренно: стендовый тон
+ * живёт только в сервисном меню, иначе его легко включить случайно.
+ * USB-DAC, MicroSD и Bluetooth показываются, но отключены — драйверов ещё нет,
+ * поэтому и команду они не отправляют (никаких «кнопок-обманок»). */
+const SRC = [
+  {id:"esp32", name:"Стример",  on:true},
+  {id:"usb",   name:"USB-DAC",  on:false},
+  {id:"sd",    name:"MicroSD",  on:false},
+  {id:"bt",    name:"Bluetooth",on:false}
+];
 
 function renderSrc(){
   const box = $("srcBtns");
   box.innerHTML = "";
   SRC.forEach(s => {
-    if (s.off) return;                 // выключенные входы не показываем вовсе
     const b = document.createElement("button");
     b.textContent = s.name;
     b.dataset.src = s.id;
-    b.onclick = () => send("/api/source", {src:s.id});
+    if (!s.on) {
+      b.disabled = true;
+      b.classList.add("stub");
+      b.title = "Заготовка: вход включится вместе с драйвером";
+    } else {
+      b.onclick = () => send("/api/source", {src:s.id});
+    }
     box.appendChild(b);
   });
 }
@@ -708,7 +763,8 @@ function render(){
   /* AT32 молчит: управлять нечем, но Wi-Fi остаётся рабочим (сменить сеть
    * можно и без AT32) — поэтому блокируем только аудио-контролы, а карточку
    * Wi-Fi рисуем как обычно. */
-  const audioCtl = document.querySelectorAll("#srcBtns button, button[data-fs], #muteBtn, #toneBtn");
+  const audioCtl = document.querySelectorAll(
+    "#srcBtns button:not(.stub), button[data-fs], #muteBtn, #toneBtn, #at32ToneBtn");
   audioCtl.forEach(b => { b.disabled = !on; });
   $("vol").disabled = !on;
   $("mclkSw").disabled = !on || !(state.mclk && state.mclk.known);
@@ -717,8 +773,11 @@ function render(){
     /* Яркость от экрана не зависит — рисуем её и без аудиоядра. */
     renderBacklight();
     renderPlayerOffline();
-    $("toneBtn").textContent = "Тестовый тон";
-    $("toneInfo").textContent = "";
+    $("toneBtn").textContent = "Сквозной тон (10 с)";
+    $("toneNote").textContent = "Нет связи с аудиоядром — тон подать некуда.";
+    $("toneInfo").textContent = "—";
+    $("at32ToneBadge").textContent = "—";
+    $("at32ToneNote").textContent = "Нет связи с аудиоядром.";
     renderWifi();
     renderDiag();
     renderOsd();
@@ -756,6 +815,7 @@ function render(){
   $("muteBtn").classList.toggle("sel", shownMuted);
 
   document.querySelectorAll("#srcBtns button").forEach(b => {
+    if (b.disabled) return;                 /* заготовки не бывают активными */
     b.classList.toggle("sel", b.dataset.src === state.source);
   });
   document.querySelectorAll("button[data-fs]").forEach(b => {
@@ -770,12 +830,30 @@ function render(){
                                       : "Ядро старше 2.4.9 — состояние неизвестно";
   $("mclkWarn").classList.toggle("hide", !m.known);
 
+  /* --- Генератор 1: сквозной тон ESP32 → I2S → AT32 (/api/tone) --- */
   const toneActive = !!(state.tone && state.tone.active);
-  $("toneBtn").textContent = toneActive ? "Остановить тон" : "Тестовый тон";
+  $("toneBtn").textContent = toneActive ? "Остановить тон" : "Сквозной тон (10 с)";
   $("toneBtn").disabled = !on;
   $("toneBtn").classList.toggle("sel", toneActive);
   $("toneInfo").textContent = toneActive
-    ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "";
+    ? ("идёт · " + state.tone.remaining_s + " с") : "готов";
+  $("toneInfo").classList.toggle("warn", false);
+  $("toneNote").textContent = toneActive
+    ? "Тон звучит: 1 кГц, −12 dBFS, осталось " + state.tone.remaining_s +
+      " с. Гаснет сам, без участия браузера."
+    : "Старт занимает пару секунд: тракт разглучается плавной рампой.";
+
+  /* --- Генератор 2: внутренний тон самого AT32 (режим источника) --- */
+  const at32 = state.source === "tone";
+  $("at32ToneBadge").textContent = on ? (at32 ? "звучит" : "выключен") : "—";
+  $("at32ToneBadge").classList.toggle("warn", false);
+  $("at32ToneBtn").textContent = at32 ? "Остановить (вернуть стример)"
+                                      : "Внутренний тон AT32";
+  $("at32ToneBtn").disabled = !on;
+  $("at32ToneBtn").classList.toggle("sel", at32);
+  $("at32ToneNote").textContent = at32
+    ? "Синус генерирует аудиоядро; возврат — кнопкой или выбором входа «Стример» на главной."
+    : "Синус генерирует само аудиоядро — проверка ЦАПа без ESP32 в пути сигнала.";
 
   renderPlayer();
   renderDsp();
@@ -794,12 +872,16 @@ function renderPlayerOffline(){
   $("stSrc").textContent = "—";
   $("stFs").textContent = "—";
   $("stBp").textContent = "—";
+  $("pFs").textContent = "—";
+  $("pChain").textContent = "нет связи";
+  $("pChain").classList.add("warn");
 }
 
 function renderPlayer(){
   const st = state;
   const muted = !!st.muted;
-  const srcName = {esp32:"Стример", tone:"Тестовый тон"}[st.source] || st.source || "—";
+  const srcName = {esp32:"Стример", usb:"USB-DAC", bt:"Bluetooth",
+                   sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
   $("pTrack").textContent = muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток");
   $("pArtist").textContent = "источник: " + srcName +
     (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
@@ -809,6 +891,13 @@ function renderPlayer(){
   $("pDur").textContent = muted ? "MUTE" : "LIVE";
   $("pPlay").classList.toggle("sel", muted);
   $("pPlay").title = muted ? "Снять паузу (MUTE)" : "Пауза (MUTE тракта)";
+  /* Честная цепочка сигнала (§8.5): что реально происходит с потоком сейчас. */
+  $("pFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
+  $("pCodec").textContent = "PCM 24-bit";
+  $("pChain").textContent = st.bit_perfect
+    ? "BIT-PERFECT DIRECT"
+    : "PCM → DSP → 24-bit";
+  $("pChain").classList.toggle("warn", !st.bit_perfect);
   $("stSrc").textContent = srcName;
   $("stFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
   $("stBp").textContent = st.bit_perfect ? "вкл" : "выкл";
@@ -1171,6 +1260,13 @@ $("mclkSw").onchange = async e => {
   finally { e.target.disabled = false; await tick(); }
 };
 
+/* Внутренний тон AT32 — это просто переключение входа на OMNIA_SRC_INTERNAL_TONE:
+ * отдельного эндпоинта не нужно, и никакой новый контракт не появляется. */
+$("at32ToneBtn").onclick = () => {
+  const at32 = !!(state && state.source === "tone");
+  send("/api/source", {src: at32 ? "esp32" : "tone"});
+};
+
 $("toneBtn").onclick = async () => {
   const active = !!(state && state.tone && state.tone.active);
   try {
@@ -1181,6 +1277,13 @@ $("toneBtn").onclick = async () => {
 };
 
 /* ---------- Live OSD ---------- */
+/* Закрыть плашку можно и с неё самой: переключатель в сервисном меню при этом
+ * остаётся на месте и обновляется — состояние одно. */
+$("osdClose").onclick = () => {
+  $("osdSw").checked = false;
+  try { localStorage.setItem("omnia.osd", "0"); } catch(e){}
+  renderOsd();
+};
 function osdOn(){
   return $("osdSw").checked;
 }
