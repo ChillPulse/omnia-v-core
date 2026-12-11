@@ -261,6 +261,22 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
         self.assertNotRegex(radio, r'int16_t\s+decoded\[MINIMP3_MAX_SAMPLES_PER_FRAME\]')
 
+    def test_radio_first_data_guards_and_i2s_prerequisites(self):
+        """Reject null HTTP events/ring locks before touching stream buffers."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        main = (ROOT / 'src/esp32/main.c').read_text()
+        event = radio[radio.index('static esp_err_t http_event('):
+                      radio.index('static bool extract_playlist_url(')]
+        self.assertIn('if (!evt)', event)
+        self.assertIn('(evt->data_len < 0 || (evt->data_len > 0 && !evt->data))', event)
+        self.assertIn('if (n > 0U) memcpy(s_playlist + s_playlist_len, evt->data, n);', event)
+        self.assertIn('!g_ring_lock', audio)
+        self.assertIn('!g_pools->pcm_ring', audio)
+        self.assertIn('if (g_ring_lock && g_pools)', audio)
+        self.assertLess(main.index('omnia_audio_i2s_init('), main.index('omnia_radio_init('))
+        self.assertLess(main.index('omnia_radio_init('), main.index('omnia_web_start('))
+
     def test_radio_mvp_has_stream_pipeline_and_browser_controls(self):
         """Network Radio uses PSRAM MP3 buffering, HTTP APIs and browser-side discovery."""
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
