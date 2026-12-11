@@ -439,11 +439,24 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('r.timed_out', ui)
 
     def test_audio_commands_serialize_and_mute_desire_tracks_rapid_taps(self):
+        """MUTE не стоит в очереди /api/state и не ждёт ACK, чтобы отрисоваться."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         self.assertIn('audioCommandTail', ui)
         self.assertIn('audioPendingCount', ui)
-        self.assertIn('muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted)', ui)
         self.assertIn('controller.abort()', ui)
+        # Желаемое состояние выводится из «намерения», когда команда в полёте.
+        self.assertIn('const shownMuted = (muteDesired !== null && audioPendingCount > 0)', ui)
+        self.assertIn('(muteDesired !== null && audioPendingCount > 0)\n    ? muteDesired : !!st.muted', ui)
+        # MUTE идёт своим путём: сразу api('/api/mute'), не через FIFO send().
+        mute_fn = ui.split('function sendMute(desired){', 1)[1].split('\n}', 1)[0]
+        self.assertIn('muteDesired = desired;', mute_fn)
+        self.assertIn('api("/api/mute", {on:desired, hard:true})', mute_fn)
+        self.assertIn('render();', mute_fn)          # реакция на тап — до сети
+        self.assertNotIn('audioCommandTail', mute_fn)
+        self.assertNotIn('send("/api/mute"', ui)
+        # Обе кнопки (MUTE и транспорт) используют один путь.
+        self.assertIn('$("muteBtn").onclick = () => toggleMute(true);', ui)
+        self.assertIn('$("pPlay").onclick = () => toggleMute(true);', ui)
 
     def test_tone_has_no_transient_start_stop_states(self):
         """Кнопка активна сразу: промежуточных состояний start/stop больше нет."""
@@ -684,6 +697,87 @@ class ProjectContract(unittest.TestCase):
         # Возврат из сервисного меню — тоже без перезагрузки.
         self.assertIn('$("backFromService").onclick = () => showScreen("settings");', ui)
 
+    def test_player_volume_sits_above_source_and_play_icon_follows_mute(self):
+        """Громкость — сразу под плеером; иконка транспорта меняется по MUTE."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        # Порядок важен для телефона: до громкости не надо скроллить.
+        self.assertLess(player.index('id="pPlay"'), player.index('id="vol"'))
+        self.assertLess(player.index('id="vol"'), player.index('id="srcBtns"'))
+        self.assertLess(player.index('id="muteBtn"'), player.index('id="srcBtns"'))
+        # Обе иконки в разметке, переключение — классом, а не генерацией SVG.
+        self.assertIn('class="i-pause"', player)
+        self.assertIn('class="i-play"', player)
+        self.assertIn('.transport button.is-muted .i-play{display:block}', ui)
+        self.assertIn('$("pPlay").classList.toggle("is-muted", muted);', ui)
+
+    def test_live_osd_is_draggable_and_remembers_position(self):
+        """Плашка OSD таскается мышью и пальцем, позиция — в localStorage."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('id="osdGrip"', ui)
+        self.assertIn('const OSD_POS_KEY = "omnia.osdPos";', ui)
+        drag = ui.split('const osdGrip = $("osdGrip");', 1)[1].split('window.addEventListener("resize"', 1)[0]
+        # pointer-события покрывают и мышь, и тачскрин одним кодом.
+        for ev in ('pointerdown', 'pointermove', 'pointerup', 'pointercancel'):
+            self.assertIn(f'osdGrip.addEventListener("{ev}"', drag)
+        self.assertIn('setPointerCapture', drag)
+        self.assertIn('osdSavePos(r.left, r.top);', drag)
+        self.assertIn('JSON.stringify({x:Math.round(x), y:Math.round(y)})', ui)
+        self.assertIn('osdApplyPos(osdLoadPos());', ui)
+        # Утащить плашку за край и «потерять» нельзя.
+        clamp = ui.split('function osdClamp(', 1)[1].split('\n}', 1)[0]
+        self.assertIn('window.innerWidth - w - 4', clamp)
+        self.assertIn('window.innerHeight - h - 4', clamp)
+        # Тачскрин не прокручивает страницу при перетаскивании.
+        self.assertIn('touch-action:none', ui)
+
+    def test_state_light_slice_skips_wifi_and_temperature(self):
+        """?light=1 — маленький срез для жеста громкости, без Wi-Fi и датчика."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('static esp_err_t h_state_light(httpd_req_t *req)', web)
+        light = web.split('static esp_err_t h_state_light', 1)[1].split('static esp_err_t h_state(httpd_req_t *req)', 1)[0]
+        # Только то, что нужно бегунку и плееру.
+        for field in ('vol_db', 'vol_target_db', 'muted', 'source', 'fs_hz'):
+            self.assertIn(f'\\"{field}\\"', light)
+        # Ни Wi-Fi-полей, ни SSID, ни температуры — их сбор и есть основная цена.
+        for heavy in ('ap_ssid', 'sta_ssid', 'json_escape', 'metrics_temp_c10',
+                      'last_disconnect_text', 'heap_caps_get_free_size'):
+            self.assertNotIn(heavy, light)
+        # Диспетчеризация по query «light=1».
+        self.assertIn('httpd_query_key_value(query, "light", val, sizeof(val))', web)
+        # Децибелы печатаются без %f: иначе -Wformat-truncation на маленьком буфере.
+        self.assertIn('static void fmt_db_tenths(', web)
+        self.assertNotIn('%.1f,\\\"vol_target_db\\\"', light)
+
+    def test_volume_glide_is_smooth_and_bridge_does_not_retry_volume(self):
+        """Плавность громкости: отдельный слив в AT32 и без ретраев в мосту.
+
+        Регресс с железа: шаги ползунка шли с ramp 40 мс (слышно ступеньками), а
+        потерянный ACK превращался в 3 попытки по 400 мс — мост занят, следующая
+        команда (часто MUTE) ждала, кнопка «залипала».
+        """
+        dsp = (ROOT / 'src/at32/dsp_engine.c').read_text()
+        self.assertIn('#define OMNIA_VOL_GLIDE_MS 120.0f', dsp)
+        targets = dsp.split('static void update_volume_targets', 1)[1].split('\n}', 1)[0]
+        self.assertIn('calc_slew_coeff(ctx->sample_rate_hz, OMNIA_VOL_GLIDE_MS)', targets)
+        # ramp_ms == 0 — контракт «мгновенно» (Bit-Perfect должен входить в тот
+        # же блок), а обычная команда громкости игнорирует его время.
+        self.assertIn('if (ramp_ms == 0U) {', targets)
+        self.assertIn('ctx->gain_slewing_coeff  = 1.0f;', targets)
+        self.assertIn('ctx->servo_slewing_coeff = calc_slew_coeff(ctx->sample_rate_hz, OMNIA_VOL_SERVO_MS)', targets)
+
+        bridge = (ROOT / 'src/esp32/at32_bridge.c').read_text()
+        self.assertIn('#define BRIDGE_VOLUME_TIMEOUT_MS 60U', bridge)
+        self.assertIn('(cmd == OMNIA_CMD_SET_VOLUME) ? 1 : BRIDGE_MAX_RETRIES', bridge)
+        self.assertIn('BRIDGE_VOLUME_TIMEOUT_MS);', bridge)
+
+        # UI: во время жеста шлём только изменившееся значение и лёгкий срез.
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('function scheduleVolumeDuringDrag(){', ui)
+        self.assertIn('if (volAckPending) return;', ui)
+        self.assertIn('Math.abs(volDragLastSent - volPending) < 0.5', ui)
+        self.assertIn('const path = volDragging ? "/api/state?light=1" : "/api/state";', ui)
+
     def test_player_sources_are_honest_stubs_without_tone_on_home(self):
         """Главная: активен «Стример», USB-DAC/MicroSD/BT — отключённые заготовки.
 
@@ -698,7 +792,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('const SRC = [', ui)
         start = ui.index('const SRC = [')
         srcs = ui[start:ui.index('];', start)]
-        self.assertIn('{id:"esp32", name:"Стример",  on:true}', srcs)
+        self.assertIn('{id:"esp32", name:"Network",  on:true}', srcs)
+        # «Стример» как название входа больше не используется (как у Hi-Fi плееров).
+        self.assertNotIn('"Стример"', (ROOT / 'src/esp32/web/omnia_ui.html').read_text())
         for stub, label in (('usb', 'USB-DAC'), ('sd', 'MicroSD'), ('bt', 'Bluetooth')):
             self.assertIn(f'{{id:"{stub}"', srcs)
             self.assertIn(f'name:"{label}"', srcs)
@@ -718,12 +814,19 @@ class ProjectContract(unittest.TestCase):
         # Все четыре персоны есть и переключаются CSS-переменными.
         for persona in ('obsidian', 'mcintosh', 'amber', 'pure'):
             self.assertIn(f'data-persona="{persona}"', ui)
-        # Obsidian Cyan — тема по умолчанию (:root), остальные три — оверрайды.
-        for persona in ('mcintosh', 'amber', 'pure'):
+        # Obsidian Cyan — тема по умолчанию (:root), остальные — оверрайды.
+        for persona in ('mcintosh', 'amber', 'pure', 'daylight'):
             self.assertIn(f'body[data-persona="{persona}"]', ui)
         self.assertIn('--acc:#4cc2ff', ui)   # ледяной циан по умолчанию
         self.assertIn('document.body.dataset.persona = name;', ui)
-        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];', ui)
+        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight"];', ui)
+        # Светлая тема: не только переменные — тёмные rgba-подложки тоже
+        # перекрыты, иначе на белом фоне текст и бейджи «слепнут».
+        daylight = ui.split('body[data-persona="daylight"]{', 1)[1].split('\n  }', 1)[0]
+        for var in ('--bg:#f', '--card:#ffffff', '--txt:#12181d', '--acc:#'):
+            self.assertIn(var, daylight)
+        self.assertIn('body[data-persona="daylight"] #link{', ui)
+        self.assertIn('body[data-persona="daylight"] button.sel{', ui)
         # Переключение темы не ходит на устройство: ни api(), ни fetch().
         start = ui.index('function applyPersona(')
         block = ui[start:ui.index('document.querySelectorAll("#personaBtns button")')]

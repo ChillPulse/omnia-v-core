@@ -396,8 +396,74 @@ static esp_err_t h_index(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)omnia_ui_html, (ssize_t)omnia_ui_html_len);
 }
 
+/* /api/state?light=1 — срез только для управления трактом.
+ *
+ * Полный статус тянет Wi-Fi-поля (SSID с JSON-экранированием), имя IP, причину
+ * отказа и температуру с датчика. Пока пользователь ведёт бегунок громкости,
+ * экран перерисовывается из локального значения, а из устройства нужны только
+ * цель громкости, mute, источник и Fs. Отдаём их отдельной маленькой строкой:
+ * и ESP32, и телефон тратят на это втрое меньше. */
+/* Печать дБ без плавающей точки в формате: %f в snprintf даёт
+ * -Wformat-truncation (размер вывода не ограничен сверху), а нам нужен ровно
+ * «−96.0 … 6.0». Считаем десятые доли целым числом — вывод детерминирован. */
+static void fmt_db_tenths(char *out, size_t cap, float db)
+{
+    int t = (int)lroundf(db * 10.0f);
+    /* Пределы тракта: −96.0 … +6.0 дБ. Зажимаем ещё раз локально — тогда
+     * snprintf заведомо не обрежет вывод (и GCC это видит по буферу). */
+    if (t > 999)  t = 999;
+    if (t < -999) t = -999;
+    const bool neg = (t < 0);
+    if (neg) t = -t;
+    (void)snprintf(out, cap, "%s%d.%d", neg ? "-" : "", t / 10, t % 10);
+}
+
+static esp_err_t h_state_light(httpd_req_t *req)
+{
+    char buf[384];
+    char vol_now[20], vol_target[20];   /* запас на знак и 10 цифр %d */
+    omnia_at32_status_t st;
+    const bool fresh = omnia_at32_get_recent_status(&st, OMNIA_WEB_STATUS_MAX_AGE_MS);
+    int n;
+    if (fresh) {
+        fmt_db_tenths(vol_now, sizeof(vol_now), st.current_vol_db);
+        fmt_db_tenths(vol_target, sizeof(vol_target), st.target_vol_db);
+        n = snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"online\":true,\"light\":true,"
+            "\"fs_hz\":%lu,\"muted\":%s,\"vol_db\":%s,\"vol_target_db\":%s,"
+            "\"source\":\"%.10s\",\"source_id\":%u,"
+            "\"bit_perfect\":%s,\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u}",
+            (unsigned long)st.sample_rate_hz,
+            st.muted ? "true" : "false",
+            vol_now,
+            vol_target,
+            omnia_web_source_name((omnia_i2s_source_t)st.active_i2s_src),
+            (unsigned)st.active_i2s_src,
+            st.bit_perfect_mode ? "true" : "false",
+            st.dc_fault_tripped ? "true" : "false",
+            (unsigned)st.clip_events,
+            (unsigned)st.cpu_load_percent);
+    } else {
+        n = snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"online\":false,\"light\":true}");
+    }
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        return send_err(req, OMNIA_WEB_ERR_AT32);
+    }
+    return send_json(req, 200, buf);
+}
+
 static esp_err_t h_state(httpd_req_t *req)
 {
+    /* Лёгкий срез: пока ползунок в руке, полный статус не нужен. */
+    char query[32];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char val[8];
+        if (httpd_query_key_value(query, "light", val, sizeof(val)) == ESP_OK &&
+            val[0] == '1') {
+            return h_state_light(req);
+        }
+    }
     char buf[1280];   /* sys-метрики OSD + wifi-детали */
     if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
