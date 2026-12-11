@@ -23,6 +23,7 @@ typedef struct {
     int8_t  rssi;
     uint8_t channel;
     uint8_t authmode;
+    uint8_t bssid[6];
 } omnia_wifi_scan_raw_t;
 
 typedef struct {
@@ -31,6 +32,7 @@ typedef struct {
     uint8_t channel;
     uint8_t authmode;
     uint8_t secure;
+    uint8_t bssid[6];
 } omnia_wifi_scan_ap_t;
 
 /**

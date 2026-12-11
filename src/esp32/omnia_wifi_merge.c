@@ -35,6 +35,7 @@ uint8_t omnia_wifi_scan_merge(const omnia_wifi_scan_raw_t *raw, uint16_t raw_cou
                     out[k].channel  = raw[i].channel;
                     out[k].authmode = raw[i].authmode;
                     out[k].secure   = (raw[i].authmode != 0U) ? 1U : 0U;
+                    memcpy(out[k].bssid, raw[i].bssid, sizeof(out[k].bssid));
                 }
                 break;
             }
@@ -50,6 +51,7 @@ uint8_t omnia_wifi_scan_merge(const omnia_wifi_scan_raw_t *raw, uint16_t raw_cou
         a->channel  = raw[i].channel;
         a->authmode = raw[i].authmode;
         a->secure   = (raw[i].authmode != 0U) ? 1U : 0U;
+        memcpy(a->bssid, raw[i].bssid, sizeof(a->bssid));
         n++;
     }
 

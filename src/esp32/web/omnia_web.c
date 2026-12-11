@@ -39,6 +39,7 @@
 #include "omnia_mdns.h"
 #include "omnia_wifi.h"
 #include "omnia_ws.h"
+#include "omnia_radio.h"
 
 static const char *TAG = "omnia_web";
 
@@ -754,16 +755,19 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
     for (uint8_t i = 0; i < n; ++i) {
         char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
         json_escape(aps[i].ssid, ssid, sizeof(ssid));
-        /* Текущая сеть помечается в списке: она всегда есть в кэше с живым RSSI,
-         * даже если сам скан её не увидел. */
+        /* Текущая сеть помечается в списке; когда скан её пропустил, она добавлена в кэш. */
         const bool current = st.sta_connected && strcmp(aps[i].ssid, st.sta_ssid) == 0;
+        char bssid[18];
+        snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 aps[i].bssid[0], aps[i].bssid[1], aps[i].bssid[2],
+                 aps[i].bssid[3], aps[i].bssid[4], aps[i].bssid[5]);
         const int w = snprintf(buf + o, sizeof(buf) - (size_t)o,
                                "%s{\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,"
-                               "\"secure\":%s,\"auth\":\"%s\",\"current\":%s}",
+                               "\"secure\":%s,\"auth\":\"%s\",\"bssid\":\"%s\",\"current\":%s}",
                                i ? "," : "", ssid, (int)aps[i].rssi,
                                (unsigned)aps[i].channel,
                                aps[i].secure ? "true" : "false",
-                               omnia_wifi_auth_name(aps[i].authmode),
+                               omnia_wifi_auth_name(aps[i].authmode), bssid,
                                current ? "true" : "false");
         if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) {
             break;
@@ -774,6 +778,23 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
         o += snprintf(buf + o, sizeof(buf) - (size_t)o, "]}");
     }
     return send_json(req, 200, buf);
+}
+
+static bool parse_bssid(const char *text, uint8_t out[6])
+{
+    if (!text || strlen(text) != 17U) return false;
+    for (size_t i = 0; i < 6U; ++i) {
+        const size_t p = i * 3U;
+        const int hi = (text[p] >= '0' && text[p] <= '9') ? text[p] - '0' :
+                       (text[p] >= 'a' && text[p] <= 'f') ? text[p] - 'a' + 10 :
+                       (text[p] >= 'A' && text[p] <= 'F') ? text[p] - 'A' + 10 : -1;
+        const int lo = (text[p + 1U] >= '0' && text[p + 1U] <= '9') ? text[p + 1U] - '0' :
+                       (text[p + 1U] >= 'a' && text[p + 1U] <= 'f') ? text[p + 1U] - 'a' + 10 :
+                       (text[p + 1U] >= 'A' && text[p + 1U] <= 'F') ? text[p + 1U] - 'A' + 10 : -1;
+        if (hi < 0 || lo < 0 || (i < 5U && text[p + 2U] != ':')) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
 }
 
 static esp_err_t h_wifi_set(httpd_req_t *req)
@@ -791,6 +812,7 @@ static esp_err_t h_wifi_set(httpd_req_t *req)
 
     char ssid[OMNIA_WIFI_SSID_MAX + 1];
     char pass[OMNIA_WIFI_PASS_MAX + 1];
+    char bssid_text[18];
     if (omnia_web_json_string(body, (size_t)n, "ssid", ssid, sizeof(ssid))) {
         strncpy(cfg.sta_ssid, ssid, sizeof(cfg.sta_ssid) - 1U);
         cfg.sta_ssid[sizeof(cfg.sta_ssid) - 1U] = '\0';
@@ -799,6 +821,16 @@ static esp_err_t h_wifi_set(httpd_req_t *req)
             cfg.sta_pass[sizeof(cfg.sta_pass) - 1U] = '\0';
         }
         cfg.mode = strlen(cfg.sta_ssid) > 0 ? OMNIA_WIFI_MODE_STA : OMNIA_WIFI_MODE_AP;
+        if (omnia_web_json_string(body, (size_t)n, "bssid", bssid_text, sizeof(bssid_text)) &&
+            bssid_text[0] != '\0') {
+            if (!parse_bssid(bssid_text, cfg.sta_bssid)) {
+                return send_err(req, OMNIA_WEB_ERR_RANGE);
+            }
+            cfg.sta_bssid_set = true;
+        } else {
+            cfg.sta_bssid_set = false;
+            memset(cfg.sta_bssid, 0, sizeof(cfg.sta_bssid));
+        }
     }
     bool ap_always = false;
     if (omnia_web_json_bool(body, (size_t)n, "ap_always", &ap_always)) {
@@ -808,6 +840,74 @@ static esp_err_t h_wifi_set(httpd_req_t *req)
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
     return send_json(req, 200, "{\"ok\":true}");
+}
+
+static const char *radio_state_name(omnia_radio_state_t state)
+{
+    switch (state) {
+    case OMNIA_RADIO_CONNECTING: return "connecting";
+    case OMNIA_RADIO_PLAYING: return "playing";
+    case OMNIA_RADIO_PAUSED: return "paused";
+    case OMNIA_RADIO_ERROR: return "error";
+    case OMNIA_RADIO_STOPPED:
+    default: return "stopped";
+    }
+}
+
+static esp_err_t h_radio_get(httpd_req_t *req)
+{
+    omnia_radio_status_t st;
+    omnia_radio_get_status(&st);
+    char station[192], title[320], error[192], url[768];
+    json_escape(st.station, station, sizeof(station));
+    json_escape(st.title, title, sizeof(title));
+    json_escape(st.error, error, sizeof(error));
+    json_escape(st.url, url, sizeof(url));
+    char custom_url[384], custom_name[96], custom_url_json[768], custom_name_json[192];
+    omnia_radio_get_custom(custom_url, sizeof(custom_url), custom_name, sizeof(custom_name));
+    json_escape(custom_url, custom_url_json, sizeof(custom_url_json));
+    json_escape(custom_name, custom_name_json, sizeof(custom_name_json));
+    char body[2800];
+    const int n = snprintf(body, sizeof(body),
+        "{\"ok\":true,\"state\":\"%s\",\"station\":\"%s\","
+        "\"title\":\"%s\",\"error\":\"%s\",\"url\":\"%s\","
+        "\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
+        radio_state_name(st.state), station, title, error, url, custom_url_json, custom_name_json);
+    return n > 0 && (size_t)n < sizeof(body) ? send_json(req, 200, body)
+                                             : send_err(req, OMNIA_WEB_ERR_AT32);
+}
+
+static esp_err_t h_radio_post(httpd_req_t *req)
+{
+    if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    if (n < 0 || !omnia_web_json_valid(body, (size_t)n)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    char action[16] = {0};
+    (void)omnia_web_json_string(body, (size_t)n, "action", action, sizeof(action));
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (strcmp(action, "play") == 0) {
+        char url[384], station[96];
+        bool save = false;
+        if (!omnia_web_json_string(body, (size_t)n, "url", url, sizeof(url)))
+            return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+        if (!omnia_web_json_string(body, (size_t)n, "station", station, sizeof(station)))
+            snprintf(station, sizeof(station), "Internet Radio");
+        (void)omnia_web_json_bool(body, (size_t)n, "save", &save);
+        if (save && omnia_radio_save_custom(url, station) != ESP_OK)
+            return send_err(req, OMNIA_WEB_ERR_AT32);
+        err = omnia_radio_play(url, station);
+    } else if (strcmp(action, "pause") == 0) {
+        err = omnia_radio_set_paused(true);
+    } else if (strcmp(action, "resume") == 0) {
+        err = omnia_radio_set_paused(false);
+    } else if (strcmp(action, "stop") == 0) {
+        omnia_radio_stop();
+        err = ESP_OK;
+    }
+    if (err != ESP_OK) return send_err(req, err == ESP_ERR_INVALID_ARG ? OMNIA_WEB_ERR_RANGE
+                                                                       : OMNIA_WEB_ERR_AT32);
+    return send_json(req, 202, "{\"ok\":true}");
 }
 
 static esp_err_t h_wifi_forget(httpd_req_t *req)
@@ -832,7 +932,8 @@ esp_err_t omnia_web_start(void)
     config.server_port      = 80;
     config.lru_purge_enable = true;   /* один телефон + ноутбук: старые сокеты чистим */
     config.stack_size       = 8192;   /* JSON + TLS-free, но с запасом на snprintf */
-    config.max_open_sockets  = 4;
+    /* Browser tab + phone + keep-alive/scan requests must not evict one another. */
+    config.max_open_sockets  = 14;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
     config.uri_match_fn     = httpd_uri_match_wildcard;
@@ -880,6 +981,8 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/fs",       .method = HTTP_POST, .handler = h_fs,         .user_ctx = NULL },
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
+        { .uri = "/api/radio",    .method = HTTP_GET,  .handler = h_radio_get, .user_ctx = NULL },
+        { .uri = "/api/radio",    .method = HTTP_POST, .handler = h_radio_post,.user_ctx = NULL },
         { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
 #ifdef CONFIG_HTTPD_WS_SUPPORT
         /* WebSocket состояния: handshake делает httpd, Origin проверяет

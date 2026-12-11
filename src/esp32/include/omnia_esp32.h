@@ -83,11 +83,12 @@ void      omnia_at32_get_latest_bt_meta(omnia_bt_meta_evt_t *out_meta);
 
 /* ── Ведомый аудио-движок I2S Slave TX на Core 1 (32-bit Phillips Stereo) ─── */
 esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_hz);
-/* Смена Fs без пересоздания канала: сброс фазы тона + 100 мс нулей в I2S,
+/* Смена Fs без пересоздания канала: очистка PCM-ring и 100 мс нулей в I2S,
  * пока AT32 перестраивает свою I2S2. */
 esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz);
 void      omnia_audio_set_test_generator(bool enable, float freq_hz, float level_dbfs);
 size_t    omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames);
+void      omnia_audio_pcm_clear(void);
 
 /* ── Адресная подсветка 12x WS2812 и кардиоритм Standby «lub-dub» (RMT TX) ── */
 typedef enum {

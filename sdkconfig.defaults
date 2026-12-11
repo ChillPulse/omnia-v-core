@@ -41,4 +41,5 @@ CONFIG_HTTPD_MAX_URI_LEN=256
 # WebSocket состояния (httpd_ws_*): мгновенный пуш вместо HTTP-поллинга.
 # Отключать нельзя: маршрут /ws живёт под CONFIG_HTTPD_WS_SUPPORT.
 CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

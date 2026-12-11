@@ -232,6 +232,39 @@ class ProjectContract(unittest.TestCase):
         for u in ('/api/state', '/api/wifi', '/api/wifi/scan'):
             self.assertIn(u, gets, f'{u} должен быть HTTP_GET')
 
+
+    def test_radio_mvp_has_stream_pipeline_and_browser_controls(self):
+        """Network Radio uses PSRAM MP3 buffering, HTTP APIs and browser-side discovery."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        for token in ('esp_http_client_perform', 'icy-metaint', 'StreamTitle=',
+                      'MP3', 'OMNIA_CMD_SET_FS', 'omnia_audio_pcm_write',
+                      'pools->compressed_ring', 'extract_playlist_url'):
+            self.assertIn(token, radio)
+        self.assertIn('"/api/radio"', web)
+        self.assertIn('esp32/web/omnia_radio.c', cmake)
+        self.assertIn('esp_http_client', cmake)
+        self.assertIn('https://all.api.radio-browser.info/json/stations/search', ui)
+        self.assertIn('radioControl("pause")', ui)
+        self.assertIn('radioControl("resume")', ui)
+        self.assertIn('radioControl("stop")', ui)
+        self.assertGreaterEqual(ui.count('url:"https://'), 6)
+
+    def test_http_sockets_and_bssid_lock(self):
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('config.max_open_sockets  = 14;', web)
+        self.assertIn('config.recv_wait_timeout = 5;', web)
+        self.assertIn('config.send_wait_timeout = 5;', web)
+        self.assertIn('config.lru_purge_enable = true;', web)
+        self.assertIn('sta.sta.bssid_set = g_cfg.sta_bssid_set;', wifi)
+        self.assertIn('memcpy(sta.sta.bssid, g_cfg.sta_bssid', wifi)
+        self.assertIn('wifiSelectedBssid = n.bssid || "";', ui)
+        self.assertIn('bssid:bssid', ui)
+
     def test_mdns_and_ap_hold_present(self):
         """mDNS omnia.local и задержка гашения AP настроены явно."""
         wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
@@ -454,9 +487,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('render();', mute_fn)          # реакция на тап — до сети
         self.assertNotIn('audioCommandTail', mute_fn)
         self.assertNotIn('send("/api/mute"', ui)
-        # Обе кнопки (MUTE и транспорт) используют один путь.
+        # В радио-транспорте отдельный Play/Pause управляет сетью; MUTE остаётся отдельным.
         self.assertIn('$("muteBtn").onclick = () => toggleMute(true);', ui)
-        self.assertIn('$("pPlay").onclick = () => toggleMute(true);', ui)
+        self.assertIn('$("pStop").onclick = () => radioControl("stop");', ui)
+        self.assertIn('$("pPlay").onclick = () => {', ui)
+        self.assertIn('radioControl("pause")', ui)
+        self.assertIn('radioControl("resume")', ui)
 
     def test_tone_has_no_transient_start_stop_states(self):
         """Кнопка активна сразу: промежуточных состояний start/stop больше нет."""
@@ -670,10 +706,10 @@ class ProjectContract(unittest.TestCase):
         # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
         for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
             self.assertIn(badge, player)
-        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
+        # Fs — инженерная ручная настройка в сервисном меню, не в DSP Studio.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
-        self.assertIn('data-fs="44100"', dsp)
-        self.assertIn('data-fs="48000"', dsp)
+        self.assertNotIn('data-fs="44100"', dsp)
+        self.assertNotIn('data-fs="48000"', dsp)
         for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
                       'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
                       'Limiter'):
@@ -709,7 +745,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('class="i-pause"', player)
         self.assertIn('class="i-play"', player)
         self.assertIn('.transport button.is-muted .i-play{display:block}', ui)
-        self.assertIn('$("pPlay").classList.toggle("is-muted", muted);', ui)
+        self.assertIn('$("pPlay").classList.toggle("is-muted", showPlay);', ui)
 
     def test_live_osd_is_draggable_and_remembers_position(self):
         """Плашка OSD таскается мышью и пальцем, позиция — в localStorage."""
@@ -950,10 +986,10 @@ class ProjectContract(unittest.TestCase):
         # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
         for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
             self.assertIn(badge, player)
-        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
+        # Fs — инженерная ручная настройка в сервисном меню, не в DSP Studio.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
-        self.assertIn('data-fs="44100"', dsp)
-        self.assertIn('data-fs="48000"', dsp)
+        self.assertNotIn('data-fs="44100"', dsp)
+        self.assertNotIn('data-fs="48000"', dsp)
         for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
                       'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
                       'Limiter'):

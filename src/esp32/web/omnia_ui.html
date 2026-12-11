@@ -74,8 +74,9 @@
   .sw input:checked+span{background:rgba(76,194,255,.22);border-color:var(--acc)}
   .sw input:checked+span::after{background:var(--acc);transform:translateX(22px)}
   .sw input:disabled+span{opacity:.45}
-  input[type=text],input[type=password]{width:100%;font:inherit;font-size:16px;padding:12px;
+  input[type=text],input[type=password],input[type=search],input[type=url]{width:100%;font:inherit;font-size:16px;padding:12px;
     border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--txt)}
+  #radioSearch{min-width:0;flex:1}
   #bl::-webkit-slider-thumb{background:var(--warn);box-shadow:0 2px 8px rgba(255,180,84,.45)}
   #bl::-moz-range-thumb{background:var(--warn)}
   #toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translate(-50%,80px);
@@ -252,6 +253,10 @@
     #osd{width:158px;font-size:10px;right:10px}
     #osd .kv{font-size:10px}
   }
+  #toTop{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:10;
+    width:44px;height:44px;padding:0;border-radius:50%;font-size:22px;line-height:1;
+    color:var(--txt);background:rgba(30,39,47,.92);border-color:var(--acc);
+    box-shadow:0 4px 16px rgba(0,0,0,.35);touch-action:manipulation}
 </style>
 </head>
 <body>
@@ -309,11 +314,13 @@
       <button id="pNext" aria-label="Следующий" title="Следующий">
         <svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l9 6-9 6z"/></svg>
       </button>
+      <button id="pStop" aria-label="Стоп" title="Стоп радио">
+        <svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>
+      </button>
     </div>
     <div class="bar"><i id="pBar"></i></div>
     <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
-    <div class="note" id="pNote">Управление плеером появится вместе с модулем стримера;
-      сейчас кнопки управляют трактом (пауза = MUTE с мягкой рампой).</div>
+    <div class="note" id="pNote">Интернет-радио: Play/Pause/Stop · DSP MUTE управляется отдельной кнопкой ниже.</div>
   </div>
 
   <section class="card">
@@ -332,8 +339,21 @@
       <div class="station"><b>Аудиовход ESP32-S3 (I2S)</b><span class="badge" id="stFs">—</span></div>
       <div class="station"><b>Bit-perfect</b><span class="badge" id="stBp">—</span></div>
     </div>
-    <div class="note">Заготовка под будущий стример: список станций и очередь треков
-      приедут вместе с декодером, верстка и состояние уже готовы.</div>
+    <div class="lbl" style="margin-top:14px">Интернет-радио · MP3</div>
+    <div class="btns" id="radioPresets"></div>
+    <div class="row" style="margin-top:10px">
+      <input id="radioSearch" type="search" placeholder="Поиск станции по каталогу" autocomplete="off">
+      <button id="radioSearchBtn">Найти</button>
+    </div>
+    <div id="radioResults" class="netlist"></div>
+    <div class="lbl" style="margin-top:14px">Своя станция</div>
+    <input id="radioName" type="text" placeholder="Название станции" autocomplete="off">
+    <input id="radioUrl" type="url" placeholder="https://… или http://…" autocomplete="url" style="margin-top:8px">
+    <div class="btns" style="margin-top:8px">
+      <button id="radioSavePlay">Сохранить и играть</button>
+      <button id="radioPlayUrl">Играть URL</button>
+    </div>
+    <div class="note" id="radioNote">MP3 HTTP/HTTPS, M3U/PLS и ICY. Каталог Radio Browser ищется браузером; прямое подключение зависит от доступности внешней сети.</div>
   </section>
 
   <section class="card">
@@ -353,13 +373,6 @@
 <section class="screen" id="screen-dsp">
   <section class="card">
     <div class="dsp-head"><span>DSP Studio</span><span class="badge">§4 тракт</span></div>
-    <div class="lbl" style="margin-top:12px">Частота дискретизации</div>
-    <div class="btns">
-      <button data-fs="44100">44.1 кГц</button>
-      <button data-fs="48000">48 кГц</button>
-    </div>
-    <div class="note" id="fsNote">Смена Fs перестраивает тактовый мастер; тракт на время
-      перестройки глушится.</div>
   </section>
 
   <section class="card dsp-card">
@@ -525,6 +538,15 @@
   </section>
 
   <section class="card">
+    <div class="lbl">Частота дискретизации</div>
+    <div class="btns">
+      <button data-fs="44100">44.1 кГц</button>
+      <button data-fs="48000">48 кГц</button>
+    </div>
+    <div class="note" id="fsNote">Смена Fs перестраивает тактовый мастер; тракт на время перестройки глушится.</div>
+  </section>
+
+  <section class="card">
     <div class="lbl">Тестовые генераторы</div>
     <div class="note" style="margin:0 0 10px">Только стенд без усилителя. Тон 1 кГц, −12 dBFS, автостоп по таймауту.</div>
 
@@ -608,6 +630,7 @@
   <div class="kv"><span>Uptime</span><b id="o7">—</b></div>
 </aside>
 
+<button id="toTop" type="button" aria-label="Наверх" title="Наверх">↑</button>
 <div id="toast"></div>
 
 <script>
@@ -625,6 +648,8 @@ let volDragging = false, volPending = null, volAckPending = false, volAckReceive
  * НЕ двигает бегунок — иначе он отпрыгивает назад. */
 let blDragging = false, blPending = null;
 let scanBusy = false, scanQuietUntil = 0;
+let wifiSelectedSsid = "", wifiSelectedBssid = "";
+let radioData = null, radioLastSelection = null;
 const SCAN_QUIET_MS = 3000;
 let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
 
@@ -703,6 +728,7 @@ document.querySelectorAll("#nav button").forEach(b => {
 });
 $("toService").onclick = () => showScreen("service");
 $("backFromService").onclick = () => showScreen("settings");
+$("toTop").onclick = () => window.scrollTo({top:0, behavior:"smooth"});
 window.addEventListener("hashchange", () => {
   const name = location.hash.replace("#", "");
   if (name && name !== currentScreen) showScreen(name, false);
@@ -951,21 +977,29 @@ function renderPlayer(){
     ? muteDesired : !!st.muted;
   const srcName = {esp32:"Network", usb:"USB-DAC", bt:"Bluetooth",
                    sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
-  $("pTrack").textContent = muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток");
-  $("pArtist").textContent = "источник: " + srcName +
-    (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
-  /* Полоса — не фейковый прогресс, а «уровень тракта»: при MUTE пусто. */
-  $("pBar").style.width = muted ? "0%" : "100%";
-  $("pPos").textContent = muted ? "—:—" : "LIVE";
-  $("pDur").textContent = muted ? "MUTE" : "LIVE";
+  const radioPlaying = radioData && radioData.state !== "stopped";
+  const radioPaused = radioData && radioData.state === "paused";
+  $("pTrack").textContent = radioPlaying
+    ? (radioData.title || radioData.station || "Подключаемся к станции…")
+    : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"));
+  $("pArtist").textContent = radioPlaying
+    ? (radioData.station || "Интернет-радио") + " · " + radioData.state
+    : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
+  if (radioData && radioData.state === "error") $("pArtist").textContent = radioData.error || "Ошибка радиопотока";
+  /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */
+  $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!radioPlaying && !muted) ? "100%" : "0%";
+  $("pPos").textContent = radioPlaying ? "LIVE" : (muted ? "—:—" : "LIVE");
+  $("pDur").textContent = radioPlaying ? (radioPaused ? "ПАУЗА" : "LIVE") : (muted ? "MUTE" : "LIVE");
   /* Центральная кнопка: MUTE — значит звук стоит, показываем «плей» (можно
    * снять), звук идёт — показываем «пауза». */
-  $("pPlay").classList.toggle("is-muted", muted);
-  $("pPlay").setAttribute("aria-label", muted ? "Играть" : "Пауза");
-  $("pPlay").title = muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)";
+  const showPlay = radioPlaying ? radioPaused : muted;
+  $("pPlay").classList.toggle("is-muted", showPlay);
+  $("pPlay").setAttribute("aria-label", showPlay ? "Играть" : "Пауза");
+  $("pPlay").title = radioPlaying ? (radioPaused ? "Продолжить радио" : "Пауза радио")
+                                  : (muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)");
+  $("pCodec").textContent = radioPlaying ? "MP3 → PCM" : "PCM 24-bit";
   /* Честная цепочка сигнала (§8.5): что реально происходит с потоком сейчас. */
   $("pFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
-  $("pCodec").textContent = "PCM 24-bit";
   $("pChain").textContent = st.bit_perfect
     ? "BIT-PERFECT DIRECT"
     : "PCM → DSP → 24-bit";
@@ -974,6 +1008,84 @@ function renderPlayer(){
   $("stFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
   $("stBp").textContent = st.bit_perfect ? "вкл" : "выкл";
 }
+
+/* ---------- Web-радио: UI получает каталог напрямую из браузера ---------- */
+const RADIO_PRESETS = [
+  {name:"Radio Paradise", url:"https://stream.radioparadise.com/mp3-128"},
+  {name:"SomaFM · Groove Salad", url:"https://ice2.somafm.com/groovesalad-128-mp3"},
+  {name:"SomaFM · Drone Zone", url:"https://ice2.somafm.com/dronezone-128-mp3"},
+  {name:"SomaFM · Secret Agent", url:"https://ice2.somafm.com/secretagent-128-mp3"},
+  {name:"SomaFM · DEF CON", url:"https://ice1.somafm.com/defcon-128-mp3"},
+  {name:"FIP · Radio France", url:"https://icecast.radiofrance.fr/fip-midfi.mp3"}
+];
+function radioRenderPresets(){
+  const box = $("radioPresets");
+  for (const station of RADIO_PRESETS){
+    const b = document.createElement("button");
+    b.textContent = station.name;
+    b.onclick = () => radioPlay(station.url, station.name, false);
+    box.appendChild(b);
+  }
+}
+async function radioPlay(url, name, save){
+  if (!/^https?:\/\//i.test(url)){ toast("Нужен URL HTTP или HTTPS", "bad"); return; }
+  radioLastSelection = {url, name};
+  radioData = {state:"connecting", station:name, title:"", url:url};
+  render();
+  try {
+    await api("/api/radio", {action:"play", url:url, station:name, save:!!save});
+    $("radioNote").textContent = "Подключаемся: " + name;
+    await radioRefresh();
+  } catch(e){ $("radioNote").textContent = e.message; toast(e.message, "bad"); }
+}
+async function radioControl(action){
+  try { await api("/api/radio", {action:action}); await radioRefresh(); }
+  catch(e){ toast(e.message, "bad"); }
+}
+async function radioRefresh(){
+  try {
+    radioData = await api("/api/radio");
+    if (radioData.custom_url && !$('radioUrl').value){
+      $('radioUrl').value = radioData.custom_url;
+      $('radioName').value = radioData.custom_name || "Моя станция";
+    }
+    if (radioData.error) $('radioNote').textContent = radioData.error;
+    render();
+  } catch(e){ /* отдельный запрос статуса не влияет на управление DSP */ }
+}
+async function radioSearch(){
+  const query = $("radioSearch").value.trim();
+  if (!query){ toast("Введите название станции", "bad"); return; }
+  const box = $("radioResults");
+  box.textContent = "Ищем станции…";
+  try {
+    const url = "https://all.api.radio-browser.info/json/stations/search?name=" +
+      encodeURIComponent(query) + "&limit=12&hidebroken=true&order=clickcount&reverse=true";
+    const response = await fetch(url, {headers:{"Accept":"application/json"}});
+    if (!response.ok) throw new Error("Radio Browser HTTP " + response.status);
+    const stations = await response.json();
+    box.innerHTML = "";
+    if (!Array.isArray(stations) || !stations.length){ box.textContent = "Ничего не найдено."; return; }
+    for (const station of stations){
+      const b = document.createElement("button");
+      b.className = "net";
+      const title = document.createElement("b");
+      title.textContent = station.name || station.url_resolved || "Станция";
+      const details = document.createElement("small");
+      details.textContent = [station.codec, station.bitrate ? station.bitrate + " kbps" : "", station.country]
+        .filter(Boolean).join(" · ");
+      b.append(title, details);
+      b.onclick = () => radioPlay(station.url_resolved || station.url, station.name || "Radio Browser", false);
+      box.appendChild(b);
+    }
+  } catch(e){ box.textContent = "Каталог недоступен из браузера: " + e.message; }
+}
+$("radioSearchBtn").onclick = radioSearch;
+$("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radioSearch(); });
+$("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);
+$("radioSavePlay").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Моя станция", true);
+radioRenderPresets();
+setInterval(radioRefresh, 2000);
 
 /* ---------- экран «DSP» ---------- */
 function renderDsp(){
@@ -1357,11 +1469,22 @@ function toggleMute(hard){
 
 $("muteBtn").onclick = () => toggleMute(true);
 
-/* Плеер: пока это транспорт стенда — пауза это MUTE с мягкой рампой,
- * переключение треков меняет источник. API остаются прежними. */
-$("pPlay").onclick = () => toggleMute(true);
-$("pPrev").onclick = () => send("/api/source", {src:"esp32"});
-$("pNext").onclick = () => send("/api/source", {src:"tone"});
+/* Центральный transport управляет Web-радио; отдельная кнопка MUTE по-прежнему
+ * управляет аналоговым трактом AT32 и не останавливает сетевой декодер. */
+$("pPlay").onclick = () => {
+  if (radioData && radioData.state === "playing") radioControl("pause");
+  else if (radioData && radioData.state === "paused") radioControl("resume");
+  else if (radioLastSelection) radioPlay(radioLastSelection.url, radioLastSelection.name, false);
+  else toggleMute(true);
+};
+$("pStop").onclick = () => radioControl("stop");
+function radioMove(delta){
+  const current = radioLastSelection ? RADIO_PRESETS.findIndex(s => s.url === radioLastSelection.url) : -1;
+  const next = (current + delta + RADIO_PRESETS.length) % RADIO_PRESETS.length;
+  radioPlay(RADIO_PRESETS[next].url, RADIO_PRESETS[next].name, false);
+}
+$("pPrev").onclick = () => radioMove(-1);
+$("pNext").onclick = () => radioMove(1);
 
 document.querySelectorAll("button[data-fs]").forEach(b => {
   b.onclick = () => {
@@ -1567,6 +1690,8 @@ function renderNets(r){
     b.appendChild(name); b.appendChild(sig);
     b.onclick = () => {
       $("ssid").value = n.ssid;
+      wifiSelectedSsid = n.ssid;
+      wifiSelectedBssid = n.bssid || "";
       $("netList").innerHTML = "";
       /* Если сеть открытая — пароль не нужен, и поле не должно мешать. */
       $("pass").placeholder = n.secure ? "Пароль" : "Открытая сеть — пароль не нужен";
@@ -1600,11 +1725,21 @@ $("scanBtn").onclick = async () => {
   }
 };
 
+$("ssid").addEventListener("input", () => {
+  if ($("ssid").value.trim() !== wifiSelectedSsid) {
+    wifiSelectedSsid = "";
+    wifiSelectedBssid = "";
+  }
+});
+
 $("wifiSave").onclick = async () => {
   const ssid = $("ssid").value.trim();
   if (!ssid){ toast("Введите имя сети", "bad"); return; }
   try {
-    const r = await api("/api/wifi", {ssid:ssid, pass:$("pass").value});
+    /* Команды всегда идут по HTTP; WS — только канал состояния и никогда не
+     * должен задерживать нажатия, даже если его readyState завис в CLOSING. */
+    const bssid = (ssid === wifiSelectedSsid) ? wifiSelectedBssid : "";
+    const r = await api("/api/wifi", {ssid:ssid, pass:$("pass").value, bssid:bssid});
     /* 200 приходит до переключения режима (иначе сокет рвётся и ответ не доходит),
      * поэтому «подключение…» — нормальное состояние сразу после сохранения. */
     if (r && r.ok) toast("Настройки сохранены, подключаемся…", "good");
