@@ -65,6 +65,7 @@ typedef struct {
     /* Скан сетей: результат последнего завершённого скана. */
     uint8_t  scan_busy;
     uint8_t  scan_timed_out;         /* driver failed to deliver SCAN_DONE in time */
+    uint8_t  scan_status;            /* status из WIFI_EVENT_SCAN_DONE (0 = OK) */
     uint8_t  scan_count;
     uint16_t scan_age_s;            /* сколько секунд результату (0 = только что) */
     char     ip[16];                /* текущий адрес */
@@ -101,7 +102,10 @@ void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap);
  * omnia_wifi_scan_request() только взводит заявку и возвращается сразу: сам
  * esp_wifi_scan_start() (block=false) вызывает фоновая задача через 150 мс,
  * когда HTTP-ответ уже ушёл. Результат забирает обработчик WIFI_EVENT_SCAN_DONE.
- * Возвращает ESP_OK | ESP_ERR_INVALID_STATE (скан уже идёт или заявка принята). */
+ * Возвращает ESP_OK | ESP_ERR_INVALID_STATE (скан уже идёт или заявка принята).
+ * Внутри: активный скан (min 40 / max 120 мс на канал), при пустом результате —
+ * один пассивный повтор; последний удачный список кэшируется в RAM и всегда
+ * содержит текущую подключённую сеть с живым RSSI. */
 esp_err_t omnia_wifi_scan_request(void);
 /* Название защиты по wifi_auth_mode_t: "open", "wpa2", "wpa2/wpa3", … */
 const char *omnia_wifi_auth_name(uint8_t authmode);

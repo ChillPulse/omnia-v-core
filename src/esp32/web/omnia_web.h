@@ -30,6 +30,13 @@ esp_err_t omnia_web_start(void);
 /* Остановить сервер (для сценария «переключение Wi-Fi»). */
 void omnia_web_stop(void);
 
+/* Полный JSON состояния — один и тот же для GET /api/state и для WebSocket. */
+esp_err_t omnia_web_build_state(char *out, size_t cap);
+
+/* Разрешён ли Origin для WebSocket: свой адрес (IP, omnia.local, mDNS-имя)
+ * либо localhost. Чужие origin отбиваются — это CSRF-защита WS-канала. */
+bool omnia_web_origin_allowed(const char *origin);
+
 /* Подмена источника состояния для хостовых тестов; в прошивке — NULL. */
 typedef struct {
     esp_err_t (*status_json)(char *out, size_t cap);

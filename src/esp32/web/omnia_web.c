@@ -32,6 +32,7 @@
 #include "omnia_web_api.h"
 #include "omnia_mdns.h"
 #include "omnia_wifi.h"
+#include "omnia_ws.h"
 
 static const char *TAG = "omnia_web";
 
@@ -106,6 +107,42 @@ static bool check_csrf(httpd_req_t *req)
  *  Сборка состояния
  * ========================================================================== */
 
+/* Хост из заголовка Origin (без схемы, порта и пути). */
+static void origin_host(const char *origin, char *out, size_t cap)
+{
+    out[0] = '\0';
+    if (!origin || !*origin) return;
+    const char *p = strstr(origin, "://");
+    p = p ? p + 3 : origin;
+    size_t o = 0;
+    while (p[o] != '\0' && p[o] != '/' && p[o] != ':' && o + 1U < cap) {
+        out[o] = p[o];
+        ++o;
+    }
+    out[o] = '\0';
+}
+
+/* WS-канал принимаем только со своих адресов: IP устройства, omnia.local
+ * (mDNS) и localhost для отладки с ПК. Чужой origin = чужой сайт в браузере. */
+bool omnia_web_origin_allowed(const char *origin)
+{
+    if (!origin || !*origin) {
+        return false;   /* handshake из браузера всегда несёт Origin */
+    }
+    char host[64];
+    origin_host(origin, host, sizeof(host));
+    if (host[0] == '\0') return false;
+    if (strcmp(host, OMNIA_WIFI_MDNS_HOST) == 0) return true;
+    if (strcmp(host, OMNIA_WIFI_MDNS_HOST ".local") == 0) return true;
+    if (strcmp(host, "localhost") == 0) return true;
+
+    char ip[24];
+    omnia_wifi_get_ip(ip, sizeof(ip));
+    if (ip[0] != '\0' && strcmp(host, ip) == 0) return true;
+    /* В AP-режиме IP интерфейса может быть ещё не готов — адрес AP известен. */
+    return strcmp(host, OMNIA_WIFI_AP_IP) == 0;
+}
+
 /* Экранирование строки для JSON (SSID может содержать кавычки/юникод). */
 static void json_escape(const char *in, char *out, size_t cap)
 {
@@ -137,7 +174,8 @@ static const char *wifi_state_name(omnia_wifi_state_t st)
     }
 }
 
-static esp_err_t build_state_json(char *out, size_t cap)
+/* Общий сборщик JSON состояния: его используют и GET /api/state, и WebSocket. */
+esp_err_t omnia_web_build_state(char *out, size_t cap)
 {
     omnia_at32_status_t st;
     /* Истина — свежий EVT_STATUS AT32. Устаревший статус не выдаём за текущий:
@@ -168,7 +206,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             "\"bit_perfect\":%s,\"vbus\":%s,\"usb_port\":%u,"
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
-            "\"backlight\":%u,"
+            "\"backlight\":%u,\"ws\":%s,"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
@@ -189,6 +227,7 @@ static esp_err_t build_state_json(char *out, size_t cap)
             st.amp_pwr_enabled ? "true" : "false",
             (unsigned)st.amp_mute_mode,
             (unsigned)omnia_lcd_get_backlight(),
+            omnia_ws_has_clients() ? "true" : "false",
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
@@ -226,7 +265,7 @@ static esp_err_t h_index(httpd_req_t *req)
 static esp_err_t h_state(httpd_req_t *req)
 {
     char buf[1024];
-    if (build_state_json(buf, sizeof(buf)) != ESP_OK) {
+    if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
     return send_json(req, 200, buf);
@@ -263,6 +302,8 @@ static esp_err_t post_cmd(httpd_req_t *req, uint8_t cmd,
     if (err != ESP_OK) {
         return send_err(req, omnia_web_err_from_esp(err));
     }
+    /* Кто-то слушает WS — пушим новое состояние сразу, UI не ждёт 1 Гц. */
+    omnia_ws_notify();
     return send_json(req, 200, "{\"ok\":true}");
 }
 
@@ -362,6 +403,7 @@ static esp_err_t h_tone(httpd_req_t *req)
         if (err != ESP_OK) {
             return send_err(req, omnia_web_err_from_esp(err));
         }
+        omnia_ws_notify();
         return send_json(req, 200, "{\"ok\":true}");
     }
 
@@ -386,6 +428,7 @@ static esp_err_t h_tone(httpd_req_t *req)
     if (tone_queue == NULL || xQueueSend(tone_queue, &arg, 0) != pdTRUE) {
         return send_json(req, 409, "{\"ok\":false,\"error\":\"BUSY\"}");
     }
+    omnia_ws_notify();
     return send_json(req, 202, "{\"ok\":true,\"starting\":true}");
 }
 
@@ -405,6 +448,7 @@ static esp_err_t h_mclk(httpd_req_t *req)
     if (err != ESP_OK) {
         return send_err(req, omnia_web_err_from_esp(err));
     }
+    omnia_ws_notify();
     return send_json(req, 200, "{\"ok\":true}");
 }
 
@@ -433,6 +477,7 @@ static esp_err_t h_backlight(httpd_req_t *req)
     if (err != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
+    omnia_ws_notify();
     return send_json(req, 200, "{\"ok\":true,\"applied\":true}");
 }
 
@@ -492,22 +537,27 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
     omnia_wifi_ap_t aps[OMNIA_WIFI_SCAN_MAX];
     const uint8_t n = omnia_wifi_scan_get(aps, OMNIA_WIFI_SCAN_MAX);
 
-    /* 20 сетей * ~64 байта + пролог < 2 КБ: помещается на стек httpd (8 КБ). */
-    static char buf[2048];
-    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"busy\":%s,\"timed_out\":%s,\"age_s\":%u,\"nets\":[",
+    /* 20 сетей * ~90 байт (с пометкой «текущая») + пролог: static, не стек. */
+    static char buf[3072];
+    int o = snprintf(buf, sizeof(buf),
+                     "{\"ok\":true,\"busy\":%s,\"timed_out\":%s,\"status\":%u,\"age_s\":%u,\"nets\":[",
                      st.scan_busy ? "true" : "false",
                      st.scan_timed_out ? "true" : "false",
-                     (unsigned)st.scan_age_s);
+                     (unsigned)st.scan_status, (unsigned)st.scan_age_s);
     for (uint8_t i = 0; i < n; ++i) {
         char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
         json_escape(aps[i].ssid, ssid, sizeof(ssid));
+        /* Текущая сеть помечается в списке: она всегда есть в кэше с живым RSSI,
+         * даже если сам скан её не увидел. */
+        const bool current = st.sta_connected && strcmp(aps[i].ssid, st.sta_ssid) == 0;
         const int w = snprintf(buf + o, sizeof(buf) - (size_t)o,
                                "%s{\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,"
-                               "\"secure\":%s,\"auth\":\"%s\"}",
+                               "\"secure\":%s,\"auth\":\"%s\",\"current\":%s}",
                                i ? "," : "", ssid, (int)aps[i].rssi,
                                (unsigned)aps[i].channel,
                                aps[i].secure ? "true" : "false",
-                               omnia_wifi_auth_name(aps[i].authmode));
+                               omnia_wifi_auth_name(aps[i].authmode),
+                               current ? "true" : "false");
         if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) {
             break;
         }
@@ -624,6 +674,13 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        /* WebSocket состояния: handshake делает httpd, Origin проверяет
+         * omnia_ws_handler(). HTTP-фолбэк /api/state остаётся как был. */
+        { .uri = OMNIA_WS_URI,    .method = HTTP_GET,  .handler = omnia_ws_handler,
+          .user_ctx = NULL, .is_websocket = true, .handle_ws_control_frames = false,
+          .supported_subprotocol = NULL },
+#endif
     };
     const size_t route_count = sizeof(routes) / sizeof(routes[0]);
     size_t registered = 0;
@@ -646,8 +703,11 @@ esp_err_t omnia_web_start(void)
         s_server = NULL;
         return ESP_ERR_INVALID_STATE;
     }
-    ESP_LOGI(TAG, "Web-UI: маршрутов %u, лимит %u",
-             (unsigned)registered, (unsigned)config.max_uri_handlers);
+    ESP_LOGI(TAG, "Web-UI: маршрутов %u, лимит %u", (unsigned)registered,
+             (unsigned)config.max_uri_handlers);
+
+    /* WS-задачам нужен сервер: привязываем сразу после httpd_start(). */
+    omnia_ws_bind(s_server);
 
     /* mDNS: http://omnia.local/ — удобнее, чем запоминать 192.168.x.x.
      * Неудача не критична: по IP всё работает, поэтому только предупреждение. */

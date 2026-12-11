@@ -185,8 +185,19 @@ let state = null;   /* busy расщеплён: см. scanBusy — команд�
 /* Громкость: после жеста значение держится до ACK и EVT_STATUS с той же целью;
  * старый /api/state не должен возвращать бегунок (регресс «откат к −24 дБ»). */
 let volDragging = false, volPending = null, volAckPending = false, volAckReceived = false, volTargetDb = null, volCommandGeneration = 0, volTimer = null;
-let scanBusy = false;   /* только скан: он долгий и его нельзя запускать дважды */
+/* Скан не только блокирует повторный запуск, но и приостанавливает фоновые
+ * запросы UI: во время активного скана радио занято эфиром, и параллельный
+ * HTTP-трафик (опрос /api/state, WebSocket) мешает драйверу завершить проход. */
+let scanBusy = false, scanQuietUntil = 0;
+const SCAN_QUIET_MS = 3000;
 let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
+
+/* WebSocket состояния: мгновенный пуш вместо ежесекундного HTTP-поллинга.
+ * HTTP-фолбэк остаётся рабочим — если WS не поднялся или отвалился, страница
+ * сама возвращается к GET /api/state раз в секунду. */
+let ws = null, wsWanted = true, wsRetryTimer = null, wsConnected = false;
+/* Пауза после неудачного переподключения: не спамим сотней попыток в минуту. */
+const WS_RETRY_MS = 2500;
 
 const $ = id => document.getElementById(id);
 
@@ -245,7 +256,9 @@ function renderSrc(){
 function render(){
   if (!state) return;
   const on = state.online;
+  /* WS-транспорт подписываем, чтобы на стенде было видно, какой канал живёт. */
   $("link").textContent = on ? "AT32 на связи" : "AT32 не отвечает";
+  $("link").title = wsConnected ? "WebSocket" : "HTTP-фолбэк (без WS)";
   $("link").className = on ? "on" : "off";
 
   /* AT32 молчит: управлять нечем, но Wi-Fi остаётся рабочим (сменить сеть
@@ -400,6 +413,7 @@ function renderWifi(){
  * сработала». HTTP-сервер (max_open_sockets=4) и g_tx_mutex в мосте сами
  * сериализуют доступ, поэтому лишний флаг в UI только вредил. */
 function send(path, body){
+  if (scanQuiet()) { toast("Идёт поиск сетей — подождите пару секунд", "bad"); return Promise.resolve(); }
   /* Serialize state-changing audio commands instead of dropping taps or letting
    * several status refreshes race. Every completion path refreshes device state. */
   audioPendingCount++;
@@ -419,17 +433,74 @@ function send(path, body){
   });
 }
 
+/* Тишина на время скана: ни опроса, ни команд из UI. */
+function scanQuiet(){
+  return scanBusy || Date.now() < scanQuietUntil;
+}
+
+/* HTTP-фолбэк: опрос раз в секунду, только если WS не подключён. */
 async function tick(){
-  if (scanBusy) return;
+  if (scanQuiet()) return;
+  if (wsConnected) return;      /* при живом WS поллинг не нужен вообще */
   try {
     state = await api("/api/state");
     render();
   } catch(e){
-    if (scanBusy) return;  // сканирование Wi-Fi временно глушит ответы радио
+    if (scanQuiet()) return;    // сканирование Wi-Fi временно глушит ответы радио
     $("link").textContent = "нет сети";
     $("link").className = "off";
   }
 }
+
+function applyState(s){
+  if (!s || typeof s !== "object") return;
+  state = s;
+  render();
+}
+
+function wsConnect(){
+  if (!wsWanted || ws || !window.WebSocket) return;
+  let sock;
+  try {
+    sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") +
+                         location.host + "/ws");
+  } catch(e){ scheduleWsRetry(); return; }
+
+  sock.onopen = () => {
+    ws = sock;
+    wsConnected = true;
+    render();
+  };
+  sock.onmessage = ev => {
+    if (scanQuiet()) return;    /* во время скана радио занято — не трогаем DOM */
+    try { applyState(JSON.parse(ev.data)); } catch(e){ /* мусорный кадр */ }
+  };
+  sock.onclose = () => {
+    if (ws === sock) ws = null;
+    wsConnected = false;
+    render();
+    scheduleWsRetry();          /* сеть/устройство пропали — вернёмся на HTTP */
+  };
+  sock.onerror = () => { try { sock.close(); } catch(e){} };
+}
+
+function scheduleWsRetry(){
+  if (!wsWanted || wsRetryTimer) return;
+  wsRetryTimer = setTimeout(() => { wsRetryTimer = null; wsConnect(); }, WS_RETRY_MS);
+}
+
+/* Страница ушла в фон/на другой экран — WS закрываем, чтобы не жечь радио;
+ * вернулись — сразу поднимаем и просим свежее состояние. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    wsWanted = false;
+    if (ws) { try { ws.close(); } catch(e){} }
+  } else {
+    wsWanted = true;
+    wsConnect();
+    if (!wsConnected) tick();
+  }
+});
 
 async function confirmVolumeStatus(generation){
   for (let i = 0; i < 5 && generation === volCommandGeneration && volAckPending; i++){
@@ -464,6 +535,7 @@ $("vol").oninput = e => {
   clearTimeout(volTimer);
   volTimer = setTimeout(() => {
     if (volPending === null) return;
+    if (scanQuiet()) { volPending = null; return; }   /* скан: эфир занят */
     const send_val = volPending;
     volTargetDb = send_val;
     volAckPending = true;
@@ -547,21 +619,33 @@ function rssiBars(rssi){
   return "▂___";
 }
 
-async function pollScan(tries){
+async function pollScan(tries, stepMs){
   for (let i = 0; i < tries; i++){
-    await new Promise(r => setTimeout(r, 700));
+    await new Promise(r => setTimeout(r, stepMs || 700));
     let r;
-    try { r = await api("/api/wifi/scan"); } catch(e){ break; }
-    if (r && r.timed_out){
-      $("scanNote").textContent = "Сканирование Wi-Fi не завершилось — повторите попытку.";
+    try { r = await api("/api/wifi/scan", undefined, 8000); } catch(e){ break; }
+    if (r && r.timed_out && !r.busy && !(r.nets || []).length){
+      $("scanNote").textContent = "Сканирование Wi-Fi не завершилось (status " +
+        (r.status || 0) + ") — повторите попытку.";
       $("scanNote").classList.add("warn");
       return;
     }
     if (r && !r.busy){ renderNets(r); return; }
     $("scanNote").textContent = "Сканирую… " + (i + 1);
   }
-  $("scanNote").textContent = "Скан не завершился — попробуйте ещё раз.";
-  $("scanNote").classList.add("warn");
+  /* Скан не уложился в отведённое время: показываем последний удачный кэш,
+   * если он есть, и честно говорим, что обновить не удалось. */
+  let last = null;
+  try { last = await api("/api/wifi/scan", undefined, 8000); } catch(e){}
+  if (last && last.nets && last.nets.length){
+    renderNets(last);
+    $("scanNote").textContent = "Список из кэша (обновить не удалось) — " +
+      last.nets.length + " сетей";
+    $("scanNote").classList.add("warn");
+  } else {
+    $("scanNote").textContent = "Скан не завершился — попробуйте ещё раз.";
+    $("scanNote").classList.add("warn");
+  }
 }
 
 function renderNets(r){
@@ -583,7 +667,14 @@ function renderNets(r){
     lock.className = "lock";
     lock.textContent = n.secure ? "🔒" : "○";
     lock.title = n.auth || "";
-    b.appendChild(lock); b.appendChild(name); b.appendChild(sig);
+    b.appendChild(lock);
+    if (n.current) {
+      const cur = document.createElement("small");
+      cur.textContent = "● текущая";
+      cur.style.color = "var(--ok)";
+      b.appendChild(cur);
+    }
+    b.appendChild(name); b.appendChild(sig);
     b.onclick = () => {
       $("ssid").value = n.ssid;
       $("netList").innerHTML = "";
@@ -601,15 +692,19 @@ function renderNets(r){
 $("scanBtn").onclick = async () => {
   if (scanBusy) return;
   scanBusy = true;                      /* защита от двойного тапа */
+  /* Пока идёт скан, UI молчит: ни /api/state, ни команд, ни WS-кадра. Активный
+   * проход занимает радио целиком, и параллельный трафик мешает SCAN_DONE. */
+  scanQuietUntil = Date.now() + SCAN_QUIET_MS;
   try {
     $("scanNote").classList.remove("warn");
     $("scanNote").textContent = "Сканирую…";
-    await api("/api/wifi/scan?start=1");
-    await pollScan(35);
+    await api("/api/wifi/scan?start=1", undefined, 30000);
+    await pollScan(20, 800);
   } catch(e){
     $("scanNote").textContent = "Не удалось запустить скан: " + e.message;
     $("scanNote").classList.add("warn");
   } finally {
+    scanQuietUntil = 0;
     scanBusy = false;                   /* иначе кнопка сработала бы один раз */
     await tick();                       /* восстановить свежий статус после скана */
   }
@@ -641,8 +736,9 @@ svc.open = localStorage.getItem("omnia.svc") === "1";
 svc.addEventListener("toggle", () => localStorage.setItem("omnia.svc", svc.open ? "1" : "0"));
 
 renderSrc();
+wsConnect();                 /* сначала WS; HTTP-поллинг — только фолбэк */
 tick();
-setInterval(tick, 1000);
+setInterval(tick, 1000);     /* внутри tick сам решает, нужен ли поллинг */
 </script>
 </body>
 </html>

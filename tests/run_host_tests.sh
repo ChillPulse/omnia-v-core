@@ -94,9 +94,10 @@ if [ -d .arena/idfstub ]; then
   gcc -fsyntax-only -O2 -Wall -Wextra -Werror -Wformat=2 -Wformat-truncation=2 \
     -Wstringop-truncation -Wmaybe-uninitialized -std=gnu17 \
     -I.arena/idfstub -Ishared -Isrc/esp32/include -Isrc/esp32/web \
-    src/esp32/web/omnia_wifi.c src/esp32/web/omnia_web.c src/esp32/omnia_mdns.c \
-    src/esp32/omnia_wifi_merge.c src/esp32/at32_bridge.c
-  echo "[OK] omnia_wifi.c / omnia_web.c / omnia_mdns.c компилируются"
+    -DCONFIG_HTTPD_WS_SUPPORT=1 \
+    src/esp32/web/omnia_wifi.c src/esp32/web/omnia_web.c src/esp32/web/omnia_ws.c \
+    src/esp32/omnia_mdns.c src/esp32/omnia_wifi_merge.c src/esp32/at32_bridge.c
+  echo "[OK] omnia_wifi.c / omnia_web.c / omnia_ws.c / omnia_mdns.c компилируются"
 else
   echo "[SKIP] .arena/idfstub отсутствует (локальные заглушки, не в git)"
 fi
