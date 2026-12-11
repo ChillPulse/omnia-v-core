@@ -547,6 +547,42 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('scanQuietUntil', ui)
         self.assertIn('Список из кэша', ui)
 
+    def test_scan_done_handler_stays_off_sys_evt_stack(self):
+        """WIFI_EVENT_SCAN_DONE: разбор списка не в sys_evt (стек ~3 КБ).
+
+        Регресс со стенда: обработчик события сам собирал список с массивом
+        wifi_ap_record_t[20] (~2.6 КБ), и плата уходила в Panic/stack overflow
+        сразу после строки «Скан завершён: status=0».
+        """
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        start = wifi.index('case WIFI_EVENT_SCAN_DONE:')
+        end = wifi.index('case WIFI_EVENT_AP_START:')
+        handler = wifi[start:end]
+        # Комментарий может упоминать прежнюю ошибку — проверяем только код.
+        code = re.sub(r'/\*.*?\*/', '', handler, flags=re.S)
+        self.assertNotIn('scan_collect(', code)
+        self.assertNotIn('esp_wifi_scan_get_ap_records', code)
+        self.assertNotIn('ESP_LOGI', code)
+        self.assertIn('g_scan_done_pending = true;', code)
+        self.assertIn('xSemaphoreGive(g_scan_wake)', code)
+        # Разбор — в задаче скана, у неё стек с запасом.
+        self.assertIn('if (g_scan_done_pending) {', wifi)
+        self.assertIn('scan_collect(status);', wifi)
+        self.assertIn('"wifi_scan", 6144', wifi)
+        # Тяжёлые буферы — статические, а не на стеке задачи.
+        self.assertIn('static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];', wifi)
+        self.assertIn('static omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];', wifi)
+        self.assertIn('static omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];', wifi)
+
+    def test_ssid_copy_is_bounded_and_terminated(self):
+        """SSID ровно 32 байта без нуля не должен читаться за границей."""
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        self.assertIn('static void copy_ssid(char *dst, size_t cap, const uint8_t *src, size_t src_len)', wifi)
+        self.assertIn('if (src_len > cap - 1U) src_len = cap - 1U;', wifi)
+        # длину берём из размера поля структуры драйвера, а не из strnlen
+        self.assertIn('copy_ssid(raw[i].ssid, sizeof(raw[i].ssid), recs[i].ssid, sizeof(recs[i].ssid));', wifi)
+        self.assertIn('copy_ssid(ssid, sizeof(ssid), rec.ssid, sizeof(rec.ssid));', wifi)
+
     def test_service_menu_holds_engineering_controls(self):
         """Флагманский экран — только громкость, MUTE, вход и Fs."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
