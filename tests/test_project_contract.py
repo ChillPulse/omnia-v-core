@@ -342,8 +342,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('OMNIA_TONE_DEFAULT_DBFS  (-12.0f)', tone_h)
         self.assertIn('target_vol_db', protocol)
         self.assertIn('confirmVolumeStatus(generation)', ui)
-        self.assertIn('if (scanBusy) return;', ui)
-        self.assertIn('if (scanBusy) return;  // сканирование Wi-Fi', ui)
+        self.assertIn('function scanQuiet(){', ui)
+        self.assertIn('if (scanQuiet()) return;    // сканирование Wi-Fi', ui)
 
     def test_scan_dedups_repeater_ssid(self):
         """Скан объединяет одинаковые SSID (роутер + репитер), беря сильнейший."""
@@ -488,8 +488,64 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('"{\\"ok\\":true,\\"scanning\\":true}"', handler)
         self.assertIn('WIFI_SCAN_DELAY_MS   150U', wifi)
         self.assertIn('xSemaphoreTake(g_scan_wake', wifi)
-        self.assertIn('api("/api/wifi/scan?start=1")', ui)
-        self.assertIn('await pollScan(35)', ui)
+        self.assertIn('api("/api/wifi/scan?start=1"', ui)
+        self.assertIn('await pollScan(', ui)
+
+
+    def test_websocket_push_with_http_fallback(self):
+        """Состояние идёт по WS из задачи httpd; HTTP-поллинг — только фолбэк."""
+        ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        cfg = (ROOT / 'sdkconfig.defaults').read_text()
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+
+        # WS включён в IDF и собирается компонентом
+        self.assertIn('CONFIG_HTTPD_WS_SUPPORT=y', cfg)
+        self.assertIn('esp32/web/omnia_ws.c', cmake)
+
+        # Отправка только из задачи httpd — UART-поток трогает лишь флаг
+        self.assertIn('httpd_queue_work(s_server, ws_push_work, NULL)', ws)
+        self.assertIn('httpd_ws_send_frame_async', ws)
+        self.assertNotIn('httpd_ws_send_frame_async', (ROOT / 'src/esp32/at32_bridge.c').read_text())
+        self.assertIn('__attribute__((weak)) void omnia_ws_notify(void);',
+                      (ROOT / 'src/esp32/at32_bridge.c').read_text())
+        self.assertIn('on_status_updated();', (ROOT / 'src/esp32/at32_bridge.c').read_text())
+
+        # Origin проверяется, handshake делает сам httpd
+        self.assertIn('omnia_web_origin_allowed', ws)
+        self.assertIn('.is_websocket = true', web)
+        self.assertIn('omnia_ws_bind(s_server)', web)
+        self.assertIn('bool omnia_web_origin_allowed(const char *origin)', web + (ROOT / 'src/esp32/web/omnia_web.h').read_text())
+
+        # UI: WS при живом канале, HTTP-поллинг только как фолбэк
+        self.assertIn('new WebSocket(', ui)
+        self.assertIn('if (wsConnected) return;', ui)
+        self.assertIn('setInterval(tick, 1000);', ui)
+        # один сборщик состояния для HTTP и WS
+        self.assertIn('omnia_web_build_state(buf, sizeof(buf))', web)
+        self.assertIn('omnia_ws_notify();', web)
+        self.assertIn('location.host + "/ws"', ui)
+
+    def test_wifi_scan_is_smart_in_sta_mode(self):
+        """Скан: явные параметры, passive-повтор, кэш, текущая сеть, лог status."""
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        cfg = (ROOT / 'sdkconfig.defaults')
+        self.assertIn('WIFI_SCAN_ACTIVE_MAX_MS   120U', wifi)
+        self.assertIn('WIFI_SCAN_TYPE_PASSIVE', wifi)
+        self.assertIn('WIFI_SCAN_PASSIVE_MS', wifi)
+        self.assertIn('esp_wifi_sta_get_ap_info', wifi)
+        self.assertIn('scan_prepend_current()', wifi)
+        self.assertIn('wifi_event_sta_scan_done_t', wifi)
+        self.assertIn('status=%u', wifi)
+        self.assertIn('точек=%u', wifi)
+        # последний удачный список не затирается неудачей
+        self.assertIn('Пустой результат — не повод терять прежний список', wifi)
+        # UI приостанавливает фоновые запросы на время скана
+        self.assertIn('SCAN_QUIET_MS', ui)
+        self.assertIn('scanQuietUntil', ui)
+        self.assertIn('Список из кэша', ui)
 
     def test_service_menu_holds_engineering_controls(self):
         """Флагманский экран — только громкость, MUTE, вход и Fs."""

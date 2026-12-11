@@ -109,6 +109,17 @@ static esp_err_t nvs_save_amp_ctrl_cfg(const omnia_amp_ctrl_cfg_t *cfg)
     return err;
 }
 
+/* Хук «состояние изменилось» для Web-UI. Слабый символ: at32_bridge не тянет
+ * web-слой, а хост-тесты моста собираются без него. */
+__attribute__((weak)) void omnia_ws_notify(void);
+
+static void on_status_updated(void)
+{
+    if (omnia_ws_notify) {
+        omnia_ws_notify();
+    }
+}
+
 static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *payload)
 {
     const uint8_t flags = OMNIA_GET_FLAGS(hdr->ver_flags);
@@ -141,6 +152,10 @@ static void handle_at32_frame(const omnia_frame_hdr_t *hdr, const uint8_t *paylo
         g_status_mclk_known = mclk_known;
         g_status_rx_us = esp_timer_get_time();
         xSemaphoreGive(g_state_lock);
+
+        /* Свежий статус — повод отправить его в WebSocket. Хук только взводит
+         * флаг: сокеты трогает задача HTTP-сервера, не UART-поток. */
+        on_status_updated();
 
         if (st.usb_vbus_detected != g_prev_vbus) {
             g_prev_vbus = st.usb_vbus_detected;

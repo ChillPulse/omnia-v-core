@@ -183,26 +183,112 @@ void omnia_wifi_reason_text(uint8_t reason, char *out, size_t out_cap)
  *  Скан эфира
  * ========================================================================== */
 
-/* Забирает результат скана. Вызывается из обработчика события (задача Wi-Fi). */
-static void scan_collect(void)
+/* Скан идёт 13 каналов * (40..120 мс). В STA радио занято каналом роутера, и
+ * активный скан с блокировкой дольше 120 мс на канал драйвер рвёт. Поэтому:
+ *  - первый проход — быстрый ACTIVE (max 120 мс), он же самый информативный;
+ *  - если скан не запустился или SCAN_DONE пустой/с ошибкой — один повтор
+ *    WIFI_SCAN_TYPE_PASSIVE (слушаем beacon, ничего не передаём);
+ *  - последний удачный список живёт в RAM и не затирается неудачей. */
+#define WIFI_SCAN_ACTIVE_MIN_MS   40U
+#define WIFI_SCAN_ACTIVE_MAX_MS   120U
+#define WIFI_SCAN_PASSIVE_MS      360U
+
+typedef enum {
+    SCAN_PHASE_ACTIVE = 0,
+    SCAN_PHASE_PASSIVE,
+} scan_phase_t;
+
+static scan_phase_t     g_scan_phase = SCAN_PHASE_ACTIVE;
+static volatile uint8_t g_scan_last_status;   /* scan_done.status для лога/UI */
+static char             g_scan_ssid[OMNIA_WIFI_SSID_MAX + 1];
+
+static void scan_store_ap(uint8_t idx, const char *ssid, int8_t rssi,
+                          uint8_t channel, uint8_t authmode)
 {
+    strncpy(g_scan[idx].ssid, ssid, sizeof(g_scan[idx].ssid) - 1U);
+    g_scan[idx].ssid[sizeof(g_scan[idx].ssid) - 1U] = '\0';
+    g_scan[idx].rssi     = rssi;
+    g_scan[idx].channel  = channel;
+    g_scan[idx].authmode = authmode;
+    g_scan[idx].secure   = (authmode != 0U);
+}
+
+/* Всегда показываем сеть, к которой подключены: её RSSI живой, а в список она
+ * может не попасть (скан в STA пропускает домашний канал). */
+static void scan_prepend_current(void)
+{
+    if (g_status.state != OMNIA_WIFI_STATE_STA_CONNECTED) return;
+    wifi_ap_record_t rec;
+    if (esp_wifi_sta_get_ap_info(&rec) != ESP_OK) return;
+    if (rec.ssid[0] == '\0') return;
+
+    char ssid[OMNIA_WIFI_SSID_MAX + 1];
+    strncpy(ssid, (const char *)rec.ssid, sizeof(ssid) - 1U);
+    ssid[sizeof(ssid) - 1U] = '\0';
+    g_status.rssi = rec.rssi;
+
+    taskENTER_CRITICAL(&g_scan_mux);
+    /* Уже есть в кэше (репитер/роутер) — обновляем живой RSSI на месте. */
+    for (uint8_t i = 0; i < g_scan_n; ++i) {
+        if (strcmp(g_scan[i].ssid, ssid) == 0) {
+            g_scan[i].rssi = rec.rssi;
+            taskEXIT_CRITICAL(&g_scan_mux);
+            return;
+        }
+    }
+    /* Нет — вставляем первым: это сеть, в которой устройство уже живёт. */
+    if (g_scan_n < OMNIA_WIFI_SCAN_MAX) {
+        g_scan_n++;
+    }
+    for (uint8_t i = (uint8_t)(g_scan_n - 1U); i > 0U; --i) {
+        g_scan[i] = g_scan[i - 1U];
+    }
+    scan_store_ap(0U, ssid, rec.rssi, rec.primary, (uint8_t)rec.authmode);
+    taskEXIT_CRITICAL(&g_scan_mux);
+}
+
+/* Забирает результат скана. Вызывается из обработчика события (задача Wi-Fi).
+ * Если активный проход не дал ничего — поднимаем флаг, и та же задача скана
+ * делает пассивный повтор (сообщение в задачу, не второй esp_wifi_* вызов). */
+static void scan_collect(uint8_t status)
+{
+    g_scan_last_status = status;
+
     uint16_t n = 0;
-    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK || n == 0U) {
-        taskENTER_CRITICAL(&g_scan_mux);
-        g_scan_n = 0;
-        taskEXIT_CRITICAL(&g_scan_mux);
-        g_scan_done_tick = xTaskGetTickCount();
-        return;
-    }
-    if (n > OMNIA_WIFI_SCAN_MAX) {
-        n = OMNIA_WIFI_SCAN_MAX;
-    }
+    const esp_err_t num_err = esp_wifi_scan_get_ap_num(&n);   /* n — счётчик драйвера */
+
     /* esp_wifi_scan_get_ap_records() освобождает внутренний буфер драйвера —
      * вызывать обязательно, иначе следующий скан не начнётся. */
     wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
-    uint16_t got = n;
-    if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
-        got = 0;
+    uint16_t got = OMNIA_WIFI_SCAN_MAX;
+    const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&got, recs);
+    if (rec_err != ESP_OK) {
+        got = 0U;
+    }
+
+    ESP_LOGI(TAG, "Скан завершён: status=%u (%s), точек=%u (num=%s, records=%s), "
+                  "тип=%s, SSID STA=%s",
+             (unsigned)status, status == 0U ? "OK" : "ошибка драйвера",
+             (unsigned)got, esp_err_to_name(num_err), esp_err_to_name(rec_err),
+             g_scan_phase == SCAN_PHASE_ACTIVE ? "active" : "passive",
+             g_scan_ssid[0] ? g_scan_ssid : "-");
+
+    if (got == 0U || status != 0U) {
+        /* Пустой результат — не повод терять прежний список: кэш остаётся. */
+        g_scan_timed_out = (status != 0U) ? 1U : 0U;
+        scan_prepend_current();
+        g_scan_done_tick = xTaskGetTickCount();
+        if (g_scan_phase == SCAN_PHASE_ACTIVE) {
+            ESP_LOGW(TAG, "Active-скан пуст/с ошибкой — повтор пассивным: "
+                          "16 каналов по %u мс, ничего не передаём",
+                     (unsigned)WIFI_SCAN_PASSIVE_MS);
+            g_scan_phase = SCAN_PHASE_PASSIVE;
+            if (g_scan_wake) (void)xSemaphoreGive(g_scan_wake);   /* passive повтор */
+        } else {
+            ESP_LOGW(TAG, "Passive-скан тоже пуст: в эфире 2,4 ГГц никого");
+            g_scan_phase = SCAN_PHASE_ACTIVE;
+        }
+        return;
     }
 
     omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];
@@ -232,8 +318,14 @@ static void scan_collect(void)
     }
     taskEXIT_CRITICAL(&g_scan_mux);
 
+    g_scan_timed_out = 0U;
+    g_scan_last_status = 0U;
+    g_scan_phase = SCAN_PHASE_ACTIVE;
+    g_scan_phase = SCAN_PHASE_ACTIVE;
+    scan_prepend_current();
     g_scan_done_tick = xTaskGetTickCount();
-    ESP_LOGI(TAG, "Скан завершён: %u сетей (после объединения повторителей)", (unsigned)out_n);
+    ESP_LOGI(TAG, "Список для UI: %u сетей (после объединения повторителей)",
+             (unsigned)out_n);
 }
 
 /* Заявка на скан — БЕЗ обращения к драйверу: обработчик HTTP обязан ответить
@@ -251,8 +343,45 @@ esp_err_t omnia_wifi_scan_request(void)
     return ESP_OK;
 }
 
+/* Один запуск скана с явными параметрами. */
+static esp_err_t scan_run(scan_phase_t phase)
+{
+    wifi_scan_config_t cfg = {0};
+    cfg.show_hidden = false;
+    if (phase == SCAN_PHASE_ACTIVE) {
+        /* Быстрый активный скан: probe request на канал, максимум 120 мс —
+         * дольше драйвер в STA не даёт (радио должно вернуться на канал AP). */
+        cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+        cfg.scan_time.active.min = WIFI_SCAN_ACTIVE_MIN_MS;
+        cfg.scan_time.active.max = WIFI_SCAN_ACTIVE_MAX_MS;
+    } else {
+        /* Пассивный: только слушаем beacon, эфир не трогаем вообще. */
+        cfg.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+        cfg.scan_time.passive = WIFI_SCAN_PASSIVE_MS;
+    }
+
+    const esp_err_t err = esp_wifi_scan_start(&cfg, false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_scan_start(%s): %s",
+                 phase == SCAN_PHASE_ACTIVE ? "active" : "passive",
+                 esp_err_to_name(err));
+        return err;
+    }
+    g_status.scan_busy = 1U;
+    g_scan_timed_out = 0U;
+    g_scan_started_tick = xTaskGetTickCount();
+    if (g_scan_started_tick == 0U) g_scan_started_tick = 1U;
+    ESP_LOGI(TAG, "Скан запущен: %s, min=%u max=%u мс",
+             phase == SCAN_PHASE_ACTIVE ? "active" : "passive",
+             phase == SCAN_PHASE_ACTIVE ? (unsigned)WIFI_SCAN_ACTIVE_MIN_MS
+                                        : (unsigned)WIFI_SCAN_PASSIVE_MS,
+             phase == SCAN_PHASE_ACTIVE ? (unsigned)WIFI_SCAN_ACTIVE_MAX_MS
+                                        : (unsigned)WIFI_SCAN_PASSIVE_MS);
+    return ESP_OK;
+}
+
 /* Фоновая задача скана: будится заявкой, выдерживает 150 мс (ответ уже ушёл)
- * и только тогда занимает радио. */
+ * и только тогда занимает радио. Повтор passive идёт тем же путём. */
 static void wifi_scan_task(void *arg)
 {
     (void)arg;
@@ -261,21 +390,17 @@ static void wifi_scan_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(WIFI_SCAN_DELAY_MS));
         g_scan_pending = false;
 
-        wifi_scan_config_t cfg = {0};
-        cfg.show_hidden = false;
-        /* active=true: на каждый канал шлём probe request — находит и сети,
-         * которые не светят SSID в beacon-кадрах. */
-        cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-        cfg.scan_time.active.min = 40;    /* мс на канал: 13 каналов ~0.5-1.5 с */
-        cfg.scan_time.active.max = 120;
-        const esp_err_t err = esp_wifi_scan_start(&cfg, false);
-        if (err == ESP_OK) {
-            g_status.scan_busy = 1U;
-            g_scan_timed_out = 0U;
-            g_scan_started_tick = xTaskGetTickCount();
-            if (g_scan_started_tick == 0U) g_scan_started_tick = 1U;
-        } else {
-            ESP_LOGW(TAG, "Скан не запустился: %s", esp_err_to_name(err));
+        esp_err_t err = scan_run(g_scan_phase);
+        if (err != ESP_OK && g_scan_phase == SCAN_PHASE_ACTIVE) {
+            /* Драйвер отказал в активном (STA занят каналом) — пассивный. */
+            g_scan_phase = SCAN_PHASE_PASSIVE;
+            err = scan_run(g_scan_phase);
+        }
+        if (err != ESP_OK) {
+            g_scan_phase = SCAN_PHASE_ACTIVE;
+            g_scan_last_status = (uint8_t)err;
+            scan_prepend_current();
+            g_scan_done_tick = xTaskGetTickCount();
         }
     }
 }
@@ -404,11 +529,17 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             if (g_events) xEventGroupClearBits(g_events, WIFI_CONNECTED_BIT);
             break;
         }
-        case WIFI_EVENT_SCAN_DONE:
-            scan_collect();
+        case WIFI_EVENT_SCAN_DONE: {
+            /* status и число точек пишем в лог сразу: диагностика в COM4 должна
+             * быть видна даже если UI не открыт. */
+            const wifi_event_sta_scan_done_t *sd =
+                (const wifi_event_sta_scan_done_t *)data;
+            const uint8_t status = sd ? sd->status : 0xFFU;
+            scan_collect(status);
             g_scan_started_tick = 0U;
             g_status.scan_busy = 0U;
             break;
+        }
         case WIFI_EVENT_AP_START:
             ESP_LOGI(TAG, "AP «%s» поднят, пароль: %s", OMNIA_WIFI_AP_SSID, g_ap_pass);
             break;
@@ -562,6 +693,7 @@ esp_err_t omnia_wifi_start(void)
 
     strncpy(g_status.ap_ssid, OMNIA_WIFI_AP_SSID, sizeof(g_status.ap_ssid) - 1U);
     strncpy(g_status.sta_ssid, g_cfg.sta_ssid, sizeof(g_status.sta_ssid) - 1U);
+    strncpy(g_scan_ssid, g_cfg.sta_ssid, sizeof(g_scan_ssid) - 1U);
 
     /* Порядок обязателен для IDF: set_mode -> set_config -> start. */
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));  /* NVS ведём сами */
@@ -696,6 +828,7 @@ esp_err_t omnia_wifi_apply(const omnia_wifi_cfg_t *cfg, bool save_nvs)
         g_cfg.mode = OMNIA_WIFI_MODE_AP;
     }
     strncpy(g_status.sta_ssid, g_cfg.sta_ssid, sizeof(g_status.sta_ssid) - 1U);
+    strncpy(g_scan_ssid, g_cfg.sta_ssid, sizeof(g_scan_ssid) - 1U);
 
     /* Точный SSID — в лог: в логах пользователя из-за кодировки «,» не читалась,
      * а длину и побайтовое содержимое видно всегда. */
@@ -745,6 +878,7 @@ void omnia_wifi_get_status(omnia_wifi_status_t *out)
     scan_expire_if_stuck();
     *out = g_status;
     out->scan_timed_out = g_scan_timed_out;
+    out->scan_status = g_scan_last_status;
     omnia_wifi_get_ip(out->ip, sizeof(out->ip));
     if (g_scan_done_tick != 0U) {
         const uint32_t age_ms = (xTaskGetTickCount() - g_scan_done_tick) * portTICK_PERIOD_MS;
