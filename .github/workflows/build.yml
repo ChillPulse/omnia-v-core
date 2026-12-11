@@ -108,7 +108,8 @@ jobs:
         with:
           esp_idf_version: v5.3
           target: esp32s3
-          command: idf.py build
+          # Скрипт переносит ошибки в аннотации: сам лог job'а бывает недоступен.
+          command: bash scripts/ci_build_esp32.sh idf
       - name: Upload ESP32-S3 Firmware Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -131,7 +132,9 @@ jobs:
       - name: Install PlatformIO and build
         run: |
           pip install --upgrade 'platformio==6.2.0'
-          pio run -e esp32s3_omnia
+          # Ошибки сборки выносим в аннотации: лог job'а на стороне GitHub
+          # бывает недоступен, а текст ошибки нужен сразу.
+          bash scripts/ci_build_esp32.sh pio
       - uses: actions/upload-artifact@v4
         with:
           name: omnia-esp32s3-platformio-firmware
