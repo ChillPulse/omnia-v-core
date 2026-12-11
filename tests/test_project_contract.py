@@ -653,11 +653,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="srcBtns"', player)
         self.assertIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
-        # Экран DSP: Fs + карточки блоков-заготовок.
+        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
         self.assertIn('data-fs="44100"', dsp)
         self.assertIn('data-fs="48000"', dsp)
-        for block in ('PEQ', 'Loudness', 'Crossfeed', 'Limiter'):
+        for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
+                      'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
+                      'Limiter'):
             self.assertIn(block, dsp)
         # Настройки: яркость, Wi-Fi и вход в сервисное меню внизу.
         settings = ui[ui.index('id="screen-settings"'):ui.index('id="screen-service"')]
@@ -673,6 +675,48 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="osdSw"', service)
         # Возврат из сервисного меню — тоже без перезагрузки.
         self.assertIn('$("backFromService").onclick = () => showScreen("settings");', ui)
+
+    def test_personas_and_ring_modes_are_client_side(self):
+        """4 темы §8.2 и режимы кольца §8.4 — только в браузере, без API."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        # Все четыре персоны есть и переключаются CSS-переменными.
+        for persona in ('obsidian', 'mcintosh', 'amber', 'pure'):
+            self.assertIn(f'data-persona="{persona}"', ui)
+        # Obsidian Cyan — тема по умолчанию (:root), остальные три — оверрайды.
+        for persona in ('mcintosh', 'amber', 'pure'):
+            self.assertIn(f'body[data-persona="{persona}"]', ui)
+        self.assertIn('--acc:#4cc2ff', ui)   # ледяной циан по умолчанию
+        self.assertIn('document.body.dataset.persona = name;', ui)
+        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];', ui)
+        # Переключение темы не ходит на устройство: ни api(), ни fetch().
+        start = ui.index('function applyPersona(')
+        block = ui[start:ui.index('document.querySelectorAll("#personaBtns button")')]
+        self.assertNotIn('api(', block)
+        self.assertNotIn('fetch(', block)
+        self.assertIn('localStorage.setItem("omnia.persona", name)', ui)
+        # Режимы кольца из §8.4 включая фирменный Lub-Dub Heartbeat.
+        for ring in ('music', 'breathe', 'ruby', 'heartbeat'):
+            self.assertIn(f'data-ring="{ring}"', ui)
+        self.assertIn('const RING_MODES = ["music", "breathe", "ruby", "heartbeat"];', ui)
+        self.assertIn('localStorage.setItem("omnia.ring", name)', ui)
+        # Кольцо пока заготовка: никаких новых HTTP-эндпоинтов.
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        for uri in ('/api/ring', '/api/persona', '/api/theme'):
+            self.assertNotIn(uri, web)
+
+    def test_settings_hold_automation_stubs_and_service_entry(self):
+        """Настройки: USB-триггер и ИК-пульт как заготовки, сервисное меню внизу."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        settings = ui[ui.index('id=\"screen-settings\"'):ui.index('id=\"screen-service\"')]
+        # Заготовки отключены (disabled): включатся вместе с драйверами.
+        self.assertIn('id="usbTrigSw" disabled', settings)
+        self.assertIn('id="irSw" disabled', settings)
+        self.assertIn('Авто-триггер USB-DAC', settings)
+        self.assertIn('ИК-пульт', settings)
+        # Кнопка сервисного меню — последняя карточка экрана.
+        self.assertLess(settings.index('id="usbTrigSw"'), settings.index('id="toService"'))
+        self.assertLess(settings.index('id="wifiSave"'), settings.index('id="toService"'))
+        self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
 
     def test_live_osd_monitor_uses_light_sys_metrics(self):
         """Live OSD: плавающая плашка и лёгкие поля sys в /api/state."""
@@ -764,11 +808,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="srcBtns"', player)
         self.assertIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
-        # Экран DSP: Fs + карточки блоков-заготовок.
+        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
         dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
         self.assertIn('data-fs="44100"', dsp)
         self.assertIn('data-fs="48000"', dsp)
-        for block in ('PEQ', 'Loudness', 'Crossfeed', 'Limiter'):
+        for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
+                      'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
+                      'Limiter'):
             self.assertIn(block, dsp)
         # Настройки: яркость, Wi-Fi и вход в сервисное меню внизу.
         settings = ui[ui.index('id="screen-settings"'):ui.index('id="screen-service"')]

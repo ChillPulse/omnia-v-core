@@ -97,6 +97,23 @@
   .net small{opacity:.65;font-size:12px;white-space:nowrap}
   .net .lock{opacity:.75;font-size:13px}
 
+  /* ---------- 4 темы Personas (§8.2) ----------
+   * Переключение — только CSS-переменные на <body data-persona>: ни одного
+   * запроса к устройству, состояние помнится в localStorage. */
+  body[data-persona="mcintosh"]{
+    --bg:#050708; --card:#0c1113; --card2:#121a1d; --line:#1d2a2e;
+    --txt:#f2fbf6; --dim:#8fb3a4; --acc:#00e676; --warn:#40c4ff;
+  }
+  body[data-persona="amber"]{
+    --bg:#0f0b08; --card:#191210; --card2:#221814; --line:#34241c;
+    --txt:#fff4e8; --dim:#c0a48d; --acc:#ff9e3d; --warn:#ffcf80;
+  }
+  body[data-persona="pure"]{
+    --bg:#18191c; --card:#202125; --card2:#282a2f; --line:#3a3d44;
+    --txt:#f4f4f6; --dim:#a8abb3; --acc:#ff5722; --warn:#ffb454;
+  }
+  .dsp-card.ready .badge{border-color:var(--acc);color:#bfe8ff}
+
   /* ---------- экраны SPA ---------- */
   .screen{display:none}
   .screen.active{display:block}
@@ -248,10 +265,14 @@
   </section>
 </section>
 
-<!-- ============ Экран 2: DSP ============ -->
+<!-- ============ Экран 2: DSP Studio ============ -->
+<!-- Карточки соответствуют §4 ТЗ (порядок звеньев тракта). Пока это
+     заготовки: ручки и графики приедут вместе с протоколом пресетов, но
+     структура и подписи уже отражают реальную цепочку DSP. -->
 <section class="screen" id="screen-dsp">
   <section class="card">
-    <div class="lbl">Частота дискретизации</div>
+    <div class="dsp-head"><span>DSP Studio</span><span class="badge">§4 тракт</span></div>
+    <div class="lbl" style="margin-top:12px">Частота дискретизации</div>
     <div class="btns">
       <button data-fs="44100">44.1 кГц</button>
       <button data-fs="48000">48 кГц</button>
@@ -260,27 +281,66 @@
       перестройки глушится.</div>
   </section>
 
+  <section class="card dsp-card">
+    <div class="dsp-head"><span>Bit-Perfect Bypass</span><span class="badge" id="bpBadge">—</span></div>
+    <div class="note" style="margin:0">Прямой путь 32-bit без обработки: весь DSP-тракт
+      обходится, работает только мастер-громкость.</div>
+    <div class="meter"><i id="bpBar"></i></div>
+  </section>
+
   <section class="card dsp-card disabled">
-    <div class="dsp-head"><span>PEQ</span><span class="badge">параметрический</span></div>
-    <div class="note" style="margin:0">9 полос, готовится к оживлению на следующем этапе.</div>
+    <div class="dsp-head"><span>A/B Compare</span><span class="badge">RMS-match</span></div>
+    <div class="note" style="margin:0">Мгновенное сравнение с выравниванием уровня
+      (пред- и пост-обработка), чтобы разница была слышна не громкостью.</div>
     <div class="meter"><i></i></div>
   </section>
 
   <section class="card dsp-card disabled">
-    <div class="dsp-head"><span>Loudness</span><span class="badge">ISO 226</span></div>
-    <div class="note" style="margin:0">Компенсация громкости по кривым равной громкости.</div>
+    <div class="dsp-head"><span>PEQ 5 + 10</span><span class="badge">Room · User</span></div>
+    <div class="note" style="margin:0">Модальная коррекция комнаты (5 полос) и
+      пользовательский параметрик (10 полос): 20 Гц…20 кГц, Q 0.1…16, ±18 дБ.</div>
     <div class="meter"><i></i></div>
   </section>
 
   <section class="card dsp-card disabled">
-    <div class="dsp-head"><span>Crossfeed</span><span class="badge">наушники</span></div>
-    <div class="note" style="margin:0">Смешение каналов для комфортного прослушивания.</div>
+    <div class="dsp-head"><span>Anti-Ad</span><span class="badge">OFF · Soft · Aggro</span></div>
+    <div class="note" style="margin:0">Мягкое удержание рекламных скачков громкости на
+      потоках без «насоса» на музыке.</div>
     <div class="meter"><i></i></div>
   </section>
 
   <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>VBB</span><span class="badge">психоакустика</span></div>
+    <div class="note" style="margin:0">Виртуальный бас 40…120 Гц: Clean Shelf,
+      Even+Odd Harmonics, Missing Fundamental.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Studio AETHER</span><span class="badge">M/S + Crossfeed</span></div>
+    <div class="note" style="margin:0">Сцена, воздух, глубина, ламповое тепло и
+      наушниковый crossfeed одной макро-ручкой <i>master_blend</i>.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Dynamic Loudness</span><span class="badge">ISO 226</span></div>
+    <div class="note" style="margin:0">Тонкомпенсация под текущую громкость, плавно
+      исчезает к референсному уровню.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Time-Alignment</span><span class="badge">L/R · фаза</span></div>
+    <div class="note" style="margin:0">Суб-сэмпловые задержки 0…20 мс (шаг 0.01 мс),
+      трим L/R и переворот фазы 0°/180°. Работает после M/S-матрицы AETHER.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card">
     <div class="dsp-head"><span>Limiter</span><span class="badge" id="dspClips">—</span></div>
-    <div class="note" style="margin:0">Защита от клиппинга; счётчик срабатываний живой.</div>
+    <div class="note" style="margin:0">True-Peak с look-ahead 1.5…3 мс, потолок
+      −0.5…−1.0 dBFS, DC-guard и TPDF-dither. Счётчик срабатываний живой.</div>
     <div class="meter"><i id="dspClipBar"></i></div>
   </section>
 </section>
@@ -295,6 +355,30 @@
     </div>
     <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
     <div class="note" id="blNote">ШИМ 5 кГц. Значение сохраняется, даже если дисплей ещё не подключён.</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Внешний вид · Personas</div>
+    <div class="btns" id="personaBtns">
+      <button data-persona="obsidian" class="sel">Obsidian Cyan</button>
+      <button data-persona="mcintosh">McIntosh Midnight</button>
+      <button data-persona="amber">Warm Tube Amber</button>
+      <button data-persona="pure">Dieter Pure</button>
+    </div>
+    <div class="note" id="personaNote">Тема применяется в браузере мгновенно и не
+      требует ни одного запроса к устройству (§8.2).</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">RGB-кольцо · 12 × WS2812B</div>
+    <div class="btns" id="ringBtns">
+      <button data-ring="music">Музыкальная реакция</button>
+      <button data-ring="breathe">Дыхание на паузе</button>
+      <button data-ring="ruby">Рубин при MUTE</button>
+      <button data-ring="heartbeat">Lub-Dub Heartbeat</button>
+    </div>
+    <div class="note" id="ringNote">Режимы описаны в §8.4; включение появится вместе с
+      драйвером кольца — интерфейс и выбор уже готовы.</div>
   </section>
 
   <section class="card">
@@ -324,6 +408,26 @@
         <div class="note" id="wifiHint">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
       </div>
     </details>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Автоматика и пульт</div>
+    <div class="mclk-row">
+      <div>
+        <div>Авто-триггер USB-DAC</div>
+        <div class="note">Переключение на USB-DAC по появлению +5 В VBUS.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="usbTrigSw" disabled><span></span></label>
+    </div>
+    <div class="mclk-row">
+      <div>
+        <div>ИК-пульт</div>
+        <div class="note">Самообучаемый приём NEC (§6) — мастер обучения появится позже.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="irSw" disabled><span></span></label>
+    </div>
+    <div class="note warn" id="pendingNote">Заготовки: переключатели включатся вместе с
+      соответствующими драйверами.</div>
   </section>
 
   <section class="card">
@@ -496,6 +600,47 @@ $("backFromService").onclick = () => showScreen("settings");
 window.addEventListener("hashchange", () => {
   const name = location.hash.replace("#", "");
   if (name && name !== currentScreen) showScreen(name, false);
+});
+
+/* ---------- персоны (§8.2) ----------
+ * Четыре темы: Obsidian Cyan (по умолчанию), McIntosh Midnight, Warm Tube
+ * Amber, Dieter Pure. Меняются CSS-переменные, поэтому переключение мгновенное
+ * и бесплатное для ESP32.
+ */
+const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];
+function applyPersona(name, remember){
+  if (PERSONAS.indexOf(name) < 0) name = "obsidian";
+  document.body.dataset.persona = name;
+  document.querySelectorAll("#personaBtns button").forEach(b => {
+    b.classList.toggle("sel", b.dataset.persona === name);
+  });
+  $("personaNote").textContent = remember === false
+    ? "Тема из сохранённых настроек браузера."
+    : "Тема применяется в браузере мгновенно и не требует ни одного запроса к устройству (§8.2).";
+  if (remember !== false) {
+    try { localStorage.setItem("omnia.persona", name); } catch(e){}
+  }
+}
+document.querySelectorAll("#personaBtns button").forEach(b => {
+  b.onclick = () => applyPersona(b.dataset.persona);
+});
+
+/* ---------- режимы RGB-кольца (§8.4) ----------
+ * Пока заготовка: выбор запоминается в браузере, устройство не трогаем, пока
+ * нет драйвера кольца. API не вводим, чтобы не плодить нерабочие контракты.
+ */
+const RING_MODES = ["music", "breathe", "ruby", "heartbeat"];
+function applyRing(name, remember){
+  if (RING_MODES.indexOf(name) < 0) name = "music";
+  document.querySelectorAll("#ringBtns button").forEach(b => {
+    b.classList.toggle("sel", b.dataset.ring === name);
+  });
+  if (remember !== false) {
+    try { localStorage.setItem("omnia.ring", name); } catch(e){}
+  }
+}
+document.querySelectorAll("#ringBtns button").forEach(b => {
+  b.onclick = () => applyRing(b.dataset.ring);
 });
 
 /* ---------- отрисовка ---------- */
@@ -671,10 +816,18 @@ function renderPlayer(){
 
 /* ---------- экран «DSP» ---------- */
 function renderDsp(){
-  $("dspClips").textContent = (state.clips || 0) + " клипов";
+  const on = !!(state && state.online);
+  $("dspClips").textContent = on ? (state.clips || 0) + " клипов" : "—";
   /* Полоска лимитера: 0..20 клипов = 0..100 %. */
   const pct = Math.min(100, ((state.clips || 0) / 20) * 100);
-  $("dspClipBar").style.width = pct + "%";
+  $("dspClipBar").style.width = on ? pct + "%" : "0%";
+
+  /* Bit-Perfect Bypass — единственный «живой» блок: его состояние уже есть
+   * в /api/state (bit_perfect), остальные ждут протокола пресетов. */
+  const bp = !!(state && state.bit_perfect);
+  $("bpBadge").textContent = on ? (bp ? "активен" : "выключен") : "—";
+  $("bpBadge").classList.toggle("warn", on && !bp);
+  $("bpBar").style.width = bp ? "100%" : "0%";
 }
 
 /* Ползунок яркости. Пользователь — хозяин значения, пока тянет бегунок или
@@ -1158,6 +1311,13 @@ $("wifiForget").onclick = async () => {
 /* Настройки экрана и OSD запоминаются между открытиями: инженерные состояния
  * не должны сбрасываться при обновлении страницы. */
 try { $("osdSw").checked = localStorage.getItem("omnia.osd") === "1"; } catch(e){}
+
+/* Тема и режим кольца восстанавливаются из браузера: это чисто клиентские
+ * настройки, устройство о них не знает и не тратит на них ни байта. */
+try {
+  applyPersona(localStorage.getItem("omnia.persona") || "obsidian", false);
+  applyRing(localStorage.getItem("omnia.ring") || "music", false);
+} catch(e){ applyPersona("obsidian", false); applyRing("music", false); }
 
 renderSrc();
 showScreen(location.hash ? location.hash.replace("#", "") :
