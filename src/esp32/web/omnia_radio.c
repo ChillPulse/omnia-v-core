@@ -158,7 +158,8 @@ static esp_err_t set_audio_rate(uint32_t hz)
 
 static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uint32_t hz)
 {
-    if (samples <= 0 || (channels != 1 && channels != 2) || !radio_active()) return;
+    if (!pcm || !s_pcm_block || samples <= 0 ||
+        samples > 1152 || (channels != 1 && channels != 2) || !radio_active()) return;
     if (hz != 44100U && hz != 48000U) {
         set_state(OMNIA_RADIO_ERROR, "поток MP3 не 44.1/48 кГц");
         s_stop_requested = true;
@@ -186,6 +187,12 @@ static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uin
 
 static void decode_available(void)
 {
+    if (!s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
+        s_compressed_len > s_decode_capacity) {
+        set_state(OMNIA_RADIO_ERROR, "MP3 ring buffer is not initialized");
+        s_stop_requested = true;
+        return;
+    }
     size_t used = 0U;
     while (used < s_compressed_len && radio_active()) {
         mp3dec_frame_info_t info;
@@ -209,7 +216,13 @@ static void decode_available(void)
 
 static void audio_bytes(const uint8_t *data, size_t len)
 {
-    if (!s_audio_mode || !data || len == 0U) return;
+    if (!s_audio_mode || len == 0U) return;
+    if (!data || !s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
+        s_compressed_len > s_decode_capacity) {
+        set_state(OMNIA_RADIO_ERROR, "radio input buffer is not initialized");
+        s_stop_requested = true;
+        return;
+    }
     size_t i = 0U;
     while (i < len && radio_active()) {
         if (s_icy_interval > 0U) {
@@ -248,6 +261,15 @@ static void audio_bytes(const uint8_t *data, size_t len)
 
 static esp_err_t http_event(esp_http_client_event_t *evt)
 {
+    if (!evt) {
+        ESP_LOGE(TAG, "HTTP client delivered a null event");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (evt->event_id == HTTP_EVENT_ON_DATA &&
+        (evt->data_len < 0 || (evt->data_len > 0 && !evt->data))) {
+        ESP_LOGE(TAG, "HTTP client delivered invalid data event (len=%d)", evt->data_len);
+        return ESP_ERR_INVALID_ARG;
+    }
     switch (evt->event_id) {
     case HTTP_EVENT_ON_HEADER:
         if (evt->header_key && evt->header_value) {
@@ -276,9 +298,10 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
     case HTTP_EVENT_ON_DATA:
         if (!radio_active()) return ESP_FAIL;
         if (s_playlist_mode || !s_audio_mode) {
+            if (s_playlist_len >= sizeof(s_playlist)) return ESP_ERR_INVALID_SIZE;
             size_t n = (size_t)evt->data_len;
             if (n > sizeof(s_playlist) - 1U - s_playlist_len) n = sizeof(s_playlist) - 1U - s_playlist_len;
-            memcpy(s_playlist + s_playlist_len, evt->data, n);
+            if (n > 0U) memcpy(s_playlist + s_playlist_len, evt->data, n);
             s_playlist_len += n;
             s_playlist[s_playlist_len] = '\0';
         } else {
@@ -326,6 +349,11 @@ static void store_error(const char *message)
 
 static void run_station(const radio_cmd_t *cmd)
 {
+    if (!cmd || !s_queue || !s_decode_buffer || !s_pcm_block ||
+        s_decode_capacity < RADIO_HTTP_CHUNK_BYTES) {
+        store_error("радио не инициализировано");
+        return;
+    }
     char url[sizeof(cmd->url)];
     char station[sizeof(cmd->station)];
     copy_text(url, sizeof(url), cmd->url);
@@ -416,29 +444,51 @@ static void radio_task(void *arg)
 
 esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
 {
-    if (!pools || !pools->compressed_ring || !pools->pcm_ring) return ESP_ERR_INVALID_ARG;
-    if (s_queue) return ESP_OK;
+    if (!pools || !pools->compressed_ring || !pools->pcm_ring ||
+        pools->compressed_size < 8192U || pools->pcm_size < 2U * sizeof(int32_t)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_queue) return s_pools == pools ? ESP_OK : ESP_ERR_INVALID_STATE;
+
+    const size_t decode_capacity = pools->compressed_size < RADIO_COMPRESSED_WORK_BYTES
+        ? pools->compressed_size : RADIO_COMPRESSED_WORK_BYTES;
+    if (decode_capacity < 8192U) return ESP_ERR_NO_MEM;
+
+    int32_t *pcm_block = heap_caps_malloc(1152U * 2U * sizeof(int32_t),
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!pcm_block) return ESP_ERR_NO_MEM;
+    QueueHandle_t queue = xQueueCreate(1U, sizeof(radio_cmd_t));
+    if (!queue) {
+        heap_caps_free(pcm_block);
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* Publish all worker dependencies before making the task runnable. */
     s_pools = pools;
     s_decode_buffer = (char *)pools->compressed_ring;
-    s_decode_capacity = pools->compressed_size < RADIO_COMPRESSED_WORK_BYTES
-        ? pools->compressed_size : RADIO_COMPRESSED_WORK_BYTES;
-    if (s_decode_capacity < 8192U) return ESP_ERR_NO_MEM;
-    s_pcm_block = heap_caps_malloc(1152U * 2U * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!s_pcm_block) return ESP_ERR_NO_MEM;
-    s_queue = xQueueCreate(1U, sizeof(radio_cmd_t));
-    if (!s_queue) return ESP_ERR_NO_MEM;
+    s_decode_capacity = decode_capacity;
+    s_pcm_block = pcm_block;
+    s_queue = queue;
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
     /* HTTPS TLS plus the synchronous MP3 data callback needs a generous stack. */
-    if (xTaskCreate(radio_task, "omnia_radio", RADIO_TASK_STACK_BYTES, NULL, 6U, NULL) != pdPASS)
+    if (xTaskCreate(radio_task, "omnia_radio", RADIO_TASK_STACK_BYTES, NULL, 6U, NULL) != pdPASS) {
+        s_queue = NULL;
+        s_pcm_block = NULL;
+        s_decode_buffer = NULL;
+        s_decode_capacity = 0U;
+        s_pools = NULL;
+        vQueueDelete(queue);
+        heap_caps_free(pcm_block);
         return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(TAG, "MP3 Internet radio worker initialized; compressed buffer is in PSRAM");
     return ESP_OK;
 }
 
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
-    if (!s_queue || !url) return ESP_ERR_INVALID_ARG;
+    if (!s_queue || !s_decode_buffer || !s_pcm_block || !url) return ESP_ERR_INVALID_STATE;
     if (strncasecmp(url, "http://", 7U) != 0 && strncasecmp(url, "https://", 8U) != 0) return ESP_ERR_INVALID_ARG;
     if (strlen(url) >= sizeof(((radio_cmd_t *)0)->url)) return ESP_ERR_INVALID_SIZE;
     radio_cmd_t cmd = { .kind = RADIO_CMD_PLAY };

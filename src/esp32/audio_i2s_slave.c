@@ -42,12 +42,20 @@ static uint32_t              g_silence_frames = 0U;
 
 static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
 {
-    if (!g_pools || !g_pools->pcm_ring) {
+    if (!dst_lr || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
+        g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
     }
     const size_t frame_bytes = sizeof(int32_t) * 2U;
 
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    if (g_pools->pcm_rd >= g_pools->pcm_size ||
+        g_pools->pcm_wr >= g_pools->pcm_size ||
+        g_pools->pcm_filled > g_pools->pcm_size) {
+        xSemaphoreGive(g_ring_lock);
+        ESP_LOGE(TAG, "PCM ring state invalid; refusing read");
+        return 0U;
+    }
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
     const size_t to_read = (avail_frames < max_frames) ? avail_frames : max_frames;
     size_t bytes_rem = to_read * frame_bytes;
@@ -70,12 +78,20 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
 
 size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames)
 {
-    if (!g_pools || !g_pools->pcm_ring || !interleaved_lr) {
+    if (!g_pools || !g_pools->pcm_ring || !g_ring_lock || !interleaved_lr ||
+        g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
     }
     const size_t frame_bytes = sizeof(int32_t) * 2U;
 
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    if (g_pools->pcm_wr >= g_pools->pcm_size ||
+        g_pools->pcm_rd >= g_pools->pcm_size ||
+        g_pools->pcm_filled > g_pools->pcm_size) {
+        xSemaphoreGive(g_ring_lock);
+        ESP_LOGE(TAG, "PCM ring state invalid; refusing write");
+        return 0U;
+    }
     const size_t free_frames = (g_pools->pcm_size - g_pools->pcm_filled) / frame_bytes;
     const size_t to_write = (stereo_frames < free_frames) ? stereo_frames : free_frames;
     size_t bytes_rem = to_write * frame_bytes;
@@ -111,8 +127,9 @@ static void core1_i2s_feeder_task(void *arg)
     /* Выделяем рабочий блок в быстрой внутренней SRAM для прямой передачи в DMA */
     int32_t *block = heap_caps_malloc(I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t),
                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!block) {
-        ESP_LOGE(TAG, "Не удалось выделить рабочий буфер I2S во внутренней SRAM!");
+    if (!block || !g_pools || !g_pools->pcm_ring || !g_ring_lock || !g_i2s_lock || !g_tx_chan) {
+        ESP_LOGE(TAG, "I2S feeder prerequisites are not initialized");
+        if (block) heap_caps_free(block);
         vTaskDelete(NULL);
         return;
     }
@@ -166,6 +183,10 @@ static void core1_i2s_feeder_task(void *arg)
         portEXIT_CRITICAL(&g_tone_lock);
 
         size_t bytes_written = 0U;
+        if (!g_i2s_lock || !g_tx_chan) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
         xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
         if (g_tx_chan) {
             (void)i2s_channel_write(g_tx_chan,
@@ -184,13 +205,24 @@ static void core1_i2s_feeder_task(void *arg)
 
 esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_hz)
 {
-    g_pools    = pools;
-    g_fs_hz    = initial_fs_hz;
-    g_ring_lock = xSemaphoreCreateMutex();
-    g_i2s_lock  = xSemaphoreCreateMutex();
-    if (!g_ring_lock || !g_i2s_lock) {
+    if (!pools || !pools->pcm_ring || pools->pcm_size < sizeof(int32_t) * 2U ||
+        (initial_fs_hz != 44100U && initial_fs_hz != 48000U)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (g_pools || g_ring_lock || g_i2s_lock || g_tx_chan) return ESP_ERR_INVALID_STATE;
+
+    SemaphoreHandle_t ring_lock = xSemaphoreCreateMutex();
+    SemaphoreHandle_t i2s_lock = xSemaphoreCreateMutex();
+    if (!ring_lock || !i2s_lock) {
+        if (ring_lock) vSemaphoreDelete(ring_lock);
+        if (i2s_lock) vSemaphoreDelete(i2s_lock);
         return ESP_ERR_NO_MEM;
     }
+    /* Publish usable state only after both locks have been allocated. */
+    g_pools = pools;
+    g_fs_hz = initial_fs_hz;
+    g_ring_lock = ring_lock;
+    g_i2s_lock = i2s_lock;
 
     /* Строго 8 дескрипторов по 384 стереофрейма (32-bit L+R) = ровно 24 КБ Internal DMA SRAM */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_SLAVE);
