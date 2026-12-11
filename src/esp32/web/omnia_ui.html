@@ -16,12 +16,13 @@
     font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
     padding:14px 14px calc(20px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto}
   header{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-  h1{font-size:19px;margin:0;letter-spacing:.14em;font-weight:600}
-  /* Шапка = брендинг: имя продукта и живой статус ядра DSP, а транспорт
-   * (WS/HTTP) — отдельной пилюлей рядом. Никакой техники в шапке: подробности
-   * (в т.ч. связь с аудиоядром UART1) живут в диагностике сервисного меню. */
+  h1{font-size:22px;margin:0;letter-spacing:.24em;font-weight:700}
+  /* Шапка = брендинг: OMNIA + NETWORK AUDIO STREAMER слева, статусы и навигация
+   * справа. Вся отрисовка экранов — в браузере: ESP32 отдаёт только статику
+   * и состояние, поэтому переключение экранов ничего не стоит устройству. */
   .brand{display:flex;flex-direction:column;line-height:1.05;margin-right:auto}
   .brand span{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim)}
+  .statusline{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
   #link{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--dim);
     white-space:nowrap}
   #link.on{color:var(--ok);background:rgba(61,220,132,.12)}
@@ -30,6 +31,15 @@
     letter-spacing:.06em;white-space:nowrap}
   #tr.ws{color:#bfe8ff;background:rgba(76,194,255,.14)}
   #tr.http{color:var(--warn);background:rgba(255,180,84,.14)}
+  /* Навигация: три экрана, переключение мгновенное, без перезагрузки. */
+  nav{display:flex;gap:4px;background:var(--card2);border:1px solid var(--line);
+    border-radius:12px;padding:3px}
+  nav button{background:transparent;border:0;border-radius:9px;padding:7px 10px;color:var(--dim);
+    line-height:1;display:flex;align-items:center}
+  nav button:hover{color:var(--txt)}
+  nav button.sel{background:rgba(76,194,255,.16);color:#bfe8ff}
+  nav svg{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.7;
+    stroke-linecap:round;stroke-linejoin:round}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
   .lbl{font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--dim);margin-bottom:10px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -52,7 +62,6 @@
   .hide{display:none!important}
   .note{font-size:12px;color:var(--dim);margin-top:9px;line-height:1.4}
   .warn{color:var(--warn)}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
   .mclk-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
     padding:11px 0;border-bottom:1px solid var(--line)}
   .mclk-row:last-child{border-bottom:0}
@@ -76,86 +85,323 @@
   #toast.bad{border-color:var(--err);color:#ffc9c5}
   #toast.good{border-color:var(--ok);color:#bdf5d5}
   details summary{cursor:pointer;color:var(--dim);font-size:13px;padding:4px 0}
-  .kv{display:flex;justify-content:space-between;font-size:13px;color:var(--dim);padding:3px 0}
-  .kv b{color:var(--txt);font-weight:500;font-variant-numeric:tabular-nums}
-.netlist{margin-top:8px;display:flex;flex-direction:column;gap:6px}
-.netlist:empty{display:none}
-.net{display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:10px;
+  .kv{display:flex;justify-content:space-between;font-size:13px;color:var(--dim);padding:3px 0;gap:12px}
+  .kv b{color:var(--txt);font-weight:500;font-variant-numeric:tabular-nums;text-align:right}
+  .netlist{margin-top:8px;display:flex;flex-direction:column;gap:6px}
+  .netlist:empty{display:none}
+  .net{display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:10px;
      background:#171b21;border:1px solid #262b33;cursor:pointer;text-align:left;color:inherit;
      font:inherit;width:100%}
-.net:hover{border-color:#3b82f6}
-.net b{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.net small{opacity:.65;font-size:12px;white-space:nowrap}
-.net .lock{opacity:.75;font-size:13px}
+  .net:hover{border-color:#3b82f6}
+  .net b{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .net small{opacity:.65;font-size:12px;white-space:nowrap}
+  .net .lock{opacity:.75;font-size:13px}
+
+  /* ---------- 4 темы Personas (§8.2) ----------
+   * Переключение — только CSS-переменные на <body data-persona>: ни одного
+   * запроса к устройству, состояние помнится в localStorage. */
+  body[data-persona="mcintosh"]{
+    --bg:#050708; --card:#0c1113; --card2:#121a1d; --line:#1d2a2e;
+    --txt:#f2fbf6; --dim:#8fb3a4; --acc:#00e676; --warn:#40c4ff;
+  }
+  body[data-persona="amber"]{
+    --bg:#0f0b08; --card:#191210; --card2:#221814; --line:#34241c;
+    --txt:#fff4e8; --dim:#c0a48d; --acc:#ff9e3d; --warn:#ffcf80;
+  }
+  body[data-persona="pure"]{
+    --bg:#18191c; --card:#202125; --card2:#282a2f; --line:#3a3d44;
+    --txt:#f4f4f6; --dim:#a8abb3; --acc:#ff5722; --warn:#ffb454;
+  }
+  .dsp-card.ready .badge{border-color:var(--acc);color:#bfe8ff}
+  /* Метаданные трека: частота, кодек и честная цепочка сигнала (§5). */
+  .pmeta{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:9px}
+  /* Заготовки входов: видно, что кнопка есть, но драйвера ещё нет. */
+  button.stub{border-style:dashed;background:transparent;color:var(--dim);opacity:.55}
+  /* Сервисные генераторы: две независимые колонки тона (§8.5). */
+  .gen{border:1px solid var(--line);border-radius:11px;padding:12px;background:var(--card2)}
+  .gen-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
+    margin-bottom:6px;font-size:14px;font-weight:600}
+  .gen code{font-size:11px;color:var(--acc);background:transparent}
+
+  /* ---------- экраны SPA ---------- */
+  .screen{display:none}
+  .screen.active{display:block}
+  .screens{scroll-behavior:smooth}
+
+  /* Плеер: обложка-заготовка, название, управление. Пока играет «эфир» с
+   * источника устройства, но карточка полностью готова под будущий стример. */
+  .player{background:linear-gradient(160deg,#1b242c,#141a20 60%);border:1px solid var(--line);
+    border-radius:16px;padding:16px}
+  .art{aspect-ratio:1/1;max-height:210px;margin:0 auto 14px;border-radius:14px;
+    background:radial-gradient(circle at 30% 25%,rgba(76,194,255,.30),transparent 60%),
+      radial-gradient(circle at 75% 80%,rgba(61,220,132,.20),transparent 55%),#10161b;
+    border:1px solid #24303a;display:flex;align-items:center;justify-content:center;
+    color:var(--dim);font-size:11px;letter-spacing:.22em;text-transform:uppercase}
+  .track{font-size:17px;font-weight:600;text-align:center;margin-bottom:2px}
+  .artist{font-size:12px;color:var(--dim);text-align:center;letter-spacing:.04em}
+  .transport{display:flex;align-items:center;justify-content:center;gap:16px;margin:14px 0 6px}
+  .transport button{width:54px;height:54px;border-radius:50%;padding:0;display:flex;
+    align-items:center;justify-content:center;border-color:var(--line)}
+  .transport button.play{width:64px;height:64px;border-color:var(--acc);
+    background:rgba(76,194,255,.16);color:#bfe8ff}
+  .transport svg{width:22px;height:22px;fill:currentColor;stroke:none}
+  .bar{height:4px;border-radius:999px;background:var(--card2);overflow:hidden;margin:10px 0 6px}
+  .bar i{display:block;height:100%;width:0;background:var(--acc);border-radius:999px}
+  .times{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);
+    font-variant-numeric:tabular-nums}
+  .playlist{margin-top:12px;display:flex;flex-direction:column;gap:6px}
+  .station{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:11px;
+    background:#171b21;border:1px solid #262b33;font-size:14px}
+  .station b{flex:1;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .station small{color:var(--dim);font-size:11px;white-space:nowrap}
+  .badge{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);
+    border:1px solid var(--line);border-radius:999px;padding:2px 7px;white-space:nowrap}
+
+  /* DSP: карточки блоков, пока «заготовки» — оживим на следующем этапе. */
+  .dsp-card{display:flex;flex-direction:column;gap:8px}
+  .dsp-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .dsp-head span{font-weight:600;font-size:15px}
+  .dsp-card.disabled{opacity:.72}
+  .meter{height:6px;border-radius:999px;background:var(--card2);overflow:hidden}
+  .meter i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#7ae0ff);
+    border-radius:999px;width:0}
+
+  /* Аккуратный скроллбар: тонкий, появляется при наведении, не мешает на тач. */
+  *{scrollbar-width:thin;scrollbar-color:#31414f transparent}
+  ::-webkit-scrollbar{width:9px;height:9px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:#2b3946;border-radius:999px;
+    border:2px solid var(--bg);background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:#3b4d5e;background-clip:padding-box}
+
+  /* ---------- плавающий Live OSD-монитор ---------- */
+  #osd{position:fixed;right:14px;top:calc(14px + 64px);z-index:8;width:196px;
+    background:rgba(16,22,27,.82);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);
+    border:1px solid rgba(76,194,255,.28);border-radius:13px;padding:10px 11px;
+    font-size:11px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.45);
+    transition:opacity .18s}
+  #osd.hide{display:none}
+  #osd .osd-head{display:flex;align-items:center;justify-content:space-between;
+    font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#9fd8ff;margin-bottom:6px}
+  #osd .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);display:inline-block;
+    margin-right:5px;animation:pulse 1.6s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  #osd .kv{padding:1px 0;font-size:11px}
+  #osdClose{background:transparent;border:0;color:#9fd8ff;font-size:15px;line-height:1;
+    padding:0 6px;cursor:pointer}
+  #osd .kv b{font-weight:600}
+  @media (max-width:460px){
+    #osd{width:158px;font-size:10px;right:10px}
+    #osd .kv{font-size:10px}
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1>DSP V-Core</h1>
-    <span>OMNIA Flagship Streamer</span>
+    <h1>OMNIA</h1>
+    <span>Network Audio Streamer</span>
   </div>
-  <span id="link">Link…</span>
-  <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
+  <div class="statusline">
+    <span id="link" title="Состояние аудиоядра DSP">DSP V-Core • …</span>
+    <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
+    <nav id="nav" aria-label="Экраны">
+      <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
+        <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      </button>
+      <button data-screen="dsp" aria-label="DSP" title="DSP">
+        <svg viewBox="0 0 24 24"><path d="M4 20V10M9 20V4M15 20v-6M20 20V8"/></svg>
+      </button>
+      <button data-screen="settings" aria-label="Настройки" title="Настройки">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3
+                   1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1
+                   a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1
+                   a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9
+                   a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1
+                   a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1
+                   a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </nav>
+  </div>
 </header>
 
-<!-- Громкость -->
-<section class="card">
-  <div class="row">
-    <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
-    <button id="muteBtn" class="danger big" style="min-width:104px">MUTE</button>
-  </div>
-  <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
-  <div class="row"><span class="note">−96 dB</span><span class="note">0 dB</span></div>
-</section>
-
-<!-- Источник -->
-<section class="card">
-  <div class="lbl">Источник</div>
-  <div class="btns" id="srcBtns"></div>
-</section>
-
-<!-- Fs -->
-<section class="card">
-  <div class="lbl">Частота дискретизации</div>
-  <div class="btns">
-    <button data-fs="44100">44.1 кГц</button>
-    <button data-fs="48000">48 кГц</button>
-  </div>
-  <div class="note" id="fsNote">Смена Fs перестраивает тактовый мастер; тракт на время перестройки глушится.</div>
-</section>
-
-<!-- Сервисное меню: всё инженерное, что не нужно при обычном прослушивании -->
-<section class="card">
-  <details id="svcMenu">
-    <summary>Сервисное меню</summary>
-
-    <div class="lbl" style="margin-top:14px">Стендовый тон</div>
-    <div class="btns">
-      <button id="toneBtn">Тестовый тон</button>
+<!-- ============ Экран 1: Плеер (главная) ============ -->
+<main class="screens">
+<section class="screen active" id="screen-player">
+  <div class="player">
+    <div class="art">OMNIA · NOW PLAYING</div>
+    <div class="track" id="pTrack">—</div>
+    <div class="artist" id="pArtist">источник: —</div>
+    <div class="pmeta">
+      <span class="badge" id="pFs">—</span>
+      <span class="badge" id="pCodec">PCM 24-bit</span>
+      <span class="badge" id="pChain">цепочка сигнала</span>
     </div>
-    <div class="note">Тон 1 кГц, −12 dBFS, только стенд без усилителя. Автостоп по таймауту.</div>
-    <div class="note" id="toneInfo"></div>
-
-    <div class="lbl" style="margin-top:16px">Синхронизация</div>
-    <div class="mclk-row">
-      <div>
-        <div>MCLK на PA3</div>
-        <div class="note" id="mclkNote">256·Fs для PCM5102</div>
-      </div>
-      <label class="sw"><input type="checkbox" id="mclkSw"><span></span></label>
+    <div class="transport">
+      <button id="pPrev" aria-label="Предыдущий" title="Предыдущий">
+        <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3 6l9 6V6z"/></svg>
+      </button>
+      <button class="play" id="pPlay" aria-label="Пауза" title="Пауза (MUTE тракта)">
+        <svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>
+      </button>
+      <button id="pNext" aria-label="Следующий" title="Следующий">
+        <svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l9 6-9 6z"/></svg>
+      </button>
     </div>
-    <div class="note warn" id="mclkWarn">Переключение MCLK требует MUTE: поток останавливается.</div>
+    <div class="bar"><i id="pBar"></i></div>
+    <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
+    <div class="note" id="pNote">Управление плеером появится вместе с модулем стримера;
+      сейчас кнопки управляют трактом (пауза = MUTE с мягкой рампой).</div>
+  </div>
 
-    <div class="lbl" style="margin-top:16px">Экран</div>
+  <section class="card" style="margin-top:12px">
+    <div class="lbl">Станции и треки</div>
+    <div class="playlist" id="stations">
+      <div class="station"><b>Источник устройства</b><span class="badge" id="stSrc">—</span></div>
+      <div class="station"><b>Аудиовход ESP32-S3 (I2S)</b><span class="badge" id="stFs">—</span></div>
+      <div class="station"><b>Bit-perfect</b><span class="badge" id="stBp">—</span></div>
+    </div>
+    <div class="note">Заготовка под будущий стример: список станций и очередь треков
+      приедут вместе с декодером, верстка и состояние уже готовы.</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Источник</div>
+    <div class="btns" id="srcBtns"></div>
+    <div class="note" id="srcNote">Активен вход <b>Стример</b> (сеть и Web-радио).
+      USB-DAC, MicroSD и Bluetooth — заготовки: они появятся вместе с
+      драйверами, поэтому кнопки отключены и не отправляют команд.</div>
+  </section>
+
+  <section class="card">
     <div class="row">
-      <span class="note">Яркость</span>
+      <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
+      <button id="muteBtn" class="danger big" style="min-width:104px">MUTE</button>
+    </div>
+    <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
+    <div class="row"><span class="note">−96 dB</span><span class="note">0 dB</span></div>
+  </section>
+</section>
+
+<!-- ============ Экран 2: DSP Studio ============ -->
+<!-- Карточки соответствуют §4 ТЗ (порядок звеньев тракта). Пока это
+     заготовки: ручки и графики приедут вместе с протоколом пресетов, но
+     структура и подписи уже отражают реальную цепочку DSP. -->
+<section class="screen" id="screen-dsp">
+  <section class="card">
+    <div class="dsp-head"><span>DSP Studio</span><span class="badge">§4 тракт</span></div>
+    <div class="lbl" style="margin-top:12px">Частота дискретизации</div>
+    <div class="btns">
+      <button data-fs="44100">44.1 кГц</button>
+      <button data-fs="48000">48 кГц</button>
+    </div>
+    <div class="note" id="fsNote">Смена Fs перестраивает тактовый мастер; тракт на время
+      перестройки глушится.</div>
+  </section>
+
+  <section class="card dsp-card">
+    <div class="dsp-head"><span>Bit-Perfect Bypass</span><span class="badge" id="bpBadge">—</span></div>
+    <div class="note" style="margin:0">Прямой путь 32-bit без обработки: весь DSP-тракт
+      обходится, работает только мастер-громкость.</div>
+    <div class="meter"><i id="bpBar"></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>A/B Compare</span><span class="badge">RMS-match</span></div>
+    <div class="note" style="margin:0">Мгновенное сравнение с выравниванием уровня
+      (пред- и пост-обработка), чтобы разница была слышна не громкостью.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>PEQ 5 + 10</span><span class="badge">Room · User</span></div>
+    <div class="note" style="margin:0">Модальная коррекция комнаты (5 полос) и
+      пользовательский параметрик (10 полос): 20 Гц…20 кГц, Q 0.1…16, ±18 дБ.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Anti-Ad</span><span class="badge">OFF · Soft · Aggro</span></div>
+    <div class="note" style="margin:0">Мягкое удержание рекламных скачков громкости на
+      потоках без «насоса» на музыке.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>VBB</span><span class="badge">психоакустика</span></div>
+    <div class="note" style="margin:0">Виртуальный бас 40…120 Гц: Clean Shelf,
+      Even+Odd Harmonics, Missing Fundamental.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Studio AETHER</span><span class="badge">M/S + Crossfeed</span></div>
+    <div class="note" style="margin:0">Сцена, воздух, глубина, ламповое тепло и
+      наушниковый crossfeed одной макро-ручкой <i>master_blend</i>.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Dynamic Loudness</span><span class="badge">ISO 226</span></div>
+    <div class="note" style="margin:0">Тонкомпенсация под текущую громкость, плавно
+      исчезает к референсному уровню.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card disabled">
+    <div class="dsp-head"><span>Time-Alignment</span><span class="badge">L/R · фаза</span></div>
+    <div class="note" style="margin:0">Суб-сэмпловые задержки 0…20 мс (шаг 0.01 мс),
+      трим L/R и переворот фазы 0°/180°. Работает после M/S-матрицы AETHER.</div>
+    <div class="meter"><i></i></div>
+  </section>
+
+  <section class="card dsp-card">
+    <div class="dsp-head"><span>Limiter</span><span class="badge" id="dspClips">—</span></div>
+    <div class="note" style="margin:0">True-Peak с look-ahead 1.5…3 мс, потолок
+      −0.5…−1.0 dBFS, DC-guard и TPDF-dither. Счётчик срабатываний живой.</div>
+    <div class="meter"><i id="dspClipBar"></i></div>
+  </section>
+</section>
+
+<!-- ============ Экран 3: Настройки ============ -->
+<section class="screen" id="screen-settings">
+  <section class="card">
+    <div class="lbl">Экран</div>
+    <div class="row">
+      <span class="note" style="margin:0">Яркость</span>
       <b id="blTxt" style="font-variant-numeric:tabular-nums">—</b>
     </div>
     <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
     <div class="note" id="blNote">ШИМ 5 кГц. Значение сохраняется, даже если дисплей ещё не подключён.</div>
+  </section>
 
-    <div class="lbl" style="margin-top:16px">Wi-Fi</div>
+  <section class="card">
+    <div class="lbl">Внешний вид · Personas</div>
+    <div class="btns" id="personaBtns">
+      <button data-persona="obsidian" class="sel">Obsidian Cyan</button>
+      <button data-persona="mcintosh">McIntosh Midnight</button>
+      <button data-persona="amber">Warm Tube Amber</button>
+      <button data-persona="pure">Dieter Pure</button>
+    </div>
+    <div class="note" id="personaNote">Тема применяется в браузере мгновенно и не
+      требует ни одного запроса к устройству (§8.2).</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">RGB-кольцо · 12 × WS2812B</div>
+    <div class="btns" id="ringBtns">
+      <button data-ring="music">Музыкальная реакция</button>
+      <button data-ring="breathe">Дыхание на паузе</button>
+      <button data-ring="ruby">Рубин при MUTE</button>
+      <button data-ring="heartbeat">Lub-Dub Heartbeat</button>
+    </div>
+    <div class="note" id="ringNote">Режимы описаны в §8.4; включение появится вместе с
+      драйвером кольца — интерфейс и выбор уже готовы.</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Wi-Fi</div>
     <div class="kv"><span>Состояние</span><b id="wifiState">—</b></div>
     <div class="kv"><span>Адрес</span><b id="wifiIp">—</b></div>
     <div class="kv"><span>Имя в сети</span><b id="wifiMdns">—</b></div>
@@ -163,6 +409,7 @@
     <div class="kv hide" id="rssiRow"><span>Уровень</span><b id="wifiRssi">—</b></div>
     <div class="note hide" id="apNote"></div>
     <div class="kv hide" id="reasonRow"><span>Причина отказа</span><b id="wifiReason">—</b></div>
+
     <details style="margin-top:10px">
       <summary>Подключить к домашнему роутеру</summary>
       <div style="margin-top:10px">
@@ -180,17 +427,122 @@
         <div class="note" id="wifiHint">Если роутер недоступен, OMNIA сама вернётся в точку доступа — управление не потеряется.</div>
       </div>
     </details>
+  </section>
 
-    <div class="lbl" style="margin-top:16px">Диагностика</div>
+  <section class="card">
+    <div class="lbl">Автоматика и пульт</div>
+    <div class="mclk-row">
+      <div>
+        <div>Авто-триггер USB-DAC</div>
+        <div class="note">Переключение на USB-DAC по появлению +5 В VBUS.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="usbTrigSw" disabled><span></span></label>
+    </div>
+    <div class="mclk-row">
+      <div>
+        <div>ИК-пульт</div>
+        <div class="note">Самообучаемый приём NEC (§6) — мастер обучения появится позже.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="irSw" disabled><span></span></label>
+    </div>
+    <div class="note warn" id="pendingNote">Заготовки: переключатели включатся вместе с
+      соответствующими драйверами.</div>
+  </section>
+
+  <section class="card">
+    <button class="big" id="toService" style="width:100%">Сервисное меню →</button>
+    <div class="note">Стендовый тон, MCLK, диагностика и Live OSD-монитор.</div>
+  </section>
+</section>
+
+<!-- ============ Экран 4: Сервисное меню ============ -->
+<section class="screen" id="screen-service">
+  <section class="card">
+    <button id="backFromService">← Назад в настройки</button>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Тестовые генераторы</div>
+    <div class="note" style="margin:0 0 10px">Только стенд без усилителя. Тон 1 кГц, −12 dBFS, автостоп по таймауту.</div>
+
+    <div class="gen">
+      <div class="gen-head"><span>Внутренний тон AT32</span>
+        <span class="badge" id="at32ToneBadge">—</span></div>
+      <div class="note" style="margin:0 0 9px">Синус генерирует само аудиоядро
+        (<code>OMNIA_SRC_INTERNAL_TONE</code>) — проверка ЦАПа и тракта без ESP32
+        в сигнальном пути.</div>
+      <div class="btns">
+        <button id="at32ToneBtn">Внутренний тон</button>
+      </div>
+      <div class="note" id="at32ToneNote">Выключается кнопкой ещё раз.</div>
+    </div>
+
+    <div class="gen" style="margin-top:12px">
+      <div class="gen-head"><span>Сквозной тестовый тон ESP32 → AT32</span>
+        <span class="badge" id="toneInfo">—</span></div>
+      <div class="note" style="margin:0 0 9px">Тон подаёт ESP32 по I2S и он звучит
+        ровно столько, сколько разрешил таймаут — проверка всей цепочки от
+        источника до усилителя.</div>
+      <div class="btns">
+        <button id="toneBtn">Сквозной тон (10 с)</button>
+      </div>
+      <div class="note" id="toneNote">Старт занимает пару секунд: тракт
+        разглучается плавной рампой.</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Синхронизация</div>
+    <div class="mclk-row">
+      <div>
+        <div>MCLK на PA3</div>
+        <div class="note" id="mclkNote">256·Fs для PCM5102</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="mclkSw"><span></span></label>
+    </div>
+    <div class="note warn" id="mclkWarn">Переключение MCLK требует MUTE: поток останавливается.</div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Диагностика</div>
     <div class="kv"><span>Связь с аудиоядром (AT32, UART1)</span><b id="dBus">—</b></div>
     <div class="kv"><span>Канал состояния</span><b id="dTr">—</b></div>
-    <div class="kv"><span>Загрузка CPU</span><b id="dCpu">—</b></div>
+    <div class="kv"><span>Загрузка CPU AT32</span><b id="dCpu">—</b></div>
     <div class="kv"><span>Клипы лимитера</span><b id="dClips">—</b></div>
     <div class="kv"><span>DC-авария</span><b id="dDc">—</b></div>
     <div class="kv"><span>VBUS USB</span><b id="dVbus">—</b></div>
     <div class="kv"><span>Bit-perfect</span><b id="dBp">—</b></div>
-  </details>
+    <div class="kv"><span>Heap ESP32</span><b id="dHeap">—</b></div>
+    <div class="kv"><span>PSRAM</span><b id="dPsram">—</b></div>
+    <div class="kv"><span>Температура ESP32</span><b id="dTemp">—</b></div>
+    <div class="kv"><span>Uptime</span><b id="dUp">—</b></div>
+  </section>
+
+  <section class="card">
+    <div class="mclk-row">
+      <div>
+        <div>Live OSD-монитор</div>
+        <div class="note">Плавающая плашка с живыми метриками (режим бета-диагностики).</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="osdSw"><span></span></label>
+    </div>
+  </section>
 </section>
+</main>
+
+<!-- Плавающий OSD: поверх любого экрана, данные из того же состояния (WS/HTTP). -->
+<aside id="osd" class="hide" aria-live="off">
+  <div class="osd-head"><span><i class="dot"></i>Live OSD</span>
+    <button id="osdClose" title="Выключить OSD" aria-label="Выключить OSD">×</button>
+    <span id="osdTr">—</span></div>
+  <div class="kv"><span>CPU AT32</span><b id="o1">—</b></div>
+  <div class="kv"><span>ESP32 Heap</span><b id="o2">—</b></div>
+  <div class="kv"><span>ESP32 PSRAM</span><b id="o3">—</b></div>
+  <div class="kv"><span>Temps</span><b id="o4">—</b></div>
+  <div class="kv"><span>Wi-Fi RSSI</span><b id="o5">—</b></div>
+  <div class="kv"><span>Клипы</span><b id="o6">—</b></div>
+  <div class="kv"><span>Uptime</span><b id="o7">—</b></div>
+</aside>
 
 <div id="toast"></div>
 
@@ -256,19 +608,109 @@ async function api(path, body, timeoutMs=8000){
   return j;
 }
 
+/* ---------- роутинг SPA ----------
+ * Вся отрисовка и навигация живут в браузере: ESP32 не участвует в
+ * переключении экранов вообще (никаких запросов на переход). Выбранный экран
+ * запоминается в hash и localStorage, поэтому F5 и «назад» работают ожидаемо.
+ */
+const SCREENS = ["player", "dsp", "settings", "service"];
+let currentScreen = "player";
+
+function showScreen(name, remember){
+  if (SCREENS.indexOf(name) < 0) name = "player";
+  currentScreen = name;
+  document.querySelectorAll(".screen").forEach(s => {
+    s.classList.toggle("active", s.id === "screen-" + name);
+  });
+  /* Подсветка навигации: «сервисное меню» относится к шестерёнке. */
+  const navKey = (name === "service") ? "settings" : name;
+  document.querySelectorAll("#nav button").forEach(b => {
+    b.classList.toggle("sel", b.dataset.screen === navKey);
+  });
+  if (remember !== false){
+    if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+    try { localStorage.setItem("omnia.screen", name); } catch(e){}
+  }
+  window.scrollTo({top:0, behavior:"instant" in document.documentElement.style ? "instant" : "auto"});
+}
+
+document.querySelectorAll("#nav button").forEach(b => {
+  b.onclick = () => showScreen(b.dataset.screen);
+});
+$("toService").onclick = () => showScreen("service");
+$("backFromService").onclick = () => showScreen("settings");
+window.addEventListener("hashchange", () => {
+  const name = location.hash.replace("#", "");
+  if (name && name !== currentScreen) showScreen(name, false);
+});
+
+/* ---------- персоны (§8.2) ----------
+ * Четыре темы: Obsidian Cyan (по умолчанию), McIntosh Midnight, Warm Tube
+ * Amber, Dieter Pure. Меняются CSS-переменные, поэтому переключение мгновенное
+ * и бесплатное для ESP32.
+ */
+const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];
+function applyPersona(name, remember){
+  if (PERSONAS.indexOf(name) < 0) name = "obsidian";
+  document.body.dataset.persona = name;
+  document.querySelectorAll("#personaBtns button").forEach(b => {
+    b.classList.toggle("sel", b.dataset.persona === name);
+  });
+  $("personaNote").textContent = remember === false
+    ? "Тема из сохранённых настроек браузера."
+    : "Тема применяется в браузере мгновенно и не требует ни одного запроса к устройству (§8.2).";
+  if (remember !== false) {
+    try { localStorage.setItem("omnia.persona", name); } catch(e){}
+  }
+}
+document.querySelectorAll("#personaBtns button").forEach(b => {
+  b.onclick = () => applyPersona(b.dataset.persona);
+});
+
+/* ---------- режимы RGB-кольца (§8.4) ----------
+ * Пока заготовка: выбор запоминается в браузере, устройство не трогаем, пока
+ * нет драйвера кольца. API не вводим, чтобы не плодить нерабочие контракты.
+ */
+const RING_MODES = ["music", "breathe", "ruby", "heartbeat"];
+function applyRing(name, remember){
+  if (RING_MODES.indexOf(name) < 0) name = "music";
+  document.querySelectorAll("#ringBtns button").forEach(b => {
+    b.classList.toggle("sel", b.dataset.ring === name);
+  });
+  if (remember !== false) {
+    try { localStorage.setItem("omnia.ring", name); } catch(e){}
+  }
+}
+document.querySelectorAll("#ringBtns button").forEach(b => {
+  b.onclick = () => applyRing(b.dataset.ring);
+});
+
 /* ---------- отрисовка ---------- */
-const SRC = [{id:"esp32",name:"Стример"},{id:"bt",name:"Bluetooth",off:true},
-             {id:"usb",name:"USB-DAC",off:true},{id:"tone",name:"Тон"}];
+/* Входы пользователя. «Тон» с главного экрана убран намеренно: стендовый тон
+ * живёт только в сервисном меню, иначе его легко включить случайно.
+ * USB-DAC, MicroSD и Bluetooth показываются, но отключены — драйверов ещё нет,
+ * поэтому и команду они не отправляют (никаких «кнопок-обманок»). */
+const SRC = [
+  {id:"esp32", name:"Стример",  on:true},
+  {id:"usb",   name:"USB-DAC",  on:false},
+  {id:"sd",    name:"MicroSD",  on:false},
+  {id:"bt",    name:"Bluetooth",on:false}
+];
 
 function renderSrc(){
   const box = $("srcBtns");
   box.innerHTML = "";
   SRC.forEach(s => {
-    if (s.off) return;                 // выключенные входы не показываем вовсе
     const b = document.createElement("button");
     b.textContent = s.name;
     b.dataset.src = s.id;
-    b.onclick = () => send("/api/source", {src:s.id});
+    if (!s.on) {
+      b.disabled = true;
+      b.classList.add("stub");
+      b.title = "Заготовка: вход включится вместе с драйвером";
+    } else {
+      b.onclick = () => send("/api/source", {src:s.id});
+    }
     box.appendChild(b);
   });
 }
@@ -292,6 +734,27 @@ function renderHeader(){
     : "WebSocket недоступен — состояние опрашивается по HTTP раз в секунду";
 }
 
+/* ---------- лёгкие метрики: одно место форматирования ---------- */
+function fmtBytes(b){
+  if (typeof b !== "number" || b <= 0) return "—";
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + " МБ";
+  if (b >= 1024) return Math.round(b / 1024) + " КБ";
+  return b + " Б";
+}
+function fmtUptime(s){
+  if (typeof s !== "number" || s <= 0) return "—";
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600),
+        m = Math.floor((s % 3600) / 60);
+  if (d) return d + "д " + h + "ч";
+  if (h) return h + "ч " + m + "м";
+  return m + "м " + (s % 60) + "с";
+}
+/* Температура приходит в десятых долях градуса; 0/undefined = датчика нет. */
+function fmtTemp(c10){
+  if (typeof c10 !== "number" || c10 <= 0) return "—";
+  return (c10 / 10).toFixed(1) + " °C";
+}
+
 function render(){
   if (!state) return;
   const on = state.online;
@@ -300,7 +763,8 @@ function render(){
   /* AT32 молчит: управлять нечем, но Wi-Fi остаётся рабочим (сменить сеть
    * можно и без AT32) — поэтому блокируем только аудио-контролы, а карточку
    * Wi-Fi рисуем как обычно. */
-  const audioCtl = document.querySelectorAll("#srcBtns button, button[data-fs], #muteBtn, #toneBtn");
+  const audioCtl = document.querySelectorAll(
+    "#srcBtns button:not(.stub), button[data-fs], #muteBtn, #toneBtn, #at32ToneBtn");
   audioCtl.forEach(b => { b.disabled = !on; });
   $("vol").disabled = !on;
   $("mclkSw").disabled = !on || !(state.mclk && state.mclk.known);
@@ -308,10 +772,15 @@ function render(){
     $("volTxt").textContent = "—";
     /* Яркость от экрана не зависит — рисуем её и без аудиоядра. */
     renderBacklight();
-    $("toneBtn").textContent = "Тестовый тон";
-    $("toneInfo").textContent = "";
+    renderPlayerOffline();
+    $("toneBtn").textContent = "Сквозной тон (10 с)";
+    $("toneNote").textContent = "Нет связи с аудиоядром — тон подать некуда.";
+    $("toneInfo").textContent = "—";
+    $("at32ToneBadge").textContent = "—";
+    $("at32ToneNote").textContent = "Нет связи с аудиоядром.";
     renderWifi();
     renderDiag();
+    renderOsd();
     return;
   }
 
@@ -336,9 +805,9 @@ function render(){
   const volShow = (volLocal !== null) ? volLocal :
     (targetKnown ? state.vol_target_db : state.vol_db);
   $("volTxt").textContent = volShow.toFixed(1);
+  /* Позицию бегунка двигает только тот, кто им владеет: пользователь во время
+   * жеста или ожидание ACK. Иначе опрос/пуш возвращал бегунок назад. */
   if (!volDragging && !volAckPending && volLocal === null) {
-    $("vol").value = volShow;
-  } else {
     $("vol").value = volShow;
   }
   const shownMuted = (muteDesired !== null && audioPendingCount > 0) ? muteDesired : !!state.muted;
@@ -346,6 +815,7 @@ function render(){
   $("muteBtn").classList.toggle("sel", shownMuted);
 
   document.querySelectorAll("#srcBtns button").forEach(b => {
+    if (b.disabled) return;                 /* заготовки не бывают активными */
     b.classList.toggle("sel", b.dataset.src === state.source);
   });
   document.querySelectorAll("button[data-fs]").forEach(b => {
@@ -360,22 +830,93 @@ function render(){
                                       : "Ядро старше 2.4.9 — состояние неизвестно";
   $("mclkWarn").classList.toggle("hide", !m.known);
 
+  /* --- Генератор 1: сквозной тон ESP32 → I2S → AT32 (/api/tone) --- */
   const toneActive = !!(state.tone && state.tone.active);
-  $("toneBtn").textContent = toneActive ? "Остановить тон" : "Тестовый тон";
+  $("toneBtn").textContent = toneActive ? "Остановить тон" : "Сквозной тон (10 с)";
   $("toneBtn").disabled = !on;
   $("toneBtn").classList.toggle("sel", toneActive);
   $("toneInfo").textContent = toneActive
-    ? ("−12 dBFS, осталось " + state.tone.remaining_s + " с") : "";
+    ? ("идёт · " + state.tone.remaining_s + " с") : "готов";
+  $("toneInfo").classList.toggle("warn", false);
+  $("toneNote").textContent = toneActive
+    ? "Тон звучит: 1 кГц, −12 dBFS, осталось " + state.tone.remaining_s +
+      " с. Гаснет сам, без участия браузера."
+    : "Старт занимает пару секунд: тракт разглучается плавной рампой.";
 
-  $("dCpu").textContent = state.cpu_pct + " %";
-  $("dClips").textContent = state.clips;
-  $("dDc").textContent = state.dc_fault ? "да" : "нет";
-  $("dVbus").textContent = state.vbus ? "есть" : "нет";
-  $("dBp").textContent = state.bit_perfect ? "да" : "нет";
+  /* --- Генератор 2: внутренний тон самого AT32 (режим источника) --- */
+  const at32 = state.source === "tone";
+  $("at32ToneBadge").textContent = on ? (at32 ? "звучит" : "выключен") : "—";
+  $("at32ToneBadge").classList.toggle("warn", false);
+  $("at32ToneBtn").textContent = at32 ? "Остановить (вернуть стример)"
+                                      : "Внутренний тон AT32";
+  $("at32ToneBtn").disabled = !on;
+  $("at32ToneBtn").classList.toggle("sel", at32);
+  $("at32ToneNote").textContent = at32
+    ? "Синус генерирует аудиоядро; возврат — кнопкой или выбором входа «Стример» на главной."
+    : "Синус генерирует само аудиоядро — проверка ЦАПа без ESP32 в пути сигнала.";
 
+  renderPlayer();
+  renderDsp();
   renderBacklight();
   renderWifi();
   renderDiag();
+  renderOsd();
+}
+
+/* ---------- экран «Плеер» ---------- */
+function renderPlayerOffline(){
+  $("pTrack").textContent = "Нет связи с аудиоядром";
+  $("pArtist").textContent = "источник: —";
+  $("pBar").style.width = "0%";
+  $("pPos").textContent = "—:—";
+  $("stSrc").textContent = "—";
+  $("stFs").textContent = "—";
+  $("stBp").textContent = "—";
+  $("pFs").textContent = "—";
+  $("pChain").textContent = "нет связи";
+  $("pChain").classList.add("warn");
+}
+
+function renderPlayer(){
+  const st = state;
+  const muted = !!st.muted;
+  const srcName = {esp32:"Стример", usb:"USB-DAC", bt:"Bluetooth",
+                   sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
+  $("pTrack").textContent = muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток");
+  $("pArtist").textContent = "источник: " + srcName +
+    (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
+  /* Полоса — не фейковый прогресс, а «уровень тракта»: при MUTE пусто. */
+  $("pBar").style.width = muted ? "0%" : "100%";
+  $("pPos").textContent = muted ? "—:—" : "LIVE";
+  $("pDur").textContent = muted ? "MUTE" : "LIVE";
+  $("pPlay").classList.toggle("sel", muted);
+  $("pPlay").title = muted ? "Снять паузу (MUTE)" : "Пауза (MUTE тракта)";
+  /* Честная цепочка сигнала (§8.5): что реально происходит с потоком сейчас. */
+  $("pFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
+  $("pCodec").textContent = "PCM 24-bit";
+  $("pChain").textContent = st.bit_perfect
+    ? "BIT-PERFECT DIRECT"
+    : "PCM → DSP → 24-bit";
+  $("pChain").classList.toggle("warn", !st.bit_perfect);
+  $("stSrc").textContent = srcName;
+  $("stFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
+  $("stBp").textContent = st.bit_perfect ? "вкл" : "выкл";
+}
+
+/* ---------- экран «DSP» ---------- */
+function renderDsp(){
+  const on = !!(state && state.online);
+  $("dspClips").textContent = on ? (state.clips || 0) + " клипов" : "—";
+  /* Полоска лимитера: 0..20 клипов = 0..100 %. */
+  const pct = Math.min(100, ((state.clips || 0) / 20) * 100);
+  $("dspClipBar").style.width = on ? pct + "%" : "0%";
+
+  /* Bit-Perfect Bypass — единственный «живой» блок: его состояние уже есть
+   * в /api/state (bit_perfect), остальные ждут протокола пресетов. */
+  const bp = !!(state && state.bit_perfect);
+  $("bpBadge").textContent = on ? (bp ? "активен" : "выключен") : "—";
+  $("bpBadge").classList.toggle("warn", on && !bp);
+  $("bpBar").style.width = bp ? "100%" : "0%";
 }
 
 /* Ползунок яркости. Пользователь — хозяин значения, пока тянет бегунок или
@@ -397,8 +938,48 @@ function renderBacklight(){
 /* Диагностика «Сервисного меню»: здесь AT32 упоминается явно. */
 function renderDiag(){
   const on = !!(state && state.online);
+  const sys = (state && state.sys) || {};
   $("dBus").textContent = on ? "AT32 отвечает" : "AT32 не отвечает";
   $("dTr").textContent = wsConnected ? "WebSocket" : "HTTP (фолбэк)";
+  if (!on) {
+    $("dCpu").textContent = "—";
+    $("dClips").textContent = "—";
+    $("dDc").textContent = "—";
+    $("dVbus").textContent = "—";
+    $("dBp").textContent = "—";
+  } else {
+    $("dCpu").textContent = state.cpu_pct + " %";
+    $("dClips").textContent = state.clips;
+    $("dDc").textContent = state.dc_fault ? "да" : "нет";
+    $("dVbus").textContent = state.vbus ? "есть" : "нет";
+    $("dBp").textContent = state.bit_perfect ? "да" : "нет";
+  }
+  $("dHeap").textContent = fmtBytes(sys.heap_free) +
+    (sys.heap_min ? " (мин " + fmtBytes(sys.heap_min) + ")" : "");
+  $("dPsram").textContent = fmtBytes(sys.psram_free) +
+    (sys.psram_total ? " / " + fmtBytes(sys.psram_total) : "");
+  $("dTemp").textContent = fmtTemp(sys.temp_c10);
+  $("dUp").textContent = fmtUptime(sys.uptime_s);
+}
+
+/* ---------- плавающий Live OSD ---------- */
+function renderOsd(){
+  const box = $("osd");
+  if (!osdOn()) { box.classList.add("hide"); return; }
+  box.classList.remove("hide");
+  const sys = (state && state.sys) || {};
+  const w = (state && state.wifi) || {};
+  const on = !!(state && state.online);
+  $("osdTr").textContent = wsConnected ? "WS" : "HTTP";
+  $("o1").textContent = on ? state.cpu_pct + " %" : "—";
+  $("o2").textContent = fmtBytes(sys.heap_free) +
+    (sys.heap_block ? " / " + fmtBytes(sys.heap_block) : "");
+  $("o3").textContent = fmtBytes(sys.psram_free) +
+    (sys.psram_total ? " / " + fmtBytes(sys.psram_total) : "");
+  $("o4").textContent = fmtTemp(sys.temp_c10);
+  $("o5").textContent = w.sta_connected ? (w.rssi || 0) + " dBm" : "—";
+  $("o6").textContent = on ? (state.clips || 0) : "—";
+  $("o7").textContent = fmtUptime(sys.uptime_s);
 }
 
 function renderWifi(){
@@ -654,6 +1235,16 @@ $("muteBtn").onclick = () => {
   send("/api/mute", {on:muteDesired, hard:true});
 };
 
+/* Плеер: пока это транспорт стенда — пауза это MUTE с мягкой рампой,
+ * переключение треков меняет источник. API остаются прежними. */
+$("pPlay").onclick = () => {
+  if (!state) return;
+  muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted);
+  send("/api/mute", {on:muteDesired, hard:true});
+};
+$("pPrev").onclick = () => send("/api/source", {src:"esp32"});
+$("pNext").onclick = () => send("/api/source", {src:"tone"});
+
 document.querySelectorAll("button[data-fs]").forEach(b => {
   b.onclick = () => {
     if (state && state.fs_hz === parseInt(b.dataset.fs,10)) return;
@@ -669,6 +1260,13 @@ $("mclkSw").onchange = async e => {
   finally { e.target.disabled = false; await tick(); }
 };
 
+/* Внутренний тон AT32 — это просто переключение входа на OMNIA_SRC_INTERNAL_TONE:
+ * отдельного эндпоинта не нужно, и никакой новый контракт не появляется. */
+$("at32ToneBtn").onclick = () => {
+  const at32 = !!(state && state.source === "tone");
+  send("/api/source", {src: at32 ? "esp32" : "tone"});
+};
+
 $("toneBtn").onclick = async () => {
   const active = !!(state && state.tone && state.tone.active);
   try {
@@ -676,6 +1274,23 @@ $("toneBtn").onclick = async () => {
     toast(active ? "Тон остановлен" : "Тон включён (10 с)", "good");
   } catch(e){ toast(e.message, "bad"); }
   await tick();
+};
+
+/* ---------- Live OSD ---------- */
+/* Закрыть плашку можно и с неё самой: переключатель в сервисном меню при этом
+ * остаётся на месте и обновляется — состояние одно. */
+$("osdClose").onclick = () => {
+  $("osdSw").checked = false;
+  try { localStorage.setItem("omnia.osd", "0"); } catch(e){}
+  renderOsd();
+};
+function osdOn(){
+  return $("osdSw").checked;
+}
+$("osdSw").onchange = () => {
+  try { localStorage.setItem("omnia.osd", $("osdSw").checked ? "1" : "0"); } catch(e){}
+  renderOsd();
+  if (osdOn()) toast("Live OSD включён", "good");
 };
 
 /* ---------- скан сетей ---------- */
@@ -796,13 +1411,20 @@ $("wifiForget").onclick = async () => {
   catch(e){ toast(e.message, "bad"); }
 };
 
-/* Сервисное меню запоминает, раскрыто ли оно: инженерные функции не должны
- * мешать на главном экране, но и открывать их заново каждый раз незачем. */
-const svc = $("svcMenu");
-svc.open = localStorage.getItem("omnia.svc") === "1";
-svc.addEventListener("toggle", () => localStorage.setItem("omnia.svc", svc.open ? "1" : "0"));
+/* Настройки экрана и OSD запоминаются между открытиями: инженерные состояния
+ * не должны сбрасываться при обновлении страницы. */
+try { $("osdSw").checked = localStorage.getItem("omnia.osd") === "1"; } catch(e){}
+
+/* Тема и режим кольца восстанавливаются из браузера: это чисто клиентские
+ * настройки, устройство о них не знает и не тратит на них ни байта. */
+try {
+  applyPersona(localStorage.getItem("omnia.persona") || "obsidian", false);
+  applyRing(localStorage.getItem("omnia.ring") || "music", false);
+} catch(e){ applyPersona("obsidian", false); applyRing("music", false); }
 
 renderSrc();
+showScreen(location.hash ? location.hash.replace("#", "") :
+           (localStorage.getItem("omnia.screen") || "player"));
 wsConnect();                 /* сначала WS; HTTP-поллинг — только фолбэк */
 tick();
 setInterval(tick, 1000);     /* внутри tick сам решает, нужен ли поллинг */

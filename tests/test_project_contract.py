@@ -460,7 +460,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_tone_is_running()', web)
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         self.assertNotIn('Запуск тона…', ui)
-        self.assertIn('toneActive ? "Остановить тон" : "Тестовый тон"', ui)
+        # Кнопка сквозного тона переключается мгновенно, без «стартую…».
+        self.assertIn('toneActive ? "Остановить тон" : "Сквозной тон (10 с)"', ui)
 
     def test_tone_fs_change_keeps_i2s_channel_and_flushes_silence(self):
         """Смена Fs не пересоздаёт канал: только сброс фазы и 100 мс нулей."""
@@ -610,10 +611,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('addEventListener("pointerdown"', ui)
 
     def test_header_is_product_branding_with_transport_badge(self):
-        """Шапка: DSP V-Core • Active / No Link + видимый бейдж канала."""
+        """Шапка: OMNIA / NETWORK AUDIO STREAMER + статусы + навигация SPA."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         header = ui[ui.index('<header>'):ui.index('</header>')]
-        self.assertIn('<h1>DSP V-Core</h1>', header)
+        self.assertIn('<h1>OMNIA</h1>', header)
+        self.assertIn('Network Audio Streamer', header)
+        self.assertNotIn('Fla', header)          # никакого «флагманский/flagship»
         self.assertIn('id="link"', header)
         self.assertIn('id="tr"', header)
         self.assertNotIn('AT32', header)
@@ -628,20 +631,317 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="dBus"', ui)
         self.assertIn('AT32 отвечает', ui)
         self.assertIn('id="dTr"', ui)
+        # Навигация: три экрана иконками, переключение без перезагрузки.
+        for screen in ('player', 'dsp', 'settings'):
+            self.assertIn(f'data-screen="{screen}"', header)
+        self.assertIn('<svg', header)
 
-    def test_service_menu_holds_engineering_controls(self):
-        """Флагманский экран — только громкость, MUTE, вход и Fs."""
+    def test_spa_screens_and_client_side_routing(self):
+        """Три экрана + сервисное меню: переключение только в браузере."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        main = ui[:ui.index('Сервисное меню')]
-        for control in ('id="vol"', 'id="muteBtn"', 'id="srcBtns"', 'data-fs="44100"',
-                        'data-fs="48000"'):
-            self.assertIn(control, main)
+        for name in ('player', 'dsp', 'settings', 'service'):
+            self.assertIn(f'id="screen-{name}"', ui)
+        # Роутинг в браузере: класс active и hash, без запросов к устройству.
+        self.assertIn('const SCREENS = ["player", "dsp", "settings", "service"];', ui)
+        self.assertIn('function showScreen(name, remember)', ui)
+        self.assertIn("s.classList.toggle(\"active\", s.id === \"screen-\" + name)", ui)
+        self.assertIn('window.addEventListener("hashchange"', ui)
+        self.assertIn('history.replaceState(null, "", "#" + name)', ui)
+        # Экран «Плеер»: карточка воспроизведения и источник.
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        self.assertIn('id="pPlay"', player)
+        self.assertIn('id="pTrack"', player)
+        self.assertIn('id="srcBtns"', player)
+        self.assertIn('id="muteBtn"', player)
+        self.assertIn('id="vol"', player)
+        # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
+        for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
+            self.assertIn(badge, player)
+        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
+        dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
+        self.assertIn('data-fs="44100"', dsp)
+        self.assertIn('data-fs="48000"', dsp)
+        for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
+                      'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
+                      'Limiter'):
+            self.assertIn(block, dsp)
+        # Настройки: яркость, Wi-Fi и вход в сервисное меню внизу.
+        settings = ui[ui.index('id="screen-settings"'):ui.index('id="screen-service"')]
+        self.assertIn('id="bl"', settings)
+        self.assertIn('id="scanBtn"', settings)
+        self.assertIn('id="toService"', settings)
+        self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
+        # Сервисное меню: тон, MCLK, диагностика, Live OSD.
+        service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
+        self.assertIn('id="toneBtn"', service)
+        self.assertIn('id="at32ToneBtn"', service)
+        self.assertIn('Внутренний тон AT32', service)
+        self.assertIn('Сквозной тестовый тон ESP32', service)
+        self.assertIn('id="mclkSw"', service)
+        self.assertIn('id="dCpu"', service)
+        self.assertIn('id="osdSw"', service)
+        # Возврат из сервисного меню — тоже без перезагрузки.
+        self.assertIn('$("backFromService").onclick = () => showScreen("settings");', ui)
+
+    def test_player_sources_are_honest_stubs_without_tone_on_home(self):
+        """Главная: активен «Стример», USB-DAC/MicroSD/BT — отключённые заготовки.
+
+        Стендовый тон с главного экрана убран намеренно (регресс с железа: вход
+        «Тон» легко включить случайно, и звук пропадает) — он живёт только в
+        сервисном меню, где рядом написано «только стенд».
+        """
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        self.assertNotIn('Тон', player)
+        # Заготовки входов объявлены данными, а не разметкой.
+        self.assertIn('const SRC = [', ui)
+        start = ui.index('const SRC = [')
+        srcs = ui[start:ui.index('];', start)]
+        self.assertIn('{id:"esp32", name:"Стример",  on:true}', srcs)
+        for stub, label in (('usb', 'USB-DAC'), ('sd', 'MicroSD'), ('bt', 'Bluetooth')):
+            self.assertIn(f'{{id:"{stub}"', srcs)
+            self.assertIn(f'name:"{label}"', srcs)
+        self.assertNotIn('id:"tone"', srcs)
+        # Отключённая заготовка не отправляет команду и помечена классом stub.
+        self.assertIn('b.classList.add("stub");', ui)
+        self.assertIn('"#srcBtns button:not(.stub), button[data-fs], #muteBtn, #toneBtn, #at32ToneBtn"', ui)
+        # Внутренний тон AT32 — режим источника, а не новый эндпоинт.
+        self.assertIn('send("/api/source", {src: at32 ? "esp32" : "tone"});', ui)
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertEqual(web.count('"/api/tone"'), 1)
+        self.assertNotIn('/api/tone/at32', web)
+
+    def test_personas_and_ring_modes_are_client_side(self):
+        """4 темы §8.2 и режимы кольца §8.4 — только в браузере, без API."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        # Все четыре персоны есть и переключаются CSS-переменными.
+        for persona in ('obsidian', 'mcintosh', 'amber', 'pure'):
+            self.assertIn(f'data-persona="{persona}"', ui)
+        # Obsidian Cyan — тема по умолчанию (:root), остальные три — оверрайды.
+        for persona in ('mcintosh', 'amber', 'pure'):
+            self.assertIn(f'body[data-persona="{persona}"]', ui)
+        self.assertIn('--acc:#4cc2ff', ui)   # ледяной циан по умолчанию
+        self.assertIn('document.body.dataset.persona = name;', ui)
+        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];', ui)
+        # Переключение темы не ходит на устройство: ни api(), ни fetch().
+        start = ui.index('function applyPersona(')
+        block = ui[start:ui.index('document.querySelectorAll("#personaBtns button")')]
+        self.assertNotIn('api(', block)
+        self.assertNotIn('fetch(', block)
+        self.assertIn('localStorage.setItem("omnia.persona", name)', ui)
+        # Режимы кольца из §8.4 включая фирменный Lub-Dub Heartbeat.
+        for ring in ('music', 'breathe', 'ruby', 'heartbeat'):
+            self.assertIn(f'data-ring="{ring}"', ui)
+        self.assertIn('const RING_MODES = ["music", "breathe", "ruby", "heartbeat"];', ui)
+        self.assertIn('localStorage.setItem("omnia.ring", name)', ui)
+        # Кольцо пока заготовка: никаких новых HTTP-эндпоинтов.
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        for uri in ('/api/ring', '/api/persona', '/api/theme'):
+            self.assertNotIn(uri, web)
+
+    def test_settings_hold_automation_stubs_and_service_entry(self):
+        """Настройки: USB-триггер и ИК-пульт как заготовки, сервисное меню внизу."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        settings = ui[ui.index('id=\"screen-settings\"'):ui.index('id=\"screen-service\"')]
+        # Заготовки отключены (disabled): включатся вместе с драйверами.
+        self.assertIn('id="usbTrigSw" disabled', settings)
+        self.assertIn('id="irSw" disabled', settings)
+        self.assertIn('Авто-триггер USB-DAC', settings)
+        self.assertIn('ИК-пульт', settings)
+        # Кнопка сервисного меню — последняя карточка экрана.
+        self.assertLess(settings.index('id="usbTrigSw"'), settings.index('id="toService"'))
+        self.assertLess(settings.index('id="wifiSave"'), settings.index('id="toService"'))
+        self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
+
+    def test_live_osd_monitor_uses_light_sys_metrics(self):
+        """Live OSD: плавающая плашка и лёгкие поля sys в /api/state."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('id="osd"', ui)
+        self.assertIn('function renderOsd()', ui)
+        self.assertIn('if (!osdOn()) { box.classList.add("hide"); return; }', ui)
+        self.assertIn('backdrop-filter:blur', ui)
+        # Метрики берутся из состояния (WS/HTTP), а не отдельными запросами.
+        for field in ('o1', 'o2', 'o3', 'o5', 'o6'):
+            self.assertIn(f'$("{field}").textContent', ui)
+        # В прошивке — только лёгкие чтения счётчиков и регистра температуры.
+        self.assertIn('\\"sys\\":{\\"heap_free\\":%u,\\"heap_min\\":%u,\\"heap_block\\":%u,', web)
+        self.assertIn('heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)', web)
+        self.assertIn('heap_caps_get_free_size(MALLOC_CAP_SPIRAM)', web)
+        self.assertIn('temperature_sensor_get_celsius', web)
+        self.assertNotIn('uxTaskGetSystemState', web)      # тяжёлых опросов нет
+        # Поле есть и в offline-ветке: OSD живёт без аудиоядра.
+        self.assertEqual(web.count('\\"sys\\":{'), 2)
+
+    def test_backlight_keeps_requested_value_without_display(self):
+        """Яркость: запрошенное значение в RAM+NVS и отдаётся даже без экрана."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        lcd = (ROOT / 'src/esp32/lcd_st7789.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        # Запрошенная яркость хранится отдельно от применённой и живёт в NVS.
+        self.assertIn('static uint8_t s_bl_target', web)
+        self.assertIn('nvs_set_u8(h, OMNIA_WEB_BL_KEY, pct)', web)
+        self.assertIn('nvs_get_u8(h, OMNIA_WEB_BL_KEY, &pct)', web)
+        self.assertIn('uint8_t omnia_web_backlight_target(void)', web)
+        self.assertIn('bool omnia_web_backlight_applied(void)', web)
+        self.assertIn('bool omnia_lcd_backlight_ready(void)', lcd)
+        # В состоянии — target + applied, причём и при online:false.
+        self.assertIn('\\"backlight\\":%u,\\"backlight_applied\\":%s', web)
+        self.assertEqual(web.count('omnia_web_backlight_applied()'), 3)
+        self.assertEqual(web.count('(unsigned)omnia_web_backlight_target()'), 2)
+        # Команда всегда запоминает значение и отвечает applied, а не ошибкой.
+        self.assertIn('s_bl_target = want;', web)
+        self.assertIn('bl_save(want);', web)
+        self.assertNotIn('OMNIA_WEB_ERR_AT32);\n    }\n    omnia_ws_notify();', web)
+        # UI держит бегунок за пользователем, как у громкости.
+        self.assertIn('let blDragging = false, blPending = null;', ui)
+        self.assertIn('if (!blDragging && blPending === null) {', ui)
+        self.assertIn('blPending = v;', ui)
+        self.assertIn('addEventListener("pointerdown"', ui)
+
+    def test_header_is_product_branding_with_transport_badge(self):
+        """Шапка: OMNIA / NETWORK AUDIO STREAMER + статусы + навигация SPA."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+        self.assertIn('<h1>OMNIA</h1>', header)
+        self.assertIn('Network Audio Streamer', header)
+        self.assertNotIn('Fla', header)          # никакого «флагманский/flagship»
+        self.assertIn('id="link"', header)
+        self.assertIn('id="tr"', header)
+        self.assertNotIn('AT32', header)
+        self.assertIn('"DSP V-Core • Active"', ui)
+        self.assertIn('"DSP V-Core • No Link"', ui)
+        self.assertNotIn('AT32 на связи', ui)
+        # Канал связи виден текстом, а не только в title.
+        self.assertIn('tr.textContent = wsConnected ? "WebSocket" : "HTTP";', ui)
+        self.assertIn('#tr.ws{', ui)
+        self.assertIn('#tr.http{', ui)
+        # AT32 остаётся только в диагностике сервисного меню.
+        self.assertIn('id="dBus"', ui)
+        self.assertIn('AT32 отвечает', ui)
+        self.assertIn('id="dTr"', ui)
+        # Навигация: три экрана иконками, переключение без перезагрузки.
+        for screen in ('player', 'dsp', 'settings'):
+            self.assertIn(f'data-screen="{screen}"', header)
+        self.assertIn('<svg', header)
+
+    def test_spa_screens_and_client_side_routing(self):
+        """Три экрана + сервисное меню: переключение только в браузере."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        for name in ('player', 'dsp', 'settings', 'service'):
+            self.assertIn(f'id="screen-{name}"', ui)
+        # Роутинг в браузере: класс active и hash, без запросов к устройству.
+        self.assertIn('const SCREENS = ["player", "dsp", "settings", "service"];', ui)
+        self.assertIn('function showScreen(name, remember)', ui)
+        self.assertIn("s.classList.toggle(\"active\", s.id === \"screen-\" + name)", ui)
+        self.assertIn('window.addEventListener("hashchange"', ui)
+        self.assertIn('history.replaceState(null, "", "#" + name)', ui)
+        # Экран «Плеер»: карточка воспроизведения и источник.
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        self.assertIn('id="pPlay"', player)
+        self.assertIn('id="pTrack"', player)
+        self.assertIn('id="srcBtns"', player)
+        self.assertIn('id="muteBtn"', player)
+        self.assertIn('id="vol"', player)
+        # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
+        for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
+            self.assertIn(badge, player)
+        # Экран «DSP Studio»: Fs + все блоки §4 как структурированные заготовки.
+        dsp = ui[ui.index('id="screen-dsp"'):ui.index('id="screen-settings"')]
+        self.assertIn('data-fs="44100"', dsp)
+        self.assertIn('data-fs="48000"', dsp)
+        for block in ('Bit-Perfect Bypass', 'A/B Compare', 'PEQ 5 + 10', 'Anti-Ad',
+                      'VBB', 'Studio AETHER', 'Dynamic Loudness', 'Time-Alignment',
+                      'Limiter'):
+            self.assertIn(block, dsp)
+        # Настройки: яркость, Wi-Fi и вход в сервисное меню внизу.
+        settings = ui[ui.index('id="screen-settings"'):ui.index('id="screen-service"')]
+        self.assertIn('id="bl"', settings)
+        self.assertIn('id="scanBtn"', settings)
+        self.assertIn('id="toService"', settings)
+        self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
+        # Сервисное меню: тон, MCLK, диагностика, Live OSD.
+        service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
+        self.assertIn('id="toneBtn"', service)
+        self.assertIn('id="at32ToneBtn"', service)
+        self.assertIn('Внутренний тон AT32', service)
+        self.assertIn('Сквозной тестовый тон ESP32', service)
+        self.assertIn('id="mclkSw"', service)
+        self.assertIn('id="dCpu"', service)
+        self.assertIn('id="osdSw"', service)
+        # Возврат из сервисного меню — тоже без перезагрузки.
+        self.assertIn('$("backFromService").onclick = () => showScreen("settings");', ui)
+
+    def test_live_osd_monitor_uses_light_sys_metrics(self):
+        """Live OSD: плавающая плашка и лёгкие поля sys в /api/state."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('id="osd"', ui)
+        self.assertIn('function renderOsd()', ui)
+        self.assertIn('if (!osdOn()) { box.classList.add("hide"); return; }', ui)
+        self.assertIn('backdrop-filter:blur', ui)
+        # Метрики берутся из состояния (WS/HTTP), а не отдельными запросами.
+        for field in ('o1', 'o2', 'o3', 'o5', 'o6'):
+            self.assertIn(f'$("{field}").textContent', ui)
+        # В прошивке — только лёгкие чтения счётчиков и регистра температуры.
+        self.assertIn('\\"sys\\":{\\"heap_free\\":%u,\\"heap_min\\":%u,\\"heap_block\\":%u,', web)
+        self.assertIn('heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)', web)
+        self.assertIn('heap_caps_get_free_size(MALLOC_CAP_SPIRAM)', web)
+        self.assertIn('temperature_sensor_get_celsius', web)
+        self.assertNotIn('uxTaskGetSystemState', web)      # тяжёлых опросов нет
+        # Поле есть и в offline-ветке: OSD живёт без аудиоядра.
+        self.assertEqual(web.count('\\"sys\\":{'), 2)
+
+    def test_service_menu_keeps_engineering_controls_off_player(self):
+        """Инженерное — только в сервисном меню, плеер остаётся чистым.
+
+        После перехода на SPA «главный экран» — это секция #screen-player, а не
+        весь документ: проверяем, что стендовый тон, MCLK, диагностика и яркость
+        не просочились на плеер.
+        """
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        for control in ('id="vol"', 'id="muteBtn"', 'id="srcBtns"'):
+            self.assertIn(control, player)
         for control in ('id="toneBtn"', 'id="mclkSw"', 'id="dCpu"', 'id="wifiSave"',
-                        'id="bl"'):
-            self.assertNotIn(control, main)
+                        'id="bl"', 'id="osd"'):
+            self.assertNotIn(control, player)
             self.assertIn(control, ui)
-        self.assertIn('<details id="svcMenu">', ui)
-        self.assertIn('localStorage.getItem("omnia.svc")', ui)
+        service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        for control in ('id="toneBtn"', 'id="mclkSw"', 'id="dCpu"', 'id="osdSw"'):
+            self.assertIn(control, service)
+        # Раскрытое состояние больше не нужно: экран — отдельная секция SPA,
+        # её выбор запоминается в localStorage.
+        self.assertIn('localStorage.setItem("omnia.screen", name)', ui)
+
+    def test_osd_metrics_cost_and_tsens_optional_dependency(self):
+        """Метрики OSD: только счётчики аллокатора + датчик температуры.
+
+        Тяжёлых обходов (uxTaskGetSystemState, esp_get_free_heap_size с
+        фрагментацией) быть не должно: сборка состояния идёт раз в секунду и на
+        каждый пуш WS.
+        """
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('#include "esp_heap_caps.h"', web)
+        self.assertIn('#include "driver/temperature_sensor.h"', web)
+        self.assertIn('static void metrics_temp_init_once(void)', web)
+        for heavy in ('uxTaskGetSystemState', 'vTaskGetRunTimeStats',
+                      'heap_caps_print_heap_info', 'esp_get_free_heap_size'):
+            self.assertNotIn(heavy, web)
+        # Буфер состояния обязан вмещать JSON с sys-полями (иначе 409 на /api/state).
+        self.assertIn('char buf[1280];', web)
+        ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
+        self.assertIn('#define OMNIA_WS_TX_MAX          1280U', ws)
+        # esp_driver_tsens подключается только если он есть в дереве IDF:
+        # в IDF 5.3 это отдельный компонент, в старой ветке PlatformIO — часть driver.
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        self.assertIn('omnia_optional_tsens.cmake', cmake)
+        self.assertNotIn('    esp_driver_tsens\n)', cmake)
+        opt = (ROOT / 'cmake/omnia_optional_tsens.cmake').read_text()
+        self.assertIn('esp_driver_tsens/include/driver/temperature_sensor.h', opt)
+        self.assertIn('list(APPEND OMNIA_ESP32_REQUIRES esp_driver_tsens)', opt)
 
     def test_legacy_and_deferred_default_off(self):
         text = (ROOT / 'src/at32/include/omnia_at32.h').read_text()

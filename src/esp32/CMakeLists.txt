@@ -46,7 +46,10 @@ set(OMNIA_ESP32_INCLUDE_DIRS
 
 # Зависимости: esp_lcd уже содержит драйвер ST7789 (esp_lcd_panel_vendor.h),
 # отдельный компонент esp_lcd_st7789 не существует. LEDC/GPIO/I2C приходят
-# транзитивно через esp_lcd и driver; дополнительно ничего не требуется.
+# транзитивно через esp_lcd и driver.
+# esp_driver_tsens — встроенный датчик температуры для OSD-монитора. В ESP-IDF
+# v5.3 он самостоятельный; в более старой ветке (её использует PlatformIO
+# espressif32 6.10) встроен в driver, поэтому подключаем его только когда он есть.
 set(OMNIA_ESP32_REQUIRES
     driver
     esp_timer
@@ -56,3 +59,4 @@ set(OMNIA_ESP32_REQUIRES
     esp_netif
     esp_http_server
 )
+include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/omnia_optional_tsens.cmake OPTIONAL)

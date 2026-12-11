@@ -25,6 +25,10 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "driver/temperature_sensor.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs.h"
 
 #include "omnia_esp32.h"
@@ -162,6 +166,43 @@ bool omnia_web_backlight_applied(void)
 }
 
 /* ==========================================================================
+ *  Метрики ESP32 для OSD-монитора
+ * ==========================================================================
+ *
+ * Только чтение счётчиков и регистров: никаких проходов по куче и опросов
+ * задач. heap_caps_get_free_size()/get_largest_free_block() — счётчики
+ * аллокатора, температура кристалла — регистр встроенного датчика.
+ */
+static temperature_sensor_handle_t s_temp_sensor;   /* NULL = датчик недоступен */
+static bool                        s_temp_tried;
+
+static void metrics_temp_init_once(void)
+{
+    if (s_temp_tried) return;
+    s_temp_tried = true;
+    const temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 50);
+    if (temperature_sensor_install(&cfg, &s_temp_sensor) == ESP_OK) {
+        if (temperature_sensor_enable(s_temp_sensor) != ESP_OK) {
+            s_temp_sensor = NULL;   /* без enable читать нельзя */
+        }
+    } else {
+        s_temp_sensor = NULL;
+    }
+}
+
+/* Температура кристалла в десятых долях °C; INT16_MIN — нет данных. */
+static int16_t metrics_temp_c10(void)
+{
+    metrics_temp_init_once();
+    if (s_temp_sensor == NULL) return INT16_MIN;
+    float c = 0.0f;
+    if (temperature_sensor_get_celsius(s_temp_sensor, &c) != ESP_OK) {
+        return INT16_MIN;
+    }
+    return (int16_t)(c * 10.0f);
+}
+
+/* ==========================================================================
  *  Сборка состояния
  * ========================================================================== */
 
@@ -276,6 +317,9 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
             "\"backlight\":%u,\"backlight_applied\":%s,\"ws\":%s,"
+            "\"sys\":{\"heap_free\":%u,\"heap_min\":%u,\"heap_block\":%u,"
+            "\"psram_free\":%u,\"psram_total\":%u,\"temp_c10\":%d,"
+            "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
@@ -298,6 +342,13 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned)omnia_web_backlight_target(),
             omnia_web_backlight_applied() ? "true" : "false",
             omnia_ws_has_clients() ? "true" : "false",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+            (int)metrics_temp_c10(),
+            (unsigned long)(esp_timer_get_time() / 1000000LL),
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
@@ -309,12 +360,22 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
             "\"backlight\":%u,\"backlight_applied\":%s,"
+            "\"sys\":{\"heap_free\":%u,\"heap_min\":%u,\"heap_block\":%u,"
+            "\"psram_free\":%u,\"psram_total\":%u,\"temp_c10\":%d,"
+            "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
             (unsigned)omnia_web_backlight_target(),
             omnia_web_backlight_applied() ? "true" : "false",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+            (int)metrics_temp_c10(),
+            (unsigned long)(esp_timer_get_time() / 1000000LL),
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
@@ -337,7 +398,7 @@ static esp_err_t h_index(httpd_req_t *req)
 
 static esp_err_t h_state(httpd_req_t *req)
 {
-    char buf[1024];
+    char buf[1280];   /* sys-метрики OSD + wifi-детали */
     if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
