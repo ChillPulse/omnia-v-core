@@ -409,15 +409,19 @@ static esp_err_t h_index(httpd_req_t *req)
 static void fmt_db_tenths(char *out, size_t cap, float db)
 {
     int t = (int)lroundf(db * 10.0f);
-    const char *sign = (t < 0) ? "-" : "";
-    if (t < 0) t = -t;
-    (void)snprintf(out, cap, "%s%d.%d", sign, t / 10, t % 10);
+    /* Пределы тракта: −96.0 … +6.0 дБ. Зажимаем ещё раз локально — тогда
+     * snprintf заведомо не обрежет вывод (и GCC это видит по буферу). */
+    if (t > 999)  t = 999;
+    if (t < -999) t = -999;
+    const bool neg = (t < 0);
+    if (neg) t = -t;
+    (void)snprintf(out, cap, "%s%d.%d", neg ? "-" : "", t / 10, t % 10);
 }
 
 static esp_err_t h_state_light(httpd_req_t *req)
 {
     char buf[384];
-    char vol_now[12], vol_target[12];
+    char vol_now[20], vol_target[20];   /* запас на знак и 10 цифр %d */
     omnia_at32_status_t st;
     const bool fresh = omnia_at32_get_recent_status(&st, OMNIA_WEB_STATUS_MAX_AGE_MS);
     int n;
@@ -427,7 +431,7 @@ static esp_err_t h_state_light(httpd_req_t *req)
         n = snprintf(buf, sizeof(buf),
             "{\"ok\":true,\"online\":true,\"light\":true,"
             "\"fs_hz\":%lu,\"muted\":%s,\"vol_db\":%s,\"vol_target_db\":%s,"
-            "\"source\":\"%s\",\"source_id\":%u,"
+            "\"source\":\"%.10s\",\"source_id\":%u,"
             "\"bit_perfect\":%s,\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u}",
             (unsigned long)st.sample_rate_hz,
             st.muted ? "true" : "false",
