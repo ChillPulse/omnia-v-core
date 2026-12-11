@@ -234,8 +234,8 @@ static void scan_store_ap(uint8_t idx, const char *ssid, int8_t rssi,
     g_scan[idx].secure   = (authmode != 0U);
 }
 
-/* Всегда показываем сеть, к которой подключены: её RSSI живой, а в список она
- * может не попасть (скан в STA пропускает домашний канал). */
+/* Всегда включаем подключённую сеть: скан в STA может пропустить её канал.
+ * Если SSID уже найден, сохраняем сильнейший измеренный BSSID. */
 static void scan_prepend_current(void)
 {
     if (g_status.state != OMNIA_WIFI_STATE_STA_CONNECTED) return;
@@ -251,7 +251,13 @@ static void scan_prepend_current(void)
     /* Уже есть в кэше (репитер/роутер) — обновляем живой RSSI на месте. */
     for (uint8_t i = 0; i < g_scan_n; ++i) {
         if (strcmp(g_scan[i].ssid, ssid) == 0) {
-            g_scan[i].rssi = rec.rssi;
+            /* Keep the strongest observed AP/BSSID; replace it only if the live
+             * association currently has a better RSSI than the scan result. */
+            if (rec.rssi > g_scan[i].rssi) {
+                g_scan[i].rssi = rec.rssi;
+                memcpy(g_scan[i].bssid, rec.bssid, sizeof(g_scan[i].bssid));
+                g_scan[i].channel = rec.primary;
+            }
             taskEXIT_CRITICAL(&g_scan_mux);
             return;
         }
@@ -264,6 +270,7 @@ static void scan_prepend_current(void)
         g_scan[i] = g_scan[i - 1U];
     }
     scan_store_ap(0U, ssid, rec.rssi, rec.primary, (uint8_t)rec.authmode);
+    memcpy(g_scan[0].bssid, rec.bssid, sizeof(g_scan[0].bssid));
     taskEXIT_CRITICAL(&g_scan_mux);
 }
 
@@ -321,6 +328,7 @@ static void scan_collect(uint8_t status)
         raw[i].rssi     = recs[i].rssi;
         raw[i].channel  = recs[i].primary;
         raw[i].authmode = (uint8_t)recs[i].authmode;
+        memcpy(raw[i].bssid, recs[i].bssid, sizeof(raw[i].bssid));
     }
 
     /* Слияние (дедупликация репитеров + сортировка) — чистая функция, покрыта
@@ -338,6 +346,7 @@ static void scan_collect(uint8_t status)
         g_scan[i].channel  = merged[i].channel;
         g_scan[i].authmode = merged[i].authmode;
         g_scan[i].secure   = merged[i].secure;
+        memcpy(g_scan[i].bssid, merged[i].bssid, sizeof(g_scan[i].bssid));
     }
     taskEXIT_CRITICAL(&g_scan_mux);
 
@@ -471,22 +480,42 @@ static void make_ap_password(void)
     g_ap_pass[OMNIA_WIFI_AP_PASS_LEN] = '\0';
 }
 
+/* Previous NVS schema, retained for an in-place upgrade. */
+typedef struct {
+    omnia_wifi_mode_t mode;
+    char sta_ssid[OMNIA_WIFI_SSID_MAX + 1];
+    char sta_pass[OMNIA_WIFI_PASS_MAX + 1];
+    bool ap_always;
+} omnia_wifi_cfg_v1_t;
+
 static bool load_cfg(void)
 {
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
-        return false;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+
+    size_t sz = 0U;
+    esp_err_t err = nvs_get_blob(h, NVS_KEY_CFG, NULL, &sz);
+    if (err == ESP_OK && sz == sizeof(g_cfg)) {
+        err = nvs_get_blob(h, NVS_KEY_CFG, &g_cfg, &sz);
+    } else if (err == ESP_OK && sz == sizeof(omnia_wifi_cfg_v1_t)) {
+        omnia_wifi_cfg_v1_t old_cfg;
+        err = nvs_get_blob(h, NVS_KEY_CFG, &old_cfg, &sz);
+        if (err == ESP_OK) {
+            memset(&g_cfg, 0, sizeof(g_cfg));
+            g_cfg.mode = old_cfg.mode;
+            memcpy(g_cfg.sta_ssid, old_cfg.sta_ssid, sizeof(old_cfg.sta_ssid));
+            memcpy(g_cfg.sta_pass, old_cfg.sta_pass, sizeof(old_cfg.sta_pass));
+            g_cfg.ap_always = old_cfg.ap_always;
+        }
+    } else {
+        err = ESP_ERR_NVS_INVALID_LENGTH;
     }
-    size_t sz = sizeof(g_cfg);
-    const esp_err_t err = nvs_get_blob(h, NVS_KEY_CFG, &g_cfg, &sz);
 
     size_t psz = sizeof(g_ap_pass);
     (void)nvs_get_str(h, NVS_KEY_AP_PASS, g_ap_pass, &psz);
     nvs_close(h);
 
-    if (err != ESP_OK || sz != sizeof(g_cfg) || g_cfg.mode > OMNIA_WIFI_MODE_APSTA) {
-        return false;
-    }
+    if (err != ESP_OK || g_cfg.mode > OMNIA_WIFI_MODE_APSTA) return false;
     g_cfg.sta_ssid[OMNIA_WIFI_SSID_MAX] = '\0';
     g_cfg.sta_pass[OMNIA_WIFI_PASS_MAX] = '\0';
     return true;
@@ -667,6 +696,10 @@ static esp_err_t configure_sta(void)
     strncpy((char *)sta.sta.ssid, g_cfg.sta_ssid, sizeof(sta.sta.ssid) - 1U);
     strncpy((char *)sta.sta.password, g_cfg.sta_pass, sizeof(sta.sta.password) - 1U);
     sta.sta.threshold.authmode = WIFI_AUTH_OPEN;   /* открытые сети тоже допустимы */
+    sta.sta.bssid_set = g_cfg.sta_bssid_set;
+    if (g_cfg.sta_bssid_set) {
+        memcpy(sta.sta.bssid, g_cfg.sta_bssid, sizeof(sta.sta.bssid));
+    }
     sta.sta.pmf_cfg.capable    = true;
     sta.sta.pmf_cfg.required   = false;
     return esp_wifi_set_config(WIFI_IF_STA, &sta);

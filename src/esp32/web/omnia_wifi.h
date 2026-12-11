@@ -43,6 +43,8 @@ typedef struct {
     char    sta_ssid[OMNIA_WIFI_SSID_MAX + 1];
     char    sta_pass[OMNIA_WIFI_PASS_MAX + 1];
     bool    ap_always;              /* держать AP и при успешном STA */
+    uint8_t sta_bssid[6];           /* выбранная сильнейшая точка доступа */
+    bool    sta_bssid_set;
 } omnia_wifi_cfg_t;
 
 /* Одна найденная сеть — ровно то, что нужно для списка в UI. */
@@ -52,6 +54,7 @@ typedef struct {
     uint8_t channel;
     uint8_t authmode;               /* wifi_auth_mode_t, 0 = открытая */
     uint8_t secure;                 /* authmode != OPEN */
+    uint8_t bssid[6];               /* BSSID сильнейшей точки этого SSID */
 } omnia_wifi_ap_t;
 
 typedef struct {

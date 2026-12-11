@@ -54,6 +54,15 @@ int main(void)
     assert(out[0].channel == 11);
     printf("[OK] сильнейший BSSID задаёт канал: %u\n", out[0].channel);
 
+    omnia_wifi_scan_raw_t ap_choices[2] = { mk("Home", -80, 6, 3), mk("Home", -45, 11, 3) };
+    const uint8_t weak_bssid[6] = {0, 1, 2, 3, 4, 5};
+    const uint8_t strong_bssid[6] = {6, 7, 8, 9, 10, 11};
+    memcpy(ap_choices[0].bssid, weak_bssid, sizeof(weak_bssid));
+    memcpy(ap_choices[1].bssid, strong_bssid, sizeof(strong_bssid));
+    n = omnia_wifi_scan_merge(ap_choices, 2, out, 20);
+    assert(n == 1 && memcmp(out[0].bssid, strong_bssid, sizeof(strong_bssid)) == 0);
+    puts("[OK] при дедупликации сохранён BSSID сильнейшей точки");
+
     /* 3. Порядок: сильные сети первыми. */
     const omnia_wifi_scan_raw_t mixed[] = {
         mk("Weak",   -88, 1, 3),

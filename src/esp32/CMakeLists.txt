@@ -33,6 +33,7 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_web_api.c
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
+    esp32/web/omnia_radio.c
 )
 
 # Публичные заголовки компонента
@@ -58,5 +59,7 @@ set(OMNIA_ESP32_REQUIRES
     esp_wifi
     esp_netif
     esp_http_server
+    esp_http_client
+    mbedtls
 )
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/omnia_optional_tsens.cmake OPTIONAL)

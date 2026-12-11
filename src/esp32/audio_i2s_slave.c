@@ -96,6 +96,15 @@ size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames
     return to_write;
 }
 
+void omnia_audio_pcm_clear(void)
+{
+    if (!g_pools || !g_pools->pcm_ring || !g_ring_lock) return;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    g_pools->pcm_rd = g_pools->pcm_wr = 0U;
+    g_pools->pcm_filled = 0U;
+    xSemaphoreGive(g_ring_lock);
+}
+
 static void core1_i2s_feeder_task(void *arg)
 {
     (void)arg;
@@ -119,9 +128,13 @@ static void core1_i2s_feeder_task(void *arg)
         portEXIT_CRITICAL(&g_tone_lock);
 
         if (!tone_en) {
-            const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES);
-            if (got < I2S_FEED_CHUNK_FRAMES) {
-                memset(&block[got * 2U], 0, (I2S_FEED_CHUNK_FRAMES - got) * 2U * sizeof(int32_t));
+            const uint32_t silent = (silence < I2S_FEED_CHUNK_FRAMES) ? silence
+                                                                     : I2S_FEED_CHUNK_FRAMES;
+            if (silent > 0U) memset(block, 0, silent * 2U * sizeof(int32_t));
+            const size_t got = pcm_ring_pop(&block[silent * 2U], I2S_FEED_CHUNK_FRAMES - silent);
+            if (got < I2S_FEED_CHUNK_FRAMES - silent) {
+                memset(&block[(silent + got) * 2U], 0,
+                       (I2S_FEED_CHUNK_FRAMES - silent - got) * 2U * sizeof(int32_t));
             }
         } else {
             /* Хвост паузы (лид-ин старта или перестройка Fs) отдаём нулями. */
@@ -145,8 +158,8 @@ static void core1_i2s_feeder_task(void *arg)
 
         portENTER_CRITICAL(&g_tone_lock);
         /* Блок, собранный до смены Fs, не должен перезаписать обнулённую фазу. */
-        if (tone_en && fs_hz == g_fs_hz) {
-            g_tone_phase = tone_phase;
+        if (fs_hz == g_fs_hz) {
+            if (tone_en) g_tone_phase = tone_phase;
             g_silence_frames = (silence > I2S_FEED_CHUNK_FRAMES)
                                ? (silence - I2S_FEED_CHUNK_FRAMES) : 0U;
         }
@@ -218,9 +231,8 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
 }
 
 /* Смена Fs: канал I2S живёт с инициализации и НЕ пересоздаётся на лету
- * (пересоздание рвало DMA и давало «полифонию»). ESP32 здесь ведомый, частоту
- * задаёт AT32, поэтому достаточно сменить расчёт фазы: обнулить фазу и отдать
- * 100 мс нулей, пока AT32 перестраивает I2S2; дальше синус идёт с новым шагом. */
+ * (пересоздание рвало DMA). ESP32 здесь ведомый, частоту задаёт AT32: очищаем
+ * старый PCM, обновляем шаг генератора и держим 100 мс нулей на границе перестройки. */
 esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
 {
     if (fs_hz != 44100U && fs_hz != 48000U) return ESP_ERR_INVALID_ARG;
@@ -236,7 +248,14 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
     portEXIT_CRITICAL(&g_tone_lock);
 
     if (changed) {
-        ESP_LOGI(TAG, "Fs=%lu Hz: фаза тона сброшена, %u мс тишины в I2S",
+        /* Remove samples queued at the previous rate before accepting the new stream. */
+        if (g_ring_lock && g_pools) {
+            xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+            g_pools->pcm_rd = g_pools->pcm_wr = 0U;
+            g_pools->pcm_filled = 0U;
+            xSemaphoreGive(g_ring_lock);
+        }
+        ESP_LOGI(TAG, "Fs=%lu Hz: буфер очищен, %u мс тишины в I2S",
                  (unsigned long)fs_hz, (unsigned)I2S_FS_SETTLE_MS);
     }
     return ESP_OK;

@@ -16,6 +16,7 @@
 #include "omnia_tone.h"
 #include "omnia_web.h"
 #include "omnia_wifi.h"
+#include "omnia_radio.h"
 
 static const char *TAG = "omnia_main";
 
@@ -89,6 +90,10 @@ void app_main(void)
 
     /* 5. Подъём протокольного моста с DSP-процессором AT32F403ACGU7 (UART1 @ 921600 бод) */
     ESP_ERROR_CHECK(omnia_at32_bridge_init(on_usb_vbus_hotplug));
+
+    /* Интернет-радио использует уже выделенные PSRAM-кольца и Core-1 I2S feeder. */
+    ret = omnia_radio_init(&g_static_pools);
+    if (ret != ESP_OK) ESP_LOGW(TAG, "Радио-плеер не запущен: %s", esp_err_to_name(ret));
 
     /* 6. Опрос паспорта AT32F403 (проверка 224 КБ SRAM и опциональной SPI NOR Flash) */
     omnia_sys_info_t at32_info;
