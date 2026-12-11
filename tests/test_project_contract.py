@@ -250,6 +250,17 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(u, gets, f'{u} должен быть HTTP_GET')
 
 
+    def test_radio_tls_bundle_and_task_stack_budget(self):
+        """HTTPS streams attach the built-in CA bundle and keep decode off-stack."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
+        self.assertIn('.crt_bundle_attach = esp_crt_bundle_attach', radio)
+        self.assertIn('CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y', sdkconfig)
+        self.assertRegex(radio, r'#define RADIO_TASK_STACK_BYTES\s+20480U')
+        self.assertIn('RADIO_TASK_STACK_BYTES', radio)
+        self.assertIn('static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
+        self.assertNotRegex(radio, r'int16_t\s+decoded\[MINIMP3_MAX_SAMPLES_PER_FRAME\]')
+
     def test_radio_mvp_has_stream_pipeline_and_browser_controls(self):
         """Network Radio uses PSRAM MP3 buffering, HTTP APIs and browser-side discovery."""
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()

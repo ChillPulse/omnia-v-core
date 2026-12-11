@@ -22,6 +22,7 @@
 static const char *TAG = "omnia_radio";
 #define RADIO_COMPRESSED_WORK_BYTES (64U * 1024U)
 #define RADIO_HTTP_CHUNK_BYTES     2048
+#define RADIO_TASK_STACK_BYTES     20480U
 #define RADIO_NVS_NS               "radio_cfg"
 #define RADIO_NVS_URL              "user_url"
 #define RADIO_NVS_NAME             "user_name"
@@ -40,6 +41,9 @@ static char *s_decode_buffer;
 static size_t s_decode_capacity;
 static int32_t *s_pcm_block;
 static mp3dec_t s_mp3;
+/* Keep a full MP3 frame out of the radio task stack: HTTPS parsing and decode
+ * share this task while esp_http_client_perform() dispatches data callbacks. */
+static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
 static uint8_t s_playlist[4096];
 static size_t s_playlist_len;
 static size_t s_compressed_len;
@@ -185,12 +189,11 @@ static void decode_available(void)
     size_t used = 0U;
     while (used < s_compressed_len && radio_active()) {
         mp3dec_frame_info_t info;
-        int16_t decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
         const int samples = mp3dec_decode_frame(&s_mp3,
             (const uint8_t *)s_decode_buffer + used, (int)(s_compressed_len - used),
-            decoded, &info);
+            s_decoded, &info);
         if (info.frame_bytes <= 0) break;
-        if (samples > 0) write_decoded_pcm(decoded, samples, info.channels, (uint32_t)info.hz);
+        if (samples > 0) write_decoded_pcm(s_decoded, samples, info.channels, (uint32_t)info.hz);
         used += (size_t)info.frame_bytes;
     }
     if (used > 0U) {
@@ -426,7 +429,9 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     if (!s_queue) return ESP_ERR_NO_MEM;
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
-    if (xTaskCreate(radio_task, "omnia_radio", 12288U, NULL, 6U, NULL) != pdPASS) return ESP_ERR_NO_MEM;
+    /* HTTPS TLS plus the synchronous MP3 data callback needs a generous stack. */
+    if (xTaskCreate(radio_task, "omnia_radio", RADIO_TASK_STACK_BYTES, NULL, 6U, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "MP3 Internet radio worker initialized; compressed buffer is in PSRAM");
     return ESP_OK;
 }
