@@ -267,7 +267,7 @@ static void scan_collect(uint8_t status)
     }
 
     ESP_LOGI(TAG, "Скан завершён: status=%u (%s), точек=%u (num=%s, records=%s), "
-                  "тип=%s, канал STA=%u",
+                  "тип=%s, SSID STA=%s",
              (unsigned)status, status == 0U ? "OK" : "ошибка драйвера",
              (unsigned)got, esp_err_to_name(num_err), esp_err_to_name(rec_err),
              g_scan_phase == SCAN_PHASE_ACTIVE ? "active" : "passive",
