@@ -455,9 +455,33 @@ static float mute_curve_lookup(float position)
     return a + fraction * (b - a);
 }
 
+/* Рамп громкости отделён от mute: 40 мс на шаг ползунка — это «ступенька»,
+ * слышимая на слух. Громкость идёт отдельным, более длинным экспоненциальным
+ * сливом, а mute/UNMUTE и защитные переходы (Fs, источник) остаются быстрыми —
+ * их время задаётся ramp_ms и OMNIA_MUTE_FADE_MS.
+ *
+ * Слив экспоненциальный (одно-полюсный), а не линейный: при частых мелких
+ * командах от ползунка он не «догоняет» цель рывками, а плавно тянется за ней,
+ * и всегда начинается с текущего значения — щелчков на стыке шагов нет. */
+#define OMNIA_VOL_GLIDE_MS 120.0f
+/* Фейдер усиления: ~40 мс — как было до разделения, чтобы быстрые тесты и
+ * защитные сценарии выходили на цель в те же сроки. */
+#define OMNIA_VOL_SERVO_MS 40.0f
 static void update_volume_targets(omnia_dsp_ctx_t *ctx, uint16_t ramp_ms)
 {
-    ctx->gain_slewing_coeff = calc_slew_coeff(ctx->sample_rate_hz, (float)ramp_ms);
+    /* ramp_ms == 0 — исторический контракт «применить мгновенно» (инициализация,
+     * тестовые хелперы, аварийные сценарии). Его нельзя ломать глайдом: на нём
+     * держится вход в Bit-Perfect (усиление ровно 1.0 в тот же блок). Для любой
+     * обычной команды время игнорируется — громкость идёт своим сливом. */
+    if (ramp_ms == 0U) {
+        ctx->gain_slewing_coeff  = 1.0f;
+        ctx->servo_slewing_coeff = 1.0f;
+    } else {
+        ctx->gain_slewing_coeff  = calc_slew_coeff(ctx->sample_rate_hz, OMNIA_VOL_GLIDE_MS);
+        /* Фейдер «выезжает» на цель быстрее слива громкости: короткая ступенька
+         * ползунка не должна оставлять тракт тише цели на десятки миллисекунд. */
+        ctx->servo_slewing_coeff = calc_slew_coeff(ctx->sample_rate_hz, OMNIA_VOL_SERVO_MS);
+    }
     if (ctx->dc_fault_tripped) {
         ctx->target_gain_l = 0.0f;
         ctx->target_gain_r = 0.0f;
@@ -1305,8 +1329,8 @@ void omnia_dsp_process_block_i32(
         }
 
         /* --- ЗВЕНО 8b: По-сэмпловый Smoother громкости и Mute --- */
-        ctx->current_gain_l += ctx->gain_slewing_coeff * (ctx->target_gain_l - ctx->current_gain_l);
-        ctx->current_gain_r += ctx->gain_slewing_coeff * (ctx->target_gain_r - ctx->current_gain_r);
+        ctx->current_gain_l += ctx->servo_slewing_coeff * (ctx->target_gain_l - ctx->current_gain_l);
+        ctx->current_gain_r += ctx->servo_slewing_coeff * (ctx->target_gain_r - ctx->current_gain_r);
         if (fabsf(ctx->target_gain_l - ctx->current_gain_l) < 1.0e-5f) {
             ctx->current_gain_l = ctx->target_gain_l;
         }

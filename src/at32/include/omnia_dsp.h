@@ -74,7 +74,8 @@ typedef struct {
     float    current_gain_r;
     float    target_gain_l;
     float    target_gain_r;
-    float    gain_slewing_coeff;
+    float    gain_slewing_coeff;   /* Слив громкости: ~120 мс, не зависит от mute */
+    float    servo_slewing_coeff;  /* Фейдер усиления: ~40 мс, «выезд» на цель */
     /* Отдельный по-сэмпловый mute-envelope: 50 ms cosine S-curve. */
     float    mute_gain_current;
     float    mute_gain_start;

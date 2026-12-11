@@ -24,6 +24,9 @@ static const char *TAG = "omnia_at32_link";
 #define BRIDGE_RX_BUF_SIZE      2048
 #define BRIDGE_TX_BUF_SIZE      1024
 #define BRIDGE_MAX_RETRIES      3
+/* Громкость: AT32 отвечает ACK сразу после смены цели (сам слив идёт в ISR),
+ * поэтому ответ приходит за единицы миллисекунд. */
+#define BRIDGE_VOLUME_TIMEOUT_MS 60U
 #define BRIDGE_RX_PARTIAL_TIMEOUT_MS 250U /* experimental; processing gap */
 /* Keepalive. AT32 глушит тракт, если 3 с не видел НИ ОДНОГО кадра от ESP32
  * (uart_link.c: OMNIA_UART_WATCHDOG_TIMEOUT_MS 3000). Раньше PING слал только
@@ -339,8 +342,14 @@ esp_err_t omnia_at32_send_cmd_sync(uint8_t cmd, const void *payload, uint16_t le
         return ESP_ERR_INVALID_SIZE;
     }
 
+    /* Громкость — идемпотентная команда «поставить цель», и UI всё равно шлёт
+     * только последнее значение ползунка. Ретраи ей не нужны: три попытки по
+     * 400 мс занимали мост на 1.2 с, и следующая команда (в том числе MUTE)
+     * ждала в очереди — пользователь видел «залипание». Одна попытка + свежая
+     * команда вместо старой — и по задержке, и по смыслу лучше. */
+    const int max_attempts = (cmd == OMNIA_CMD_SET_VOLUME) ? 1 : BRIDGE_MAX_RETRIES;
     esp_err_t result = ESP_ERR_TIMEOUT;
-    for (int attempt = 0; attempt < BRIDGE_MAX_RETRIES; ++attempt) {
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
         bridge_arm(OMNIA_BRIDGE_WAIT_ACK, seq, cmd);
         const int sent = uart_write_bytes(BRIDGE_UART_PORT, frame, frame_bytes);
         if (sent != (int)frame_bytes) {
@@ -361,7 +370,8 @@ esp_err_t omnia_at32_send_cmd_sync(uint8_t cmd, const void *payload, uint16_t le
                 break;
             }
         }
-        ESP_LOGW(TAG, "Повтор отправки команды 0x%02X (попытка %d/%d)", cmd, attempt + 1, BRIDGE_MAX_RETRIES);
+        ESP_LOGW(TAG, "Повтор отправки команды 0x%02X (попытка %d/%d)", cmd,
+                 attempt + 1, max_attempts);
     }
     xSemaphoreGive(g_tx_mutex);
     if (mark_busy) {
@@ -397,7 +407,8 @@ esp_err_t omnia_at32_set_volume(float vol_db, float replaygain_db, float balance
         .balance       = balance,
         .ramp_ms       = ramp_ms
     };
-    return omnia_at32_send_cmd_sync(OMNIA_CMD_SET_VOLUME, &v, sizeof(v), 40U);
+    return omnia_at32_send_cmd_sync(OMNIA_CMD_SET_VOLUME, &v, sizeof(v),
+                                    BRIDGE_VOLUME_TIMEOUT_MS);
 }
 
 /* Historical API retained for source compatibility. Automatic MUTE -> Fs ->

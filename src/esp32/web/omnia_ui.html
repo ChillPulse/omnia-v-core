@@ -112,6 +112,51 @@
     --bg:#18191c; --card:#202125; --card2:#282a2f; --line:#3a3d44;
     --txt:#f4f4f6; --dim:#a8abb3; --acc:#ff5722; --warn:#ffb454;
   }
+  /* Светлая тема. Тёмные акценты (rgba) в общем CSS пришлось бы дублировать,
+     поэтому здесь переопределены и они — иначе текст на светлом фоне «слепнет». */
+  body[data-persona="daylight"]{
+    --bg:#f3f5f7; --card:#ffffff; --card2:#eef1f4; --line:#d7dde3;
+    --txt:#12181d; --dim:#5d6b77; --acc:#0b7ea8; --warn:#a86200;
+    --ok:#0f8a4d; --err:#c0392b;
+  }
+  body[data-persona="daylight"] #link{background:#eceff3}
+  body[data-persona="daylight"] #link.on{background:rgba(15,138,77,.12)}
+  body[data-persona="daylight"] #link.off{background:rgba(192,57,43,.12)}
+  body[data-persona="daylight"] #tr{background:#eceff3}
+  body[data-persona="daylight"] nav{background:#eceff3}
+  body[data-persona="daylight"] nav button.sel{background:rgba(11,126,168,.14);color:#0a5f7d}
+  body[data-persona="daylight"] button:not(.net){background:#f7f9fb}
+  body[data-persona="daylight"] button.sel{background:rgba(11,126,168,.14);color:#0a5f7d}
+  body[data-persona="daylight"] button.danger.sel{background:rgba(192,57,43,.14);color:#8e2a20}
+  body[data-persona="daylight"] .player{
+    background:linear-gradient(160deg,#ffffff,#f2f5f8 60%)}
+  body[data-persona="daylight"] .art{
+    background:radial-gradient(circle at 30% 25%,rgba(11,126,168,.18),transparent 60%),
+      radial-gradient(circle at 75% 80%,rgba(15,138,77,.14),transparent 55%),#eef2f6;
+    border-color:#dde4ea}
+  body[data-persona="daylight"] .transport button.play{background:rgba(11,126,168,.14);color:#0a5f7d}
+  body[data-persona="daylight"] .station,
+  body[data-persona="daylight"] .net{background:#f7f9fb;border-color:#dfe5eb}
+  body[data-persona="daylight"] input[type=range]::-webkit-slider-runnable-track{background:#dde4ea}
+  body[data-persona="daylight"] #toast{background:#ffffff;border-color:#cfd8df;color:var(--txt)}
+  body[data-persona="daylight"] #osd{background:rgba(255,255,255,.93);border-color:#cfd8df}
+  body[data-persona="daylight"] #osd .osd-head{color:#0a5f7d}
+
+  /* Скроллбар: на телефоне им не пользуются, но на ПК/планшете он должен быть
+     заметным и «толстым» — 14 px с контрастным бегунком и запасом по краю. */
+  html{scrollbar-width:auto;scrollbar-color:var(--acc) rgba(127,127,127,.18)}
+  ::-webkit-scrollbar{width:14px;height:14px}
+  ::-webkit-scrollbar-track{background:rgba(127,127,127,.12);border-radius:8px}
+  ::-webkit-scrollbar-thumb{background:var(--acc);border:3px solid transparent;
+    background-clip:content-box;border-radius:8px;min-height:48px}
+  ::-webkit-scrollbar-thumb:hover{background:var(--acc);border-width:2px}
+  ::-webkit-scrollbar-thumb:active{background:var(--warn);border-width:2px}
+  /* На тач-экранах браузерный скроллбар скрыт, поэтому добавляем высокую
+     «дорожку» прокрутки: жест по правому краю всегда попадает в скролл. */
+  @media (pointer:coarse){
+    html{scrollbar-width:auto}
+    ::-webkit-scrollbar{width:18px}
+  }
   .dsp-card.ready .badge{border-color:var(--acc);color:#bfe8ff}
   /* Метаданные трека: частота, кодек и честная цепочка сигнала (§5). */
   .pmeta{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:9px}
@@ -145,6 +190,11 @@
   .transport button.play{width:64px;height:64px;border-color:var(--acc);
     background:rgba(76,194,255,.16);color:#bfe8ff}
   .transport svg{width:22px;height:22px;fill:currentColor;stroke:none}
+  /* Иконка транспорта повторяет состояние тракта: звук идёт — «пауза»,
+     MUTE — «плей». Класс is-muted вешает renderPlayer(). */
+  .transport .i-play{display:none}
+  .transport button.is-muted .i-pause{display:none}
+  .transport button.is-muted .i-play{display:block}
   .bar{height:4px;border-radius:999px;background:var(--card2);overflow:hidden;margin:10px 0 6px}
   .bar i{display:block;height:100%;width:0;background:var(--acc);border-radius:999px}
   .times{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);
@@ -175,14 +225,22 @@
   ::-webkit-scrollbar-thumb:hover{background:#3b4d5e;background-clip:padding-box}
 
   /* ---------- плавающий Live OSD-монитор ---------- */
+  /* Плашка OSD перетаскиваемая: позиция задаётся через left/top в px,
+     поэтому при перетаскивании right сбрасывается из JS. */
   #osd{position:fixed;right:14px;top:calc(14px + 64px);z-index:8;width:196px;
+    touch-action:none;user-select:none;-webkit-user-select:none;
     background:rgba(16,22,27,.82);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);
     border:1px solid rgba(76,194,255,.28);border-radius:13px;padding:10px 11px;
     font-size:11px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.45);
     transition:opacity .18s}
   #osd.hide{display:none}
   #osd .osd-head{display:flex;align-items:center;justify-content:space-between;
-    font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#9fd8ff;margin-bottom:6px}
+    font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#9fd8ff;margin-bottom:6px;
+    cursor:grab;touch-action:none}
+  #osd.dragging{cursor:grabbing;box-shadow:0 14px 38px rgba(0,0,0,.55);
+    border-color:var(--acc);transition:none}
+  #osd.dragging .osd-head{cursor:grabbing}
+  #osd .grip{color:var(--dim);font-size:12px;letter-spacing:0;margin-right:2px}
   #osd .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);display:inline-block;
     margin-right:5px;animation:pulse 1.6s infinite}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
@@ -242,8 +300,11 @@
       <button id="pPrev" aria-label="Предыдущий" title="Предыдущий">
         <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3 6l9 6V6z"/></svg>
       </button>
+      <!-- Обе иконки лежат в разметке: переключение — только класс на кнопке
+           (никакой генерации разметки в JS и лишних перерисовок). -->
       <button class="play" id="pPlay" aria-label="Пауза" title="Пауза (MUTE тракта)">
-        <svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>
+        <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>
+        <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
       </button>
       <button id="pNext" aria-label="Следующий" title="Следующий">
         <svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l9 6-9 6z"/></svg>
@@ -254,6 +315,15 @@
     <div class="note" id="pNote">Управление плеером появится вместе с модулем стримера;
       сейчас кнопки управляют трактом (пауза = MUTE с мягкой рампой).</div>
   </div>
+
+  <section class="card">
+    <div class="row">
+      <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
+      <button id="muteBtn" class="danger big" style="min-width:104px">MUTE</button>
+    </div>
+    <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
+    <div class="row"><span class="note">−96 dB</span><span class="note">0 dB</span></div>
+  </section>
 
   <section class="card" style="margin-top:12px">
     <div class="lbl">Станции и треки</div>
@@ -269,19 +339,11 @@
   <section class="card">
     <div class="lbl">Источник</div>
     <div class="btns" id="srcBtns"></div>
-    <div class="note" id="srcNote">Активен вход <b>Стример</b> (сеть и Web-радио).
-      USB-DAC, MicroSD и Bluetooth — заготовки: они появятся вместе с
+    <div class="note" id="srcNote">Активен вход <b>Network</b> — сеть, Web-радио и
+      DLNA. USB-DAC, MicroSD и Bluetooth — заготовки: они появятся вместе с
       драйверами, поэтому кнопки отключены и не отправляют команд.</div>
   </section>
 
-  <section class="card">
-    <div class="row">
-      <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
-      <button id="muteBtn" class="danger big" style="min-width:104px">MUTE</button>
-    </div>
-    <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
-    <div class="row"><span class="note">−96 dB</span><span class="note">0 dB</span></div>
-  </section>
 </section>
 
 <!-- ============ Экран 2: DSP Studio ============ -->
@@ -383,6 +445,7 @@
       <button data-persona="mcintosh">McIntosh Midnight</button>
       <button data-persona="amber">Warm Tube Amber</button>
       <button data-persona="pure">Dieter Pure</button>
+      <button data-persona="daylight">Daylight Pure</button>
     </div>
     <div class="note" id="personaNote">Тема применяется в браузере мгновенно и не
       требует ни одного запроса к устройству (§8.2).</div>
@@ -532,7 +595,8 @@
 
 <!-- Плавающий OSD: поверх любого экрана, данные из того же состояния (WS/HTTP). -->
 <aside id="osd" class="hide" aria-live="off">
-  <div class="osd-head"><span><i class="dot"></i>Live OSD</span>
+  <div class="osd-head" id="osdGrip" title="Перетащите плашку">
+    <span><i class="dot"></i>Live OSD</span>
     <button id="osdClose" title="Выключить OSD" aria-label="Выключить OSD">×</button>
     <span id="osdTr">—</span></div>
   <div class="kv"><span>CPU AT32</span><b id="o1">—</b></div>
@@ -649,7 +713,7 @@ window.addEventListener("hashchange", () => {
  * Amber, Dieter Pure. Меняются CSS-переменные, поэтому переключение мгновенное
  * и бесплатное для ESP32.
  */
-const PERSONAS = ["obsidian", "mcintosh", "amber", "pure"];
+const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight"];
 function applyPersona(name, remember){
   if (PERSONAS.indexOf(name) < 0) name = "obsidian";
   document.body.dataset.persona = name;
@@ -691,7 +755,7 @@ document.querySelectorAll("#ringBtns button").forEach(b => {
  * USB-DAC, MicroSD и Bluetooth показываются, но отключены — драйверов ещё нет,
  * поэтому и команду они не отправляют (никаких «кнопок-обманок»). */
 const SRC = [
-  {id:"esp32", name:"Стример",  on:true},
+  {id:"esp32", name:"Network",  on:true},
   {id:"usb",   name:"USB-DAC",  on:false},
   {id:"sd",    name:"MicroSD",  on:false},
   {id:"bt",    name:"Bluetooth",on:false}
@@ -788,6 +852,11 @@ function render(){
    * Раньше условие было только про activeElement, но на телефоне фокус уходит
    * с range сразу после touchend — и опрос каждую секунду возвращал бегунок
    * к старому vol_db. */
+  /* Желаемое состояние MUTE: пока команда в полёте, показываем намерение
+   * пользователя, а не устаревший статус. Используется и в плеере. */
+  const shownMuted = (muteDesired !== null && audioPendingCount > 0)
+    ? muteDesired : !!state.muted;
+
   /* EVT_STATUS несёт current_vol_db (рампа) и target_vol_db (подтверждённая цель).
    * Локальное значение остаётся владельцем бегунка до ACK + статуса с этой целью. */
   const volumeStatusConfirms = volTargetDb !== null &&
@@ -810,7 +879,6 @@ function render(){
   if (!volDragging && !volAckPending && volLocal === null) {
     $("vol").value = volShow;
   }
-  const shownMuted = (muteDesired !== null && audioPendingCount > 0) ? muteDesired : !!state.muted;
   $("muteBtn").textContent = shownMuted ? "СНЯТЬ MUTE" : "MUTE";
   $("muteBtn").classList.toggle("sel", shownMuted);
 
@@ -852,7 +920,7 @@ function render(){
   $("at32ToneBtn").disabled = !on;
   $("at32ToneBtn").classList.toggle("sel", at32);
   $("at32ToneNote").textContent = at32
-    ? "Синус генерирует аудиоядро; возврат — кнопкой или выбором входа «Стример» на главной."
+    ? "Синус генерирует аудиоядро; возврат — кнопкой или выбором входа «Network» на главной."
     : "Синус генерирует само аудиоядро — проверка ЦАПа без ESP32 в пути сигнала.";
 
   renderPlayer();
@@ -879,8 +947,9 @@ function renderPlayerOffline(){
 
 function renderPlayer(){
   const st = state;
-  const muted = !!st.muted;
-  const srcName = {esp32:"Стример", usb:"USB-DAC", bt:"Bluetooth",
+  const muted = (muteDesired !== null && audioPendingCount > 0)
+    ? muteDesired : !!st.muted;
+  const srcName = {esp32:"Network", usb:"USB-DAC", bt:"Bluetooth",
                    sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
   $("pTrack").textContent = muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток");
   $("pArtist").textContent = "источник: " + srcName +
@@ -889,8 +958,11 @@ function renderPlayer(){
   $("pBar").style.width = muted ? "0%" : "100%";
   $("pPos").textContent = muted ? "—:—" : "LIVE";
   $("pDur").textContent = muted ? "MUTE" : "LIVE";
-  $("pPlay").classList.toggle("sel", muted);
-  $("pPlay").title = muted ? "Снять паузу (MUTE)" : "Пауза (MUTE тракта)";
+  /* Центральная кнопка: MUTE — значит звук стоит, показываем «плей» (можно
+   * снять), звук идёт — показываем «пауза». */
+  $("pPlay").classList.toggle("is-muted", muted);
+  $("pPlay").setAttribute("aria-label", muted ? "Играть" : "Пауза");
+  $("pPlay").title = muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)";
   /* Честная цепочка сигнала (§8.5): что реально происходит с потоком сейчас. */
   $("pFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
   $("pCodec").textContent = "PCM 24-bit";
@@ -1076,8 +1148,12 @@ function scanQuiet(){
 async function tick(){
   if (scanQuiet()) return;
   if (wsConnected) return;      /* при живом WS поллинг не нужен вообще */
+  /* Пока пользователь ведёт бегунок, полный /api/state не нужен: он тянет
+   * JSON с метриками и сетевыми полями, а экран всё равно перерисовывается
+   * из локального значения. Лёгкий срез даёт телефону и ESP32 передышку. */
+  const path = volDragging ? "/api/state?light=1" : "/api/state";
   try {
-    state = await api("/api/state");
+    state = await api(path);
     render();
   } catch(e){
     if (scanQuiet()) return;    // сканирование Wi-Fi временно глушит ответы радио
@@ -1154,8 +1230,8 @@ async function confirmVolumeStatus(generation){
  *  5) ошибка -> честно возвращаемся к состоянию с устройства.
  */
 $("vol").addEventListener("pointerdown", () => { volDragging = true; });
-window.addEventListener("pointerup", () => { volDragging = false; });
-window.addEventListener("pointercancel", () => { volDragging = false; });
+window.addEventListener("pointerup", () => { volDragging = false; volDragLastSent = null; });
+window.addEventListener("pointercancel", () => { volDragging = false; volDragLastSent = null; });
 
 $("vol").oninput = e => {
   const v = +e.target.value;
@@ -1194,7 +1270,33 @@ $("vol").oninput = e => {
         }
       });
   }, 140);
+
+  /* Пока палец на бегунке, шаг 0.5 дБ — это очень мелко: за жест набегают
+   * десятки значений. Отправляем их с той же частотой, что и дебаунс, но
+   * только когда значение реально изменилось: AT32 всё равно сливает цель
+   * экспоненциально, поэтому лишние команды только занимают UART. */
+  if (volDragging) scheduleVolumeDuringDrag();
 };
+
+let volDragTimer = null, volDragLastSent = null;
+function scheduleVolumeDuringDrag(){
+  if (volDragTimer !== null) return;
+  volDragTimer = setTimeout(() => {
+    volDragTimer = null;
+    if (!volDragging || volPending === null) return;
+    if (volAckPending) return;              /* предыдущая ещё в полёте */
+    if (volDragLastSent !== null && Math.abs(volDragLastSent - volPending) < 0.5) return;
+    volDragLastSent = volPending;
+    const v = volPending;
+    volTargetDb = v;
+    volAckPending = true;
+    volAckReceived = false;
+    ++volCommandGeneration;
+    api("/api/volume", {db:v})
+      .then(() => { volAckReceived = true; confirmVolumeStatus(volCommandGeneration); })
+      .catch(() => { volAckPending = false; volAckReceived = false; });
+  }, 120);
+}
 
 let blTimer = null;
 /* Перетаскивание держит бегунок «в руках» пользователя: pointerdown/up ловят и
@@ -1229,19 +1331,35 @@ $("bl").oninput = e => {
   }, 160);
 };
 
-$("muteBtn").onclick = () => {
+/* MUTE и транспорт шлются МИМО общей очереди send(): её ждал предыдущий
+ * /api/state- или volume-запрос, и кнопка «залипала» на секунду. Команда
+ * идемпотентна по цели, а UI сразу рисует желаемое состояние (muteDesired),
+ * поэтому ждать подтверждения, чтобы показать нажатие, не нужно. */
+function sendMute(desired){
+  muteDesired = desired;
+  if (!audioPendingCount) audioPendingCount++;
+  render();
+  return api("/api/mute", {on:desired, hard:true})
+    .catch(e => { toast(e.message, "bad"); muteDesired = null; })
+    .finally(() => {
+      audioPendingCount = Math.max(0, audioPendingCount - 1);
+      if (audioPendingCount === 0) muteDesired = null;
+      render();
+      tick();                 /* подтянуть состояние, не блокируя жест */
+    });
+}
+
+function toggleMute(hard){
   if (!state) return;
-  muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted);
-  send("/api/mute", {on:muteDesired, hard:true});
-};
+  const current = (muteDesired !== null && audioPendingCount > 0) ? muteDesired : !!state.muted;
+  sendMute(!current);
+}
+
+$("muteBtn").onclick = () => toggleMute(true);
 
 /* Плеер: пока это транспорт стенда — пауза это MUTE с мягкой рампой,
  * переключение треков меняет источник. API остаются прежними. */
-$("pPlay").onclick = () => {
-  if (!state) return;
-  muteDesired = !(muteDesired !== null ? muteDesired : !!state.muted);
-  send("/api/mute", {on:muteDesired, hard:true});
-};
+$("pPlay").onclick = () => toggleMute(true);
 $("pPrev").onclick = () => send("/api/source", {src:"esp32"});
 $("pNext").onclick = () => send("/api/source", {src:"tone"});
 
@@ -1287,6 +1405,96 @@ $("osdClose").onclick = () => {
 function osdOn(){
   return $("osdSw").checked;
 }
+
+/* ---------- перетаскивание Live OSD ----------
+ * Плашка живёт в position:fixed, поэтому координаты держим в left/top в px и
+ * жёстко ограничиваем их видимой областью: утащить её за край и «потерять»
+ * нельзя. Позиция запоминается в localStorage и переживает перезагрузку.
+ * pointer-события покрывают и мышь, и палец на тачскрине одним кодом.
+ */
+const OSD_POS_KEY = "omnia.osdPos";
+let osdDrag = null;
+
+function osdClamp(x, y){
+  const box = $("osd");
+  const w = box.offsetWidth || 196, h = box.offsetHeight || 120;
+  const maxX = Math.max(0, window.innerWidth - w - 4);
+  const maxY = Math.max(0, window.innerHeight - h - 4);
+  return {x: Math.min(Math.max(0, x), maxX), y: Math.min(Math.max(0, y), maxY)};
+}
+
+function osdApplyPos(pos){
+  const box = $("osd");
+  if (!pos) {                       /* позиция по умолчанию — правый верх */
+    box.style.left = ""; box.style.top = "";
+    box.style.right = ""; box.style.removeProperty("top");
+    return;
+  }
+  const p = osdClamp(pos.x, pos.y);
+  box.style.right = "auto";
+  box.style.left = p.x + "px";
+  box.style.top = p.y + "px";
+}
+
+function osdSavePos(x, y){
+  try { localStorage.setItem(OSD_POS_KEY, JSON.stringify({x:Math.round(x), y:Math.round(y)})); }
+  catch(e){}
+}
+
+function osdLoadPos(){
+  try {
+    const raw = localStorage.getItem(OSD_POS_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (typeof p.x === "number" && typeof p.y === "number") return p;
+  } catch(e){}
+  return null;
+}
+
+const osdGrip = $("osdGrip");
+osdGrip.addEventListener("pointerdown", e => {
+  /* Клик по крестику — не повод начинать перетаскивание. */
+  if (e.target && e.target.id === "osdClose") return;
+  const box = $("osd");
+  const r = box.getBoundingClientRect();
+  osdDrag = {dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false};
+  box.classList.add("dragging");
+  box.style.right = "auto";
+  box.style.left = r.left + "px";
+  box.style.top = r.top + "px";
+  try { osdGrip.setPointerCapture(e.pointerId); } catch(err){}
+  e.preventDefault();
+});
+osdGrip.addEventListener("pointermove", e => {
+  if (!osdDrag) return;
+  const p = osdClamp(e.clientX - osdDrag.dx, e.clientY - osdDrag.dy);
+  const box = $("osd");
+  box.style.left = p.x + "px";
+  box.style.top = p.y + "px";
+  osdDrag.moved = true;
+  e.preventDefault();
+});
+function osdEndDrag(e){
+  if (!osdDrag) return;
+  const box = $("osd");
+  const r = box.getBoundingClientRect();
+  const moved = osdDrag.moved;
+  osdDrag = null;
+  box.classList.remove("dragging");
+  if (moved) osdSavePos(r.left, r.top);
+  try { osdGrip.releasePointerCapture(e.pointerId); } catch(err){}
+}
+osdGrip.addEventListener("pointerup", osdEndDrag);
+osdGrip.addEventListener("pointercancel", osdEndDrag);
+/* Поворот экрана/сужение окна может сделать сохранённую позицию невидимой —
+ * подтягиваем плашку обратно в кадр. */
+window.addEventListener("resize", () => {
+  if (osdDrag) return;
+  if (!osdLoadPos()) return;
+  const box = $("osd");
+  const r = box.getBoundingClientRect();
+  osdApplyPos({x:r.left, y:r.top});
+});
 $("osdSw").onchange = () => {
   try { localStorage.setItem("omnia.osd", $("osdSw").checked ? "1" : "0"); } catch(e){}
   renderOsd();
@@ -1414,6 +1622,8 @@ $("wifiForget").onclick = async () => {
 /* Настройки экрана и OSD запоминаются между открытиями: инженерные состояния
  * не должны сбрасываться при обновлении страницы. */
 try { $("osdSw").checked = localStorage.getItem("omnia.osd") === "1"; } catch(e){}
+
+osdApplyPos(osdLoadPos());
 
 /* Тема и режим кольца восстанавливаются из браузера: это чисто клиентские
  * настройки, устройство о них не знает и не тратит на них ни байта. */
