@@ -80,6 +80,12 @@ static portMUX_TYPE        g_scan_mux = portMUX_INITIALIZER_UNLOCKED;
  * запускает фоновая задача. */
 static SemaphoreHandle_t   g_scan_wake;
 static volatile bool       g_scan_pending;
+/* Результат, добытый в обработчике WIFI_EVENT_SCAN_DONE, но ещё не разобранный.
+ * Разбор живёт в задаче скана: у sys_evt стек ~3 КБ, и массив
+ * wifi_ap_record_t[OMNIA_WIFI_SCAN_MAX] (~2.6 КБ) плюс форматирование лога
+ * валили плату в Panic/stack overflow прямо в обработчике события. */
+static volatile bool       g_scan_done_pending;
+static volatile uint8_t    g_scan_done_status;
 
 #define WIFI_SCAN_TIMEOUT_MS 20000U
 /* Пауза между HTTP-ответом «scanning» и реальным esp_wifi_scan_start(): ответ
@@ -202,6 +208,21 @@ static scan_phase_t     g_scan_phase = SCAN_PHASE_ACTIVE;
 static volatile uint8_t g_scan_last_status;   /* scan_done.status для лога/UI */
 static char             g_scan_ssid[OMNIA_WIFI_SSID_MAX + 1];
 
+/* Копирование SSID в C-строку. Драйвер отдаёт ровно 32 байта и НЕ гарантирует
+ * нуль в конце: имя из 32 символов занимает всё поле ssid[32]. Длину поэтому
+ * всегда ограничиваем (cap - 1) и завершающий '\0' ставим безусловно — иначе
+ * strcmp/printf читают за границей структуры. */
+static void copy_ssid(char *dst, size_t cap, const uint8_t *src, size_t src_len)
+{
+    if (dst == NULL || cap == 0U) return;
+    if (src_len > cap - 1U) src_len = cap - 1U;
+    size_t i = 0;
+    for (; i < src_len && src[i] != '\0'; ++i) {
+        dst[i] = (char)src[i];
+    }
+    dst[i] = '\0';
+}
+
 static void scan_store_ap(uint8_t idx, const char *ssid, int8_t rssi,
                           uint8_t channel, uint8_t authmode)
 {
@@ -223,8 +244,7 @@ static void scan_prepend_current(void)
     if (rec.ssid[0] == '\0') return;
 
     char ssid[OMNIA_WIFI_SSID_MAX + 1];
-    strncpy(ssid, (const char *)rec.ssid, sizeof(ssid) - 1U);
-    ssid[sizeof(ssid) - 1U] = '\0';
+    copy_ssid(ssid, sizeof(ssid), rec.ssid, sizeof(rec.ssid));
     g_status.rssi = rec.rssi;
 
     taskENTER_CRITICAL(&g_scan_mux);
@@ -247,9 +267,10 @@ static void scan_prepend_current(void)
     taskEXIT_CRITICAL(&g_scan_mux);
 }
 
-/* Забирает результат скана. Вызывается из обработчика события (задача Wi-Fi).
- * Если активный проход не дал ничего — поднимаем флаг, и та же задача скана
- * делает пассивный повтор (сообщение в задачу, не второй esp_wifi_* вызов). */
+/* Забирает результат скана. Вызывается ТОЛЬКО из задачи скана (wifi_scan_task),
+ * а не из обработчика события: там стек sys_evt ~3 КБ. Если активный проход не
+ * дал ничего — поднимаем флаг, и та же задача делает пассивный повтор
+ * (сообщение в задачу, не второй esp_wifi_* вызов). */
 static void scan_collect(uint8_t status)
 {
     g_scan_last_status = status;
@@ -258,8 +279,10 @@ static void scan_collect(uint8_t status)
     const esp_err_t num_err = esp_wifi_scan_get_ap_num(&n);   /* n — счётчик драйвера */
 
     /* esp_wifi_scan_get_ap_records() освобождает внутренний буфер драйвера —
-     * вызывать обязательно, иначе следующий скан не начнётся. */
-    wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
+     * вызывать обязательно, иначе следующий скан не начнётся.
+     * Буфер статический: 20 записей wifi_ap_record_t — это ~2.6 КБ, держать их
+     * на стеке задачи незачем (именно этот массив в sys_evt и валил плату). */
+    static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
     uint16_t got = OMNIA_WIFI_SCAN_MAX;
     const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&got, recs);
     if (rec_err != ESP_OK) {
@@ -291,10 +314,10 @@ static void scan_collect(uint8_t status)
         return;
     }
 
-    omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];
+    static omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];   /* только задача скана */
     for (uint16_t i = 0; i < got && i < OMNIA_WIFI_SCAN_MAX; ++i) {
         memset(&raw[i], 0, sizeof(raw[i]));
-        strncpy(raw[i].ssid, (const char *)recs[i].ssid, sizeof(raw[i].ssid) - 1U);
+        copy_ssid(raw[i].ssid, sizeof(raw[i].ssid), recs[i].ssid, sizeof(recs[i].ssid));
         raw[i].rssi     = recs[i].rssi;
         raw[i].channel  = recs[i].primary;
         raw[i].authmode = (uint8_t)recs[i].authmode;
@@ -304,7 +327,7 @@ static void scan_collect(uint8_t status)
      * host-тестом: роутер и репитер вещают один SSID с разных BSSID, а в списке
      * нужна одна строка с сильнейшим уровнем. Работаем в локальном буфере, чтобы
      * не держать блокировку во время строковых операций. */
-    omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];
+    static omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];  /* только задача скана */
     const uint8_t out_n = omnia_wifi_scan_merge(raw, got, merged, OMNIA_WIFI_SCAN_MAX);
 
     taskENTER_CRITICAL(&g_scan_mux);
@@ -387,6 +410,16 @@ static void wifi_scan_task(void *arg)
     (void)arg;
     while (1) {
         if (xSemaphoreTake(g_scan_wake, portMAX_DELAY) != pdTRUE) continue;
+
+        /* Готовый результат разбираем здесь, а не в sys_evt. */
+        if (g_scan_done_pending) {
+            const uint8_t status = g_scan_done_status;
+            g_scan_done_pending = false;
+            scan_collect(status);
+            g_status.scan_busy = 0U;
+            continue;   /* заявка (если была) разбудит следующим кругом */
+        }
+
         vTaskDelay(pdMS_TO_TICKS(WIFI_SCAN_DELAY_MS));
         g_scan_pending = false;
 
@@ -530,14 +563,18 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             break;
         }
         case WIFI_EVENT_SCAN_DONE: {
-            /* status и число точек пишем в лог сразу: диагностика в COM4 должна
-             * быть видна даже если UI не открыт. */
+            /* Обработчик обязан быть КОРОТКИМ: событие приходит в sys_evt-задаче
+             * со стеком ~3 КБ. Раньше здесь же вызывался разбор списка с
+             * буфером wifi_ap_record_t[20] (~2.6 КБ) и форматированием имён —
+             * плата уходила в Panic/stack overflow сразу после
+             * «Скан завершён: status=0». Теперь только фиксируем факт и будим
+             * задачу скана (стек 6 КБ): забор записей, слияние и лог — в ней. */
             const wifi_event_sta_scan_done_t *sd =
                 (const wifi_event_sta_scan_done_t *)data;
-            const uint8_t status = sd ? sd->status : 0xFFU;
-            scan_collect(status);
-            g_scan_started_tick = 0U;
-            g_status.scan_busy = 0U;
+            g_scan_done_status  = sd ? (uint8_t)sd->status : 0xFFU;
+            g_scan_done_pending = true;
+            g_scan_started_tick = 0U;   /* watchdog больше не нужен */
+            if (g_scan_wake) (void)xSemaphoreGive(g_scan_wake);
             break;
         }
         case WIFI_EVENT_AP_START:
@@ -707,7 +744,7 @@ esp_err_t omnia_wifi_start(void)
     if (!g_scan_wake) {
         g_scan_wake = xSemaphoreCreateBinary();
         if (!g_scan_wake ||
-            xTaskCreate(wifi_scan_task, "wifi_scan", 4096, NULL, 5, NULL) != pdPASS) {
+            xTaskCreate(wifi_scan_task, "wifi_scan", 6144, NULL, 5, NULL) != pdPASS) {
             ESP_LOGE(TAG, "Не удалось создать задачу скана — скан недоступен");
             g_scan_wake = NULL;
         }
