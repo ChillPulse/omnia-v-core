@@ -25,6 +25,8 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "nvs.h"
+
 #include "omnia_esp32.h"
 #include "omnia_protocol.h"
 #include "lcd_st7789.h"
@@ -104,6 +106,62 @@ static bool check_csrf(httpd_req_t *req)
 }
 
 /* ==========================================================================
+ *  Яркость экрана: запрошенное значение
+ * ==========================================================================
+ *
+ * Дисплей может быть ещё не подключён (стенд, пайка), но пользователь уже
+ * двигает ползунок. Поэтому храним ЗАПРОШЕННУЮ яркость отдельно от применённой
+ * ШИМ: она живёт в RAM и NVS, отдаётся в /api/state вместе с признаком
+ * applied. Иначе ползунок в UI отпрыгивал: состояние возвращало 0 % (или то,
+ * что осталось в драйвере), и бегунок ехал назад.
+ */
+#define OMNIA_WEB_BL_NS       "omnia_cfg"
+#define OMNIA_WEB_BL_KEY      "bl_pct"
+#define OMNIA_WEB_BL_DEFAULT  100U
+
+static uint8_t s_bl_target = OMNIA_WEB_BL_DEFAULT;   /* 0..100 %, что просили */
+static bool    s_bl_loaded;                         /* NVS уже прочитан */
+
+static void bl_load_once(void)
+{
+    if (s_bl_loaded) return;
+    s_bl_loaded = true;   /* читаем NVS ровно один раз, даже если он пуст */
+
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t pct = 0U;
+    if (nvs_get_u8(h, OMNIA_WEB_BL_KEY, &pct) == ESP_OK && pct <= 100U) {
+        s_bl_target = pct;
+    }
+    nvs_close(h);
+}
+
+static void bl_save(uint8_t pct)
+{
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, OMNIA_WEB_BL_KEY, pct) == ESP_OK) {
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
+/* Запрошенная яркость 0..100 % (последнее значение из Web-UI). */
+uint8_t omnia_web_backlight_target(void)
+{
+    bl_load_once();
+    return s_bl_target;
+}
+
+/* Применена ли запрошенная яркость к ШИМ: экран подключён, подсветка настроена
+ * и драйвер уже знает то же значение. */
+bool omnia_web_backlight_applied(void)
+{
+    return omnia_lcd_backlight_ready() &&
+           omnia_lcd_get_backlight() == omnia_web_backlight_target();
+}
+
+/* ==========================================================================
  *  Сборка состояния
  * ========================================================================== */
 
@@ -177,6 +235,17 @@ static const char *wifi_state_name(omnia_wifi_state_t st)
 /* Общий сборщик JSON состояния: его используют и GET /api/state, и WebSocket. */
 esp_err_t omnia_web_build_state(char *out, size_t cap)
 {
+    /* Страховка для случая «Web-UI ответил раньше LCD»: lcd_init() поднимает
+     * подсветку на 100 %, а пользователь уже выбрал, скажем, 40 %. Применяем
+     * запрошенное значение, как только подсветка стала доступна. */
+    static bool bl_restored;
+    if (!bl_restored && omnia_lcd_backlight_ready()) {
+        bl_restored = true;
+        if (omnia_lcd_get_backlight() != omnia_web_backlight_target()) {
+            (void)omnia_lcd_set_backlight(omnia_web_backlight_target());
+        }
+    }
+
     omnia_at32_status_t st;
     /* Истина — свежий EVT_STATUS AT32. Устаревший статус не выдаём за текущий:
      * UI должен показать «связь с AT32 потеряна», а не замороженную картинку. */
@@ -206,7 +275,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"bit_perfect\":%s,\"vbus\":%s,\"usb_port\":%u,"
             "\"dc_fault\":%s,\"clips\":%u,\"cpu_pct\":%u,"
             "\"amp_pwr\":%s,\"amp_mute_mode\":%u,"
-            "\"backlight\":%u,\"ws\":%s,"
+            "\"backlight\":%u,\"backlight_applied\":%s,\"ws\":%s,"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
@@ -226,7 +295,8 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned)st.cpu_load_percent,
             st.amp_pwr_enabled ? "true" : "false",
             (unsigned)st.amp_mute_mode,
-            (unsigned)omnia_lcd_get_backlight(),
+            (unsigned)omnia_web_backlight_target(),
+            omnia_web_backlight_applied() ? "true" : "false",
             omnia_ws_has_clients() ? "true" : "false",
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
@@ -238,10 +308,13 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
     } else {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
+            "\"backlight\":%u,\"backlight_applied\":%s,"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
+            (unsigned)omnia_web_backlight_target(),
+            omnia_web_backlight_applied() ? "true" : "false",
             omnia_tone_is_running() ? "true" : "false",
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
@@ -468,17 +541,24 @@ static esp_err_t h_backlight(httpd_req_t *req)
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
 
+    const uint8_t want = (uint8_t)(pct + 0.5f);
+
+    /* Запрошенное значение запоминаем ВСЕГДА (RAM + NVS), даже если экрана ещё
+     * нет: ползунок в UI должен показывать то, что выбрал пользователь, и после
+     * перезагрузки/пайки дисплея яркость восстановится. */
+    s_bl_target = want;
+    bl_save(want);
+
     /* Дисплей может быть не подключён (стенд без экрана) — это не ошибка
-     * команды: запрос корректен, просто применять некуда. */
-    esp_err_t err = omnia_lcd_set_backlight((uint8_t)(pct + 0.5f));
-    if (err == ESP_ERR_INVALID_STATE) {
-        return send_json(req, 200, "{\"ok\":true,\"applied\":false}");
-    }
-    if (err != ESP_OK) {
-        return send_err(req, OMNIA_WEB_ERR_AT32);
-    }
+     * команды: запрос корректен, просто применять пока некуда. */
+    const esp_err_t err = omnia_lcd_set_backlight(want);
     omnia_ws_notify();
-    return send_json(req, 200, "{\"ok\":true,\"applied\":true}");
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        return send_json(req, 200, omnia_web_backlight_applied()
+                                         ? "{\"ok\":true,\"applied\":true}"
+                                         : "{\"ok\":true,\"applied\":false}");
+    }
+    return send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
 static esp_err_t h_wifi_get(httpd_req_t *req)

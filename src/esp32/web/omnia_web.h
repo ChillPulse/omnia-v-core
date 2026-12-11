@@ -33,6 +33,12 @@ void omnia_web_stop(void);
 /* Полный JSON состояния — один и тот же для GET /api/state и для WebSocket. */
 esp_err_t omnia_web_build_state(char *out, size_t cap);
 
+/* Запрошенная яркость экрана (0..100 %) и признак того, что она уже применена
+ * к ШИМ. Значение живёт в RAM + NVS, поэтому ползунок в Web-UI не отпрыгивает
+ * назад, даже когда дисплей ещё не подключён (applied == false). */
+uint8_t omnia_web_backlight_target(void);
+bool omnia_web_backlight_applied(void);
+
 /* Разрешён ли Origin для WebSocket: свой адрес (IP, omnia.local, mDNS-имя)
  * либо localhost. Чужие origin отбиваются — это CSRF-защита WS-канала. */
 bool omnia_web_origin_allowed(const char *origin);

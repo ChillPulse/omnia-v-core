@@ -15,11 +15,21 @@
   body{margin:0;background:var(--bg);color:var(--txt);
     font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
     padding:14px 14px calc(20px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto}
-  header{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+  header{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
   h1{font-size:19px;margin:0;letter-spacing:.14em;font-weight:600}
-  #link{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--dim)}
+  /* Шапка = брендинг: имя продукта и живой статус ядра DSP, а транспорт
+   * (WS/HTTP) — отдельной пилюлей рядом. Никакой техники в шапке: подробности
+   * (в т.ч. связь с аудиоядром UART1) живут в диагностике сервисного меню. */
+  .brand{display:flex;flex-direction:column;line-height:1.05;margin-right:auto}
+  .brand span{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim)}
+  #link{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--dim);
+    white-space:nowrap}
   #link.on{color:var(--ok);background:rgba(61,220,132,.12)}
   #link.off{color:var(--err);background:rgba(255,95,86,.12)}
+  #tr{font-size:11px;padding:3px 8px;border-radius:999px;background:var(--card2);color:var(--dim);
+    letter-spacing:.06em;white-space:nowrap}
+  #tr.ws{color:#bfe8ff;background:rgba(76,194,255,.14)}
+  #tr.http{color:var(--warn);background:rgba(255,180,84,.14)}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
   .lbl{font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--dim);margin-bottom:10px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -81,8 +91,12 @@
 </head>
 <body>
 <header>
-  <h1>OMNIA</h1>
-  <span id="link">связь…</span>
+  <div class="brand">
+    <h1>DSP V-Core</h1>
+    <span>OMNIA Flagship Streamer</span>
+  </div>
+  <span id="link">Link…</span>
+  <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
 </header>
 
 <!-- Громкость -->
@@ -108,7 +122,7 @@
     <button data-fs="44100">44.1 кГц</button>
     <button data-fs="48000">48 кГц</button>
   </div>
-  <div class="note" id="fsNote">Смена Fs перестраивает I2S2 на AT32; тракт на время перестройки глушится.</div>
+  <div class="note" id="fsNote">Смена Fs перестраивает тактовый мастер; тракт на время перестройки глушится.</div>
 </section>
 
 <!-- Сервисное меню: всё инженерное, что не нужно при обычном прослушивании -->
@@ -139,7 +153,7 @@
       <b id="blTxt" style="font-variant-numeric:tabular-nums">—</b>
     </div>
     <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
-    <div class="note" id="blNote">ШИМ 5 кГц. Недоступно, если дисплей не подключён.</div>
+    <div class="note" id="blNote">ШИМ 5 кГц. Значение сохраняется, даже если дисплей ещё не подключён.</div>
 
     <div class="lbl" style="margin-top:16px">Wi-Fi</div>
     <div class="kv"><span>Состояние</span><b id="wifiState">—</b></div>
@@ -168,6 +182,8 @@
     </details>
 
     <div class="lbl" style="margin-top:16px">Диагностика</div>
+    <div class="kv"><span>Связь с аудиоядром (AT32, UART1)</span><b id="dBus">—</b></div>
+    <div class="kv"><span>Канал состояния</span><b id="dTr">—</b></div>
     <div class="kv"><span>Загрузка CPU</span><b id="dCpu">—</b></div>
     <div class="kv"><span>Клипы лимитера</span><b id="dClips">—</b></div>
     <div class="kv"><span>DC-авария</span><b id="dDc">—</b></div>
@@ -188,6 +204,10 @@ let volDragging = false, volPending = null, volAckPending = false, volAckReceive
 /* Скан не только блокирует повторный запуск, но и приостанавливает фоновые
  * запросы UI: во время активного скана радио занято эфиром, и параллельный
  * HTTP-трафик (опрос /api/state, WebSocket) мешает драйверу завершить проход. */
+/* Яркость: как и громкость, значение держит пользователь. Пока идёт
+ * перетаскивание или не пришёл ответ на команду, состояние с устройства
+ * НЕ двигает бегунок — иначе он отпрыгивает назад. */
+let blDragging = false, blPending = null;
 let scanBusy = false, scanQuietUntil = 0;
 const SCAN_QUIET_MS = 3000;
 let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
@@ -253,13 +273,29 @@ function renderSrc(){
   });
 }
 
+/* Шапка: статус ядра DSP и канал его состояния.
+ * «No Link» — именно про внутреннюю шину к аудиоядру, а не про Wi-Fi:
+ * страница-то уже открыта, значит сеть работает. */
+function renderHeader(){
+  const on = !!(state && state.online);
+  $("link").textContent = on ? "DSP V-Core • Active" : "DSP V-Core • No Link";
+  $("link").className = on ? "on" : "off";
+  $("link").title = on
+    ? "Аудиоядро DSP отвечает по внутренней шине"
+    : "Нет ответа по внутренней шине от аудиоядра";
+
+  const tr = $("tr");
+  tr.textContent = wsConnected ? "WebSocket" : "HTTP";
+  tr.className = wsConnected ? "ws" : "http";
+  tr.title = wsConnected
+    ? "Состояние приходит по WebSocket-пушу"
+    : "WebSocket недоступен — состояние опрашивается по HTTP раз в секунду";
+}
+
 function render(){
   if (!state) return;
   const on = state.online;
-  /* WS-транспорт подписываем, чтобы на стенде было видно, какой канал живёт. */
-  $("link").textContent = on ? "AT32 на связи" : "AT32 не отвечает";
-  $("link").title = wsConnected ? "WebSocket" : "HTTP-фолбэк (без WS)";
-  $("link").className = on ? "on" : "off";
+  renderHeader();
 
   /* AT32 молчит: управлять нечем, но Wi-Fi остаётся рабочим (сменить сеть
    * можно и без AT32) — поэтому блокируем только аудио-контролы, а карточку
@@ -270,15 +306,12 @@ function render(){
   $("mclkSw").disabled = !on || !(state.mclk && state.mclk.known);
   if (!on) {
     $("volTxt").textContent = "—";
-    if (typeof state.backlight === "number") {
-      $("bl").value = state.backlight;
-      $("blTxt").textContent = state.backlight + " %";
-    }
+    /* Яркость от экрана не зависит — рисуем её и без аудиоядра. */
+    renderBacklight();
     $("toneBtn").textContent = "Тестовый тон";
     $("toneInfo").textContent = "";
-    $("link").textContent = "AT32 не отвечает";
-    $("link").className = "off";
     renderWifi();
+    renderDiag();
     return;
   }
 
@@ -324,7 +357,7 @@ function render(){
   sw.disabled = !m.known;
   sw.checked = !!m.on;
   $("mclkNote").textContent = m.known ? (m.on ? "включён (256·Fs)" : "выключен (3-wire)")
-                                      : "AT32 старше 2.4.9 — состояние неизвестно";
+                                      : "Ядро старше 2.4.9 — состояние неизвестно";
   $("mclkWarn").classList.toggle("hide", !m.known);
 
   const toneActive = !!(state.tone && state.tone.active);
@@ -340,12 +373,32 @@ function render(){
   $("dVbus").textContent = state.vbus ? "есть" : "нет";
   $("dBp").textContent = state.bit_perfect ? "да" : "нет";
 
-  $("bl").value = state.backlight;
-  $("blTxt").textContent = state.backlight + " %";
-  $("bl").disabled = false;
-  $("blNote").classList.remove("warn");
-
+  renderBacklight();
   renderWifi();
+  renderDiag();
+}
+
+/* Ползунок яркости. Пользователь — хозяин значения, пока тянет бегунок или
+ * пока не пришёл ответ на команду; состояние с устройства в это время бегунок
+ * не трогает (та же логика, что у громкости). */
+function renderBacklight(){
+  if (!state || typeof state.backlight !== "number") return;
+  const applied = state.backlight_applied !== false;
+  if (!blDragging && blPending === null) {
+    $("bl").value = state.backlight;
+    $("blTxt").textContent = state.backlight + " %";
+  }
+  $("blNote").textContent = applied
+    ? "ШИМ 5 кГц."
+    : "Экран не подключён — значение сохранено и применится после пайки.";
+  $("blNote").classList.toggle("warn", !applied);
+}
+
+/* Диагностика «Сервисного меню»: здесь AT32 упоминается явно. */
+function renderDiag(){
+  const on = !!(state && state.online);
+  $("dBus").textContent = on ? "AT32 отвечает" : "AT32 не отвечает";
+  $("dTr").textContent = wsConnected ? "WebSocket" : "HTTP (фолбэк)";
 }
 
 function renderWifi(){
@@ -563,22 +616,36 @@ $("vol").oninput = e => {
 };
 
 let blTimer = null;
+/* Перетаскивание держит бегунок «в руках» пользователя: pointerdown/up ловят и
+ * мышь, и тач, а oninput — частые промежуточные значения. */
+$("bl").addEventListener("pointerdown", () => { blDragging = true; });
+$("bl").addEventListener("pointerup", () => { blDragging = false; });
+$("bl").addEventListener("pointercancel", () => { blDragging = false; });
+$("bl").onblur = () => { blDragging = false; };
+
 $("bl").oninput = e => {
   const v = +e.target.value;
+  blDragging = true;
+  blPending = v;                    /* состояние не должно откатывать бегунок */
   $("blTxt").textContent = v + " %";
   clearTimeout(blTimer);
   blTimer = setTimeout(async () => {
     try {
       const r = await api("/api/backlight", {percent:v});
       if (r && r.applied === false) {
-        $("blNote").textContent = "Дисплей не подключён — яркость не применить";
+        $("blNote").textContent = "Экран не подключён — значение сохранено и применится после пайки.";
         $("blNote").classList.add("warn");
       } else {
-        $("blNote").textContent = "ШИМ 5 кГц. Недоступно, если дисплей не подключён.";
+        $("blNote").textContent = "ШИМ 5 кГц.";
         $("blNote").classList.remove("warn");
       }
-    } catch(err){ toast(err.message, "bad"); }
-  }, 120);
+    } catch(err){
+      toast(err.message, "bad");
+      blDragging = false;           /* не залипаем в «тяну» навсегда */
+    } finally {
+      blPending = null;
+    }
+  }, 160);
 };
 
 $("muteBtn").onclick = () => {
