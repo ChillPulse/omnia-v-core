@@ -203,6 +203,23 @@ class ProjectContract(unittest.TestCase):
                            f'маршрутов {len(routes)}: лимит по умолчанию (8) '
                            'перестал быть узким местом — проверьте комментарий')
 
+        # Контракт включает корневую страницу и оба метода radio API.
+        self.assertRegex(web, r'\{\s*\.uri\s*=\s*"/"\s*,\s*\.method\s*=\s*HTTP_GET')
+        self.assertEqual(sum(uri == '/api/radio' for uri in routes), 2,
+                         'оба radio-маршрута (GET и POST) должны занимать слоты')
+        radio_methods = re.findall(
+            r'\{\s*\.uri\s*=\s*"/api/radio"\s*,\s*\.method\s*=\s*(HTTP_\w+)', web)
+        self.assertCountEqual(radio_methods, ['HTTP_GET', 'HTTP_POST'])
+
+        # HTTPD занимает ещё 3 внутренних lwIP sockets сверх клиентского лимита.
+        open_sockets = re.search(r'config\.max_open_sockets\s*=\s*(\d+)', web)
+        lwip_sockets = re.search(r'^CONFIG_LWIP_MAX_SOCKETS=(\d+)$',
+                                 (ROOT / 'sdkconfig.defaults').read_text(), re.MULTILINE)
+        self.assertIsNotNone(open_sockets, 'HTTPD max_open_sockets должен быть явным')
+        self.assertIsNotNone(lwip_sockets, 'lwIP socket limit должен быть задан явно')
+        self.assertLessEqual(int(open_sockets.group(1)) + 3, int(lwip_sockets.group(1)),
+                             'HTTPD требует max_open_sockets + 3 lwIP sockets')
+
         # Ошибка регистрации не должна молча проглатываться
         self.assertIn('registered != route_count', web)
 
@@ -256,7 +273,7 @@ class ProjectContract(unittest.TestCase):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        self.assertIn('config.max_open_sockets  = 14;', web)
+        self.assertIn('config.max_open_sockets  = 10;', web)
         self.assertIn('config.recv_wait_timeout = 5;', web)
         self.assertIn('config.send_wait_timeout = 5;', web)
         self.assertIn('config.lru_purge_enable = true;', web)

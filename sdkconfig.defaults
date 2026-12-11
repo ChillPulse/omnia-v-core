@@ -38,6 +38,9 @@ CONFIG_ESP_LCD_I80_ENABLE_DEBUG_LOG=n
 # задачи: компоненты собираются только когда их вызывают.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=256
+# HTTPD reserves 3 sockets internally; LWIP_MAX_SOCKETS=16 allows 10 HTTP clients
+# while leaving headroom for the radio HTTP client and other network sockets.
+CONFIG_LWIP_MAX_SOCKETS=16
 # WebSocket состояния (httpd_ws_*): мгновенный пуш вместо HTTP-поллинга.
 # Отключать нельзя: маршрут /ws живёт под CONFIG_HTTPD_WS_SUPPORT.
 CONFIG_HTTPD_WS_SUPPORT=y

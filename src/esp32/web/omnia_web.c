@@ -933,12 +933,15 @@ esp_err_t omnia_web_start(void)
     config.lru_purge_enable = true;   /* один телефон + ноутбук: старые сокеты чистим */
     config.stack_size       = 8192;   /* JSON + TLS-free, но с запасом на snprintf */
     /* Browser tab + phone + keep-alive/scan requests must not evict one another. */
-    config.max_open_sockets  = 14;
+    /* ESP-IDF HTTPD needs max_open_sockets + 3 lwIP sockets internally.
+     * sdkconfig.defaults raises LWIP_MAX_SOCKETS to 16; leave socket headroom
+     * for radio streaming and other network clients. */
+    config.max_open_sockets  = 10;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
     config.uri_match_fn     = httpd_uri_match_wildcard;
-    /* КРИТИЧНО: в HTTPD_DEFAULT_CONFIG() max_uri_handlers = 8, а маршрутов 13
-     * (было 14 после добавления /api/wifi/scan). Лишние молча не регистрировались:
+    /* КРИТИЧНО: HTTPD_DEFAULT_CONFIG() даёт только 8 URI slots, а сейчас
+     * подключено 17 маршрутов, включая radio и WebSocket. Лишние молча не регистрировались:
      * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
