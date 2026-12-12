@@ -120,6 +120,24 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -o /tmp/omnia-test-radio-parser-san
 /tmp/omnia-test-radio-parser-san
 
+echo "== Host: compressed audio byte ring =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_byte_ring.c src/esp32/web/omnia_byte_ring.c -o /tmp/omnia-test-byte-ring
+/tmp/omnia-test-byte-ring
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web tests/test_byte_ring.c src/esp32/web/omnia_byte_ring.c \
+  -o /tmp/omnia-test-byte-ring-san
+/tmp/omnia-test-byte-ring-san
+
+echo "== Host: adaptive PCM prebuffer/underrun gate =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
+  tests/test_pcm_prebuffer.c src/esp32/omnia_pcm_prebuffer.c -o /tmp/omnia-test-pcm-prebuffer
+/tmp/omnia-test-pcm-prebuffer
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/include tests/test_pcm_prebuffer.c src/esp32/omnia_pcm_prebuffer.c \
+  -o /tmp/omnia-test-pcm-prebuffer-san
+/tmp/omnia-test-pcm-prebuffer-san
+
 echo "== Host: minimp3 frame scratch stays off the radio task stack =="
 gcc -O2 -Wall -Wextra -Werror -fstack-usage -c tests/test_radio_decoder_stack.c \
   -o /tmp/omnia-radio-decoder-stack.o

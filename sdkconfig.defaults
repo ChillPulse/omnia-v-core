@@ -9,11 +9,18 @@ CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 
-# Octal PSRAM 8 МБ @ 80 МГц с выделением через heap_caps_malloc(MALLOC_CAP_SPIRAM)
+# Octal PSRAM 8 МБ @ 80 МГц. В IDF v5.3 SPIRAM_USE_MALLOC и
+# SPIRAM_USE_CAPS_ALLOC — взаимоисключающие варианты одной Kconfig choice;
+# heap_caps_malloc(MALLOC_CAP_SPIRAM) остаётся доступен и в режиме MALLOC.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
-CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Требуется для EXT_RAM_BSS_ATTR у радио/Web scratch (не для I2S DMA).
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# IDF v5.3 разрешает внешний allocator при SPIRAM_USE_MALLOC/CAPS_ALLOC.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
 # Кэши ядра для минимальной латентности декодирования и LVGL 60 FPS
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

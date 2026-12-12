@@ -256,15 +256,21 @@ class ProjectContract(unittest.TestCase):
         sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
         self.assertIn('.crt_bundle_attach = esp_crt_bundle_attach', radio)
         self.assertIn('CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y', sdkconfig)
-        self.assertRegex(radio, r'#define RADIO_TASK_STACK_BYTES\s+20480U')
-        self.assertIn('RADIO_TASK_STACK_BYTES', radio)
-        self.assertIn('static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
+        self.assertRegex(radio, r'#define RADIO_NETWORK_TASK_STACK_BYTES\s+20480U')
+        self.assertIn('RADIO_NETWORK_TASK_STACK_BYTES', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
         self.assertIn('#define MINIMP3_STATIC_SCRATCH', radio)
+        self.assertIn('#define MINIMP3_STATIC_SCRATCH_ATTR EXT_RAM_BSS_ATTR', radio)
         self.assertIn('uint32_t generation;', radio)
         self.assertIn('s_worker.command.generation != s_submit_generation', radio)
         self.assertNotRegex(radio, r'int16_t\s+decoded\[MINIMP3_MAX_SAMPLES_PER_FRAME\]')
+        self.assertIn('CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y', sdkconfig)
+        self.assertIn('CONFIG_SPIRAM_USE_MALLOC=y', sdkconfig)
+        self.assertIn('CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y', sdkconfig)
+        self.assertIn('CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y', sdkconfig)
+        self.assertNotIn('CONFIG_SPIRAM_USE_CAPS_ALLOC=y', sdkconfig)
         minimp3 = (ROOT / 'src/esp32/third_party/minimp3.h').read_text()
-        self.assertIn('static mp3dec_scratch_t scratch;', minimp3)
+        self.assertIn('static MINIMP3_STATIC_SCRATCH_ATTR mp3dec_scratch_t s_mp3dec_scratch;', minimp3)
 
     def test_radio_first_data_guards_and_i2s_prerequisites(self):
         """Reject null HTTP events/ring locks before touching stream buffers."""
@@ -275,6 +281,8 @@ class ProjectContract(unittest.TestCase):
                       radio.index('static bool extract_playlist_url(')]
         self.assertIn('if (!evt)', event)
         self.assertIn('(evt->data_len < 0 || (evt->data_len > 0 && !evt->data))', event)
+        self.assertIn('evt->event_id != HTTP_EVENT_ON_FINISH', event)
+        self.assertIn('!stream_active(s_worker.generation)', event)
         self.assertIn('omnia_radio_playlist_append(', event)
         self.assertNotIn('memcpy(s_playlist +', event)
         self.assertIn('!g_ring_lock', audio)
@@ -296,9 +304,14 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(token, radio)
         self.assertIn('icy-metaint', parser)
         self.assertIn('StreamTitle', parser)
-        self.assertIn('static omnia_radio_parser_t s_parser;', radio)
-        self.assertIn('static radio_worker_buffers_t s_worker;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static omnia_radio_parser_t s_parser;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static radio_worker_buffers_t s_worker;', radio)
+        self.assertIn('radio_decoder_task', radio)
+        self.assertIn('compressed_ring_write', radio)
+        self.assertIn('OMNIA_COMPRESSED_RING_BYTES', radio)
         self.assertIn('esp32/web/omnia_radio_parser.c', cmake)
+        self.assertIn('esp32/web/omnia_byte_ring.c', cmake)
+        self.assertIn('esp32/omnia_pcm_prebuffer.c', cmake)
         self.assertIn('"/api/radio"', web)
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
@@ -307,6 +320,41 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('radioControl("resume")', ui)
         self.assertIn('radioControl("stop")', ui)
         self.assertGreaterEqual(ui.count('url:"https://'), 6)
+
+    def test_radio_pipeline_decouples_http_decode_and_rebuffers_after_underrun(self):
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        prebuffer = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        main = (ROOT / 'src/esp32/main.c').read_text()
+        pools = (ROOT / 'src/esp32/include/omnia_esp32.h').read_text()
+        event = radio[radio.index('static esp_err_t http_event('):
+                      radio.index('static bool extract_playlist_url(')]
+        audio_path = radio[radio.index('static bool audio_bytes('):
+                           radio.index('static esp_err_t http_event(')]
+
+        self.assertIn('audio_stream_bytes', event)
+        self.assertIn('compressed_ring_write', audio_path)
+        self.assertNotIn('mp3dec_decode_frame', event)
+        self.assertNotIn('decode_available', event)
+        self.assertIn('xTaskCreate(radio_decoder_task', radio)
+        self.assertIn('xTaskCreate(radio_task', radio)
+        self.assertIn('omnia_audio_pcm_stream_reset(false)', radio)
+        self.assertIn('pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES', radio)
+        self.assertIn('pools->pcm_size < OMNIA_PCM_RING_BYTES', radio)
+        self.assertIn('OMNIA_COMPRESSED_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', main)
+        self.assertIn('OMNIA_PCM_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', main)
+        self.assertIn('#define OMNIA_COMPRESSED_RING_BYTES     (1536U * 1024U)', pools)
+        self.assertIn('#define OMNIA_PCM_RING_BYTES            (2560U * 1024U)', pools)
+        self.assertIn('omnia_pcm_prebuffer_try_start', audio)
+        self.assertIn('omnia_pcm_prebuffer_note_underrun', audio)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       1500U',
+                      (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2000U',
+                      (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
+        self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
+        self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
+        self.assertIn('MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT', audio)
 
     def test_http_sockets_and_bssid_lock(self):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
@@ -618,8 +666,19 @@ class ProjectContract(unittest.TestCase):
                       (ROOT / 'src/esp32/at32_bridge.c').read_text())
         self.assertIn('on_status_updated();', (ROOT / 'src/esp32/at32_bridge.c').read_text())
 
-        # Origin проверяется, handshake делает сам httpd
+        # Origin проверяется; handshake не пытается читать ещё несуществующий WS-кадр.
         self.assertIn('omnia_web_origin_allowed', ws)
+        handler = ws[ws.index('esp_err_t omnia_ws_handler('):]
+        self.assertIn('httpd_ws_get_fd_info(req->handle, fd)', handler)
+        self.assertIn('req->sess_ctx != &s_ws_session_marker', handler)
+        self.assertIn('req->sess_ctx = &s_ws_session_marker;', handler)
+        self.assertNotIn('if (req->method == HTTP_GET)', handler)
+        self.assertLess(handler.index('if (first_callback)'),
+                        handler.index('httpd_ws_recv_frame(req'))
+        self.assertIn('recv_errno == EAGAIN', handler)
+        self.assertIn('recv_errno == EWOULDBLOCK', handler)
+        self.assertIn('keeping session', handler)
+        self.assertIn('return ESP_FAIL; /* non-retryable receive errors', handler)
         self.assertIn('.is_websocket = true', web)
         self.assertIn('omnia_ws_bind(s_server)', web)
         self.assertIn('bool omnia_web_origin_allowed(const char *origin)', web + (ROOT / 'src/esp32/web/omnia_web.h').read_text())

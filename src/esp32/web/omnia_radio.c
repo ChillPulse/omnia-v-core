@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -15,21 +16,24 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "omnia_protocol.h"
+#include "omnia_byte_ring.h"
 #include "omnia_radio_parser.h"
-/* This task is the exclusive MP3 decoder owner. minimp3's frame scratch is
- * ~17 KiB, so opt into its non-reentrant static-scratch mode. */
+/* The decoder task is the exclusive minimp3 owner. Its large frame scratch is
+ * static PSRAM BSS rather than a 17 KiB internal task-stack allocation. */
 #define MINIMP3_STATIC_SCRATCH
+#define MINIMP3_STATIC_SCRATCH_ATTR EXT_RAM_BSS_ATTR
 #define MINIMP3_IMPLEMENTATION
 #include "../third_party/minimp3.h"
 
 static const char *TAG = "omnia_radio";
-#define RADIO_COMPRESSED_WORK_BYTES (64U * 1024U)
-#define RADIO_HTTP_CHUNK_BYTES      2048U
-#define RADIO_TASK_STACK_BYTES      20480U
-#define RADIO_NVS_NS                "radio_cfg"
-#define RADIO_NVS_URL               "user_url"
-#define RADIO_NVS_NAME              "user_name"
-#define RADIO_PCM_SAMPLES_PER_FRAME 1152U
+#define RADIO_DECODE_WINDOW_BYTES      (16U * 1024U)
+#define RADIO_HTTP_CHUNK_BYTES         2048U
+#define RADIO_NETWORK_TASK_STACK_BYTES 20480U
+#define RADIO_DECODER_TASK_STACK_BYTES 8192U
+#define RADIO_NVS_NS                   "radio_cfg"
+#define RADIO_NVS_URL                  "user_url"
+#define RADIO_NVS_NAME                 "user_name"
+#define RADIO_PCM_SAMPLES_PER_FRAME    1152U
 
 typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
 typedef struct {
@@ -41,33 +45,40 @@ typedef struct {
 
 typedef struct {
     radio_cmd_t command;
+    uint32_t generation;
     char url[OMNIA_RADIO_URL_CAP];
     char station[OMNIA_RADIO_STATION_CAP];
     char next_url[OMNIA_RADIO_URL_CAP];
     uint8_t audio_chunk[RADIO_HTTP_CHUNK_BYTES];
-    size_t compressed_len;
 } radio_worker_buffers_t;
 
 static omnia_static_pools_t *s_pools;
 static QueueHandle_t s_queue;
 static SemaphoreHandle_t s_submit_lock;
+static SemaphoreHandle_t s_compressed_lock;
+static SemaphoreHandle_t s_decoder_reset_ack;
+static TaskHandle_t s_decoder_task;
 static radio_cmd_t s_submit_command;
 static uint32_t s_submit_generation;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_stream_mux = portMUX_INITIALIZER_UNLOCKED;
 static omnia_radio_status_t s_state;
 static volatile bool s_paused;
 static volatile bool s_stop_requested;
 static bool s_pause_muted;
-static char *s_decode_buffer;
-static size_t s_decode_capacity;
-static int32_t s_pcm_block_storage[RADIO_PCM_SAMPLES_PER_FRAME * 2U];
+static uint32_t s_stream_generation;
+static uint32_t s_decoder_ack_generation;
+static uint32_t s_compressed_generation; /* protected by s_compressed_lock */
+static bool s_compressed_eof;             /* protected by s_compressed_lock */
+static omnia_byte_ring_t s_compressed_ring;
+EXT_RAM_BSS_ATTR static uint8_t s_decode_window[RADIO_DECODE_WINDOW_BYTES];
+EXT_RAM_BSS_ATTR static int32_t s_pcm_block_storage[RADIO_PCM_SAMPLES_PER_FRAME * 2U];
 static int32_t *s_pcm_block = s_pcm_block_storage;
+EXT_RAM_BSS_ATTR static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
 static mp3dec_t s_mp3;
-static radio_worker_buffers_t s_worker;
-static omnia_radio_parser_t s_parser;
-/* Large, re-used stream/decoder workspaces are static rather than nested on the
- * radio task stack while TLS, HTTP callbacks and MP3 decode are active. */
-static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
+EXT_RAM_BSS_ATTR static radio_worker_buffers_t s_worker;
+EXT_RAM_BSS_ATTR static omnia_radio_parser_t s_parser;
+/* Non-DMA workspaces live in external BSS; I2S keeps its feeder block internal. */
 static uint32_t s_fs_hz = 48000U;
 
 static size_t bounded_strlen(const char *text, size_t cap)
@@ -86,6 +97,130 @@ static void copy_text(char *dst, size_t cap, const char *src)
 static bool radio_active(void)
 {
     return !s_stop_requested;
+}
+
+static uint32_t current_stream_generation(void)
+{
+    portENTER_CRITICAL(&s_stream_mux);
+    const uint32_t generation = s_stream_generation;
+    portEXIT_CRITICAL(&s_stream_mux);
+    return generation;
+}
+
+static void set_stream_generation(uint32_t generation)
+{
+    portENTER_CRITICAL(&s_stream_mux);
+    s_stream_generation = generation;
+    portEXIT_CRITICAL(&s_stream_mux);
+}
+
+static uint32_t decoder_ack_generation(void)
+{
+    portENTER_CRITICAL(&s_stream_mux);
+    const uint32_t generation = s_decoder_ack_generation;
+    portEXIT_CRITICAL(&s_stream_mux);
+    return generation;
+}
+
+static void acknowledge_decoder_reset(uint32_t generation)
+{
+    portENTER_CRITICAL(&s_stream_mux);
+    s_decoder_ack_generation = generation;
+    portEXIT_CRITICAL(&s_stream_mux);
+    if (s_decoder_reset_ack) (void)xSemaphoreGive(s_decoder_reset_ack);
+}
+
+static bool stream_active(uint32_t generation)
+{
+    return radio_active() && current_stream_generation() == generation;
+}
+
+static void compressed_ring_reset(uint32_t generation)
+{
+    if (!s_compressed_lock) return;
+    if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return;
+    omnia_byte_ring_clear(&s_compressed_ring);
+    s_compressed_generation = generation;
+    s_compressed_eof = false;
+    xSemaphoreGive(s_compressed_lock);
+    if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+}
+
+static void compressed_ring_mark_eof(uint32_t generation)
+{
+    if (!s_compressed_lock) return;
+    if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return;
+    if (s_compressed_generation == generation) s_compressed_eof = true;
+    xSemaphoreGive(s_compressed_lock);
+    if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+}
+
+static bool compressed_ring_write(const uint8_t *data, size_t len,
+                                  uint32_t generation)
+{
+    if (len == 0U) return true;
+    if (!data || !s_compressed_lock) return false;
+
+    size_t offset = 0U;
+    while (offset < len) {
+        if (!stream_active(generation)) return false;
+        if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return false;
+        size_t written = 0U;
+        if (s_compressed_generation == generation && stream_active(generation)) {
+            written = omnia_byte_ring_write(&s_compressed_ring, data + offset,
+                                            len - offset);
+        }
+        xSemaphoreGive(s_compressed_lock);
+        if (written > 0U) {
+            offset += written;
+            if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+            continue;
+        }
+        if (!stream_active(generation)) return false;
+        /* The compressed PSRAM ring is full: pause the HTTP callback until the
+         * independent decoder frees space, preserving TCP backpressure. */
+        if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    return true;
+}
+
+static size_t compressed_ring_peek(uint8_t *dst, size_t cap,
+                                   uint32_t generation, bool *eof)
+{
+    if (eof) *eof = false;
+    if (!dst || cap == 0U || !s_compressed_lock) return 0U;
+    if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return 0U;
+    size_t copied = 0U;
+    if (s_compressed_generation == generation) {
+        copied = omnia_byte_ring_peek(&s_compressed_ring, dst, cap);
+        if (eof) *eof = s_compressed_eof;
+    }
+    xSemaphoreGive(s_compressed_lock);
+    return copied;
+}
+
+static bool compressed_ring_consume(size_t len, uint32_t generation)
+{
+    if (!s_compressed_lock) return false;
+    if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return false;
+    const bool same_stream = s_compressed_generation == generation;
+    const size_t consumed = same_stream
+        ? omnia_byte_ring_consume(&s_compressed_ring, len) : 0U;
+    xSemaphoreGive(s_compressed_lock);
+    return same_stream && consumed == len;
+}
+
+static bool wait_for_decoder_reset(uint32_t generation)
+{
+    while (current_stream_generation() == generation) {
+        if (decoder_ack_generation() == generation) return true;
+        if (!s_decoder_reset_ack ||
+            xSemaphoreTake(s_decoder_reset_ack, pdMS_TO_TICKS(100)) != pdTRUE) {
+            continue;
+        }
+    }
+    return false;
 }
 
 static bool has_suffix_ci(const char *text, const char *suffix)
@@ -114,7 +249,7 @@ static void set_state(omnia_radio_state_t state, const char *error)
 static esp_err_t queue_command(radio_cmd_kind_t kind,
                                const char *url, const char *station)
 {
-    if (!s_queue || !s_submit_lock ||
+    if (!s_queue || !s_submit_lock || !s_compressed_lock || !s_decoder_task ||
         xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -126,9 +261,13 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     copy_text(s_submit_command.url, sizeof(s_submit_command.url), url);
     copy_text(s_submit_command.station, sizeof(s_submit_command.station), station);
     s_stop_requested = true;
+    set_stream_generation(s_submit_generation);
     s_paused = false;
     s_pause_muted = false;
-    omnia_audio_pcm_clear();
+    /* Disable producers before flushing. The decoder acknowledges this epoch
+     * before a new network request can re-enable PCM writes. */
+    omnia_audio_pcm_stream_reset(false);
+    compressed_ring_reset(s_submit_generation);
 
     portENTER_CRITICAL(&s_state_mux);
     s_state.state = (kind == RADIO_CMD_PLAY) ? OMNIA_RADIO_CONNECTING : OMNIA_RADIO_STOPPED;
@@ -186,10 +325,11 @@ static esp_err_t set_audio_rate(uint32_t hz)
     return err;
 }
 
-static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uint32_t hz)
+static void write_decoded_pcm(const int16_t *pcm, int samples, int channels,
+                              uint32_t hz, uint32_t generation)
 {
-    if (!pcm || !s_pcm_block || samples <= 0 ||
-        samples > 1152 || (channels != 1 && channels != 2) || !radio_active()) return;
+    if (!pcm || !s_pcm_block || samples <= 0 || samples > 1152 ||
+        (channels != 1 && channels != 2) || !stream_active(generation)) return;
     if (hz != 44100U && hz != 48000U) {
         set_state(OMNIA_RADIO_ERROR, "поток MP3 не 44.1/48 кГц");
         s_stop_requested = true;
@@ -200,7 +340,7 @@ static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uin
         s_stop_requested = true;
         return;
     }
-    if (s_paused) return;
+    if (s_paused || !stream_active(generation)) return;
     for (int i = 0; i < samples; ++i) {
         const int16_t l = pcm[i * channels];
         const int16_t r = (channels == 1) ? l : pcm[i * channels + 1];
@@ -208,98 +348,111 @@ static void write_decoded_pcm(const int16_t *pcm, int samples, int channels, uin
         s_pcm_block[i * 2 + 1] = (int32_t)r * 65536;
     }
     int offset = 0;
-    while (offset < samples && radio_active()) {
-        const size_t written = omnia_audio_pcm_write(&s_pcm_block[offset * 2], (size_t)(samples - offset));
+    while (offset < samples && !s_paused && stream_active(generation)) {
+        const size_t written = omnia_audio_pcm_write(&s_pcm_block[offset * 2],
+                                                      (size_t)(samples - offset));
         offset += (int)written;
-        if (offset < samples) vTaskDelay(pdMS_TO_TICKS(3));
+        if (offset < samples && stream_active(generation))
+            vTaskDelay(pdMS_TO_TICKS(3));
     }
 }
 
-static void decode_available(void)
+static void radio_decoder_task(void *arg)
 {
-    if (!s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
-        s_worker.compressed_len > s_decode_capacity) {
-        set_state(OMNIA_RADIO_ERROR, "MP3 ring buffer is not initialized");
-        s_stop_requested = true;
-        return;
-    }
-    size_t used = 0U;
-    while (used < s_worker.compressed_len && radio_active()) {
-        mp3dec_frame_info_t info;
-        const size_t available = s_worker.compressed_len - used;
-        const int samples = mp3dec_decode_frame(&s_mp3,
-            (const uint8_t *)s_decode_buffer + used, (int)available,
-            s_decoded, &info);
-        if (info.frame_bytes <= 0) break;
-        if ((size_t)info.frame_bytes > available) {
-            set_state(OMNIA_RADIO_ERROR, "повреждённый MP3-фрейм");
-            s_stop_requested = true;
-            break;
-        }
-        if (samples > 0) write_decoded_pcm(s_decoded, samples, info.channels, (uint32_t)info.hz);
-        used += (size_t)info.frame_bytes;
-    }
-    if (used > 0U) {
-        memmove(s_decode_buffer, s_decode_buffer + used, s_worker.compressed_len - used);
-        s_worker.compressed_len -= used;
-    }
-    if (s_worker.compressed_len > s_decode_capacity - RADIO_HTTP_CHUNK_BYTES) {
-        /* Corrupt/no-sync stream: retain only a bounded tail for the next sync. */
-        if (s_worker.compressed_len >= 4U) {
-            memmove(s_decode_buffer,
-                    s_decode_buffer + s_worker.compressed_len - 4U, 4U);
-            s_worker.compressed_len = 4U;
-        } else {
-            s_worker.compressed_len = 0U;
-        }
-    }
-}
+    (void)arg;
+    uint32_t generation = 0U;
+    mp3dec_init(&s_mp3);
 
-static void audio_bytes(const uint8_t *data, size_t len)
-{
-    if (!s_parser.audio_mode || len == 0U) return;
-    if (!data || !s_decode_buffer || s_decode_capacity < RADIO_HTTP_CHUNK_BYTES ||
-        s_worker.compressed_len > s_decode_capacity) {
-        set_state(OMNIA_RADIO_ERROR, "radio input buffer is not initialized");
-        s_stop_requested = true;
-        return;
-    }
-    size_t i = 0U;
-    while (i < len && radio_active()) {
-        size_t take = len - i;
-        const size_t available = s_decode_capacity - s_worker.compressed_len;
-        if (take > available) take = available;
-        if (take == 0U) {
-            decode_available();
-            if (s_worker.compressed_len > s_decode_capacity) {
-                set_state(OMNIA_RADIO_ERROR, "radio compressed buffer overflow");
+    for (;;) {
+        const uint32_t requested_generation = current_stream_generation();
+        if (requested_generation != generation) {
+            generation = requested_generation;
+            mp3dec_init(&s_mp3);
+            /* Queue submission disabled PCM writes. We are now the sole decoder
+             * and have left any old write loop, so this epoch is safe to flush. */
+            omnia_audio_pcm_stream_reset(false);
+            acknowledge_decoder_reset(generation);
+            continue;
+        }
+        if (!radio_active()) {
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        bool eof = false;
+        const size_t available = compressed_ring_peek(
+            s_decode_window, sizeof(s_decode_window), generation, &eof);
+        if (current_stream_generation() != generation) continue;
+        if (available == 0U) {
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        mp3dec_frame_info_t info = {0};
+        const int samples = mp3dec_decode_frame(&s_mp3, s_decode_window,
+                                                 (int)available, s_decoded, &info);
+        if (current_stream_generation() != generation) continue;
+
+        if (info.frame_bytes > 0) {
+            const size_t consumed = (size_t)info.frame_bytes;
+            if (consumed > available) {
+                set_state(OMNIA_RADIO_ERROR, "повреждённый MP3-фрейм");
                 s_stop_requested = true;
-                return;
+                continue;
+            }
+            if (!compressed_ring_consume(consumed, generation)) continue;
+            if (samples > 0) {
+                write_decoded_pcm(s_decoded, samples, info.channels,
+                                  (uint32_t)info.hz, generation);
             }
             continue;
         }
-        memcpy(s_decode_buffer + s_worker.compressed_len, data + i, take);
-        s_worker.compressed_len += take;
-        i += take;
-        decode_available();
+
+        if (eof) {
+            /* Do not carry a truncated tail into a later HTTP response. */
+            (void)compressed_ring_consume(available, generation);
+            mp3dec_init(&s_mp3);
+        } else if (available >= sizeof(s_decode_window)) {
+            /* The decoder could not find sync in a full window. Discard all but
+             * a short suffix that may contain a split MPEG header. */
+            (void)compressed_ring_consume(available - 4U, generation);
+        } else {
+            /* Incomplete frame: wait for the network worker to append bytes. */
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
     }
 }
 
-static void audio_stream_bytes(const uint8_t *data, size_t len)
+static bool audio_bytes(const uint8_t *data, size_t len)
 {
-    if (!s_parser.audio_mode || len == 0U) return;
+    if (!s_parser.audio_mode || len == 0U) return true;
+    if (!data) {
+        set_state(OMNIA_RADIO_ERROR, "radio input buffer is not initialized");
+        s_stop_requested = true;
+        return false;
+    }
+    if (!compressed_ring_write(data, len, s_worker.generation)) {
+        if (stream_active(s_worker.generation)) {
+            set_state(OMNIA_RADIO_ERROR, "radio compressed ring write failed");
+            s_stop_requested = true;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool audio_stream_bytes(const uint8_t *data, size_t len)
+{
+    if (!s_parser.audio_mode || len == 0U) return true;
     if (!data) {
         set_state(OMNIA_RADIO_ERROR, "radio HTTP data is null");
         s_stop_requested = true;
-        return;
+        return false;
     }
-    if (s_parser.icy_interval == 0U) {
-        audio_bytes(data, len);
-        return;
-    }
+    if (s_parser.icy_interval == 0U) return audio_bytes(data, len);
 
     size_t offset = 0U;
-    while (offset < len && radio_active()) {
+    while (offset < len && stream_active(s_worker.generation)) {
         size_t consumed = 0U;
         size_t audio_len = 0U;
         if (!omnia_radio_icy_feed(&s_parser, data + offset, len - offset,
@@ -307,17 +460,18 @@ static void audio_stream_bytes(const uint8_t *data, size_t len)
                                   sizeof(s_worker.audio_chunk), &audio_len)) {
             set_state(OMNIA_RADIO_ERROR, "повреждённые ICY-метаданные");
             s_stop_requested = true;
-            return;
+            return false;
         }
         if (s_parser.title_updated) update_title(s_parser.title);
-        if (audio_len > 0U) audio_bytes(s_worker.audio_chunk, audio_len);
-        if (consumed == 0U && audio_len == 0U) {
+        if (audio_len > 0U && !audio_bytes(s_worker.audio_chunk, audio_len)) return false;
+        if (consumed == 0U) {
             set_state(OMNIA_RADIO_ERROR, "ICY-парсер не продвинул поток");
             s_stop_requested = true;
-            return;
+            return false;
         }
         offset += consumed;
     }
+    return offset == len || !stream_active(s_worker.generation);
 }
 
 static esp_err_t http_event(esp_http_client_event_t *evt)
@@ -325,6 +479,12 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
     if (!evt) {
         ESP_LOGE(TAG, "HTTP client delivered a null event");
         return ESP_ERR_INVALID_ARG;
+    }
+    /* A replaced/stopped station must not let late response headers mutate the
+     * new station's parser or status. ON_FINISH only marks EOF for its epoch. */
+    if (evt->event_id != HTTP_EVENT_ON_FINISH &&
+        !stream_active(s_worker.generation)) {
+        return ESP_FAIL;
     }
     if (evt->event_id == HTTP_EVENT_ON_DATA &&
         (evt->data_len < 0 || (evt->data_len > 0 && !evt->data))) {
@@ -348,7 +508,7 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
         }
         break;
     case HTTP_EVENT_ON_DATA:
-        if (!radio_active()) return ESP_FAIL;
+        if (!stream_active(s_worker.generation)) return ESP_FAIL;
         if (s_parser.playlist_mode || !s_parser.audio_mode) {
             if (!omnia_radio_playlist_append(s_parser.playlist, sizeof(s_parser.playlist),
                                              &s_parser.playlist_len,
@@ -359,12 +519,13 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
                 return ESP_ERR_INVALID_SIZE;
             }
         } else {
-            if (!s_paused) set_state(OMNIA_RADIO_PLAYING, "");
-            audio_stream_bytes((const uint8_t *)evt->data, (size_t)evt->data_len);
+            if (!s_paused) set_state(OMNIA_RADIO_BUFFERING, "");
+            if (!audio_stream_bytes((const uint8_t *)evt->data,
+                                    (size_t)evt->data_len)) return ESP_FAIL;
         }
         break;
     case HTTP_EVENT_ON_FINISH:
-        decode_available();
+        compressed_ring_mark_eof(s_worker.generation);
         break;
     default:
         break;
@@ -388,21 +549,25 @@ static void store_error(const char *message)
 
 static void run_station(const radio_cmd_t *cmd)
 {
-    if (!cmd || !s_queue || !s_decode_buffer || !s_pcm_block ||
-        s_decode_capacity < RADIO_HTTP_CHUNK_BYTES) {
-        store_error("радио не инициализировано");
+    if (!cmd || !s_queue || !s_compressed_lock || !s_pcm_block ||
+        !s_pools || s_pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES ||
+        s_pools->pcm_size < OMNIA_PCM_RING_BYTES) {
+        store_error("радио требует PSRAM-кольца 1.5/2.5 МиБ");
         return;
     }
+    s_worker.generation = cmd->generation;
     copy_text(s_worker.url, sizeof(s_worker.url), cmd->url);
     copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
 
-    for (int playlist_depth = 0; playlist_depth < 3 && radio_active(); ++playlist_depth) {
-        s_worker.compressed_len = 0U;
+    for (int playlist_depth = 0; playlist_depth < 3 &&
+         stream_active(cmd->generation); ++playlist_depth) {
+        /* Each playlist hop starts with an empty compressed FIFO; the final
+         * audio URL is decoded by the independent worker for this generation. */
+        compressed_ring_reset(cmd->generation);
         const bool playlist_url = has_suffix_ci(s_worker.url, ".m3u") ||
                                   has_suffix_ci(s_worker.url, ".m3u8") ||
                                   has_suffix_ci(s_worker.url, ".pls");
         omnia_radio_parser_init(&s_parser, playlist_url);
-        mp3dec_init(&s_mp3);
 
         esp_http_client_config_t config = {
             .url = s_worker.url,
@@ -424,7 +589,9 @@ static void run_station(const radio_cmd_t *cmd)
         const esp_err_t err = esp_http_client_perform(client);
         const int status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
-        if (!radio_active()) return;
+        /* ON_FINISH is not guaranteed on every socket error/cancellation. */
+        compressed_ring_mark_eof(cmd->generation);
+        if (!stream_active(cmd->generation)) return;
         if (err != ESP_OK || status < 200 || status >= 300) {
             store_error(err == ESP_OK ? "радиостанция вернула HTTP ошибку" : "сетевая ошибка потока");
             return;
@@ -443,7 +610,7 @@ static void run_station(const radio_cmd_t *cmd)
         portEXIT_CRITICAL(&s_state_mux);
         return; /* live response normally ends only on Stop/network error */
     }
-    if (radio_active()) store_error("слишком много уровней плейлиста");
+    if (stream_active(cmd->generation)) store_error("слишком много уровней плейлиста");
 }
 
 static void radio_task(void *arg)
@@ -457,18 +624,29 @@ static void radio_task(void *arg)
             xSemaphoreGive(s_submit_lock);
             continue;
         }
+        const uint32_t generation = s_worker.command.generation;
+        xSemaphoreGive(s_submit_lock);
+
+        /* The decoder owns minimp3 and flushes old PCM only after it has left
+         * any backpressured write loop for the previous station. */
+        if (!wait_for_decoder_reset(generation)) continue;
+        if (xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) continue;
+        if (generation != s_submit_generation ||
+            generation != current_stream_generation()) {
+            xSemaphoreGive(s_submit_lock);
+            continue;
+        }
         if (s_worker.command.kind == RADIO_CMD_STOP) {
-            /* queue_command already stopped the active request and updated UI state. */
             s_stop_requested = true;
             s_paused = false;
             s_pause_muted = false;
             xSemaphoreGive(s_submit_lock);
             continue;
         }
-        /* Clear cancellation only if this is still the newest mailbox command.
-         * A concurrent submission then sets it again after we release the lock. */
-        s_stop_requested = false;
+
+        omnia_audio_pcm_stream_reset(true);
         s_paused = false;
+        s_stop_requested = false;
         xSemaphoreGive(s_submit_lock);
         run_station(&s_worker.command);
     }
@@ -476,53 +654,93 @@ static void radio_task(void *arg)
 
 esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
 {
-    if (!pools || !pools->compressed_ring || !pools->pcm_ring ||
-        pools->compressed_size < 8192U || pools->pcm_size < 2U * sizeof(int32_t)) {
+    if (!pools || !pools->compressed_ring || !pools->pcm_ring) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES ||
+        pools->pcm_size < OMNIA_PCM_RING_BYTES) {
+        ESP_LOGE(TAG, "radio requires the full 1.5 MiB compressed and 2.5 MiB PCM PSRAM rings");
+        return ESP_ERR_NO_MEM;
     }
     if (s_queue) return s_pools == pools ? ESP_OK : ESP_ERR_INVALID_STATE;
 
-    const size_t decode_capacity = pools->compressed_size < RADIO_COMPRESSED_WORK_BYTES
-        ? pools->compressed_size : RADIO_COMPRESSED_WORK_BYTES;
-    if (decode_capacity < 8192U) return ESP_ERR_NO_MEM;
-
     QueueHandle_t queue = xQueueCreate(1U, sizeof(radio_cmd_t));
-    if (!queue) return ESP_ERR_NO_MEM;
     SemaphoreHandle_t submit_lock = xSemaphoreCreateMutex();
-    if (!submit_lock) {
-        vQueueDelete(queue);
+    SemaphoreHandle_t compressed_lock = xSemaphoreCreateMutex();
+    SemaphoreHandle_t reset_ack = xSemaphoreCreateBinary();
+    if (!queue || !submit_lock || !compressed_lock || !reset_ack) {
+        if (queue) vQueueDelete(queue);
+        if (submit_lock) vSemaphoreDelete(submit_lock);
+        if (compressed_lock) vSemaphoreDelete(compressed_lock);
+        if (reset_ack) vSemaphoreDelete(reset_ack);
         return ESP_ERR_NO_MEM;
     }
 
-    /* Publish all worker dependencies before making the task runnable. The
-     * frame scratch, parser and URL workspaces live in static storage. */
+    /* Publish dependencies before either worker becomes runnable. The 1.5 MiB
+     * compressed ring is the caller-owned PSRAM pool; decoder windows and
+     * non-DMA scratch arrays are placed in EXT_RAM_BSS_ATTR sections. */
     s_pools = pools;
-    s_decode_buffer = (char *)pools->compressed_ring;
-    s_decode_capacity = decode_capacity;
-    s_worker.compressed_len = 0U;
     s_queue = queue;
     s_submit_lock = submit_lock;
+    s_compressed_lock = compressed_lock;
+    s_decoder_reset_ack = reset_ack;
+    s_decoder_task = NULL;
+    omnia_byte_ring_init(&s_compressed_ring, pools->compressed_ring,
+                         pools->compressed_size);
+    s_compressed_generation = 0U;
+    s_compressed_eof = false;
+    s_stop_requested = true;
+    s_paused = false;
+    s_pause_muted = false;
+    portENTER_CRITICAL(&s_stream_mux);
+    s_stream_generation = 0U;
+    s_decoder_ack_generation = 0U;
+    portEXIT_CRITICAL(&s_stream_mux);
+    s_submit_generation = 0U;
+    memset(&s_worker, 0, sizeof(s_worker));
+    memset(&s_parser, 0, sizeof(s_parser));
     memset(&s_submit_command, 0, sizeof(s_submit_command));
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
-    /* HTTPS TLS plus the synchronous MP3 data callback needs a generous stack. */
-    if (xTaskCreate(radio_task, "omnia_radio", RADIO_TASK_STACK_BYTES, NULL, 6U, NULL) != pdPASS) {
-        s_queue = NULL;
-        s_submit_lock = NULL;
-        s_decode_buffer = NULL;
-        s_decode_capacity = 0U;
-        s_pools = NULL;
-        vQueueDelete(queue);
-        vSemaphoreDelete(submit_lock);
-        return ESP_ERR_NO_MEM;
+
+    if (xTaskCreate(radio_decoder_task, "omnia_decode",
+                    RADIO_DECODER_TASK_STACK_BYTES, NULL, 7U,
+                    &s_decoder_task) != pdPASS) {
+        goto task_create_failed;
     }
-    ESP_LOGI(TAG, "MP3 Internet radio worker initialized; compressed buffer is in PSRAM");
+    /* TLS remains isolated on the larger network task; MP3 decode can now
+     * drain compressed bytes concurrently and backpressure only on full rings. */
+    if (xTaskCreate(radio_task, "omnia_radio",
+                    RADIO_NETWORK_TASK_STACK_BYTES, NULL, 6U,
+                    NULL) != pdPASS) {
+        vTaskDelete(s_decoder_task);
+        s_decoder_task = NULL;
+        goto task_create_failed;
+    }
+
+    ESP_LOGI(TAG, "Radio workers ready (compressed=%u KiB, PCM=%u KiB, prebuffer=1.5-2.0 s)",
+             (unsigned)(pools->compressed_size / 1024U),
+             (unsigned)(pools->pcm_size / 1024U));
     return ESP_OK;
+
+task_create_failed:
+    s_queue = NULL;
+    s_submit_lock = NULL;
+    s_compressed_lock = NULL;
+    s_decoder_reset_ack = NULL;
+    s_decoder_task = NULL;
+    s_pools = NULL;
+    vQueueDelete(queue);
+    vSemaphoreDelete(submit_lock);
+    vSemaphoreDelete(compressed_lock);
+    vSemaphoreDelete(reset_ack);
+    return ESP_ERR_NO_MEM;
 }
 
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
-    if (!s_queue || !s_decode_buffer || !s_pcm_block) return ESP_ERR_INVALID_STATE;
+    if (!s_queue || !s_compressed_lock || !s_decoder_task || !s_pcm_block)
+        return ESP_ERR_INVALID_STATE;
     if (!url) return ESP_ERR_INVALID_ARG;
     const size_t url_len = bounded_strlen(url, OMNIA_RADIO_URL_CAP);
     if (url_len >= OMNIA_RADIO_URL_CAP) return ESP_ERR_INVALID_SIZE;
@@ -568,10 +786,19 @@ void omnia_radio_stop(void)
 void omnia_radio_get_status(omnia_radio_status_t *out)
 {
     if (!out) return;
+    bool paused;
     portENTER_CRITICAL(&s_state_mux);
     *out = s_state;
-    if (s_paused) out->state = OMNIA_RADIO_PAUSED;
+    paused = s_paused;
     portEXIT_CRITICAL(&s_state_mux);
+
+    if (paused) {
+        out->state = OMNIA_RADIO_PAUSED;
+    } else if (out->state == OMNIA_RADIO_PLAYING ||
+               out->state == OMNIA_RADIO_BUFFERING) {
+        out->state = omnia_audio_pcm_is_buffering()
+            ? OMNIA_RADIO_BUFFERING : OMNIA_RADIO_PLAYING;
+    }
 }
 
 esp_err_t omnia_radio_save_custom(const char *url, const char *station)
