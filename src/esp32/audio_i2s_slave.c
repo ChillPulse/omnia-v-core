@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "omnia_pcm_prebuffer.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -26,6 +27,8 @@ static i2s_chan_handle_t     g_tx_chan       = NULL;
 static omnia_static_pools_t *g_pools         = NULL;
 static SemaphoreHandle_t     g_ring_lock      = NULL;
 static SemaphoreHandle_t     g_i2s_lock       = NULL;
+static omnia_pcm_prebuffer_t g_pcm_prebuffer;
+static bool                  g_pcm_write_enabled;
 
 #define I2S_FS_SETTLE_MS   100U   /* тишина в I2S, пока AT32 перестраивает частоту */
 #define I2S_TONE_LEAD_MS    60U   /* тишина перед синусом: прогрев DMA и XSMT */
@@ -42,7 +45,7 @@ static uint32_t              g_silence_frames = 0U;
 
 static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
 {
-    if (!dst_lr || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
+    if (!dst_lr || max_frames == 0U || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
         g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
     }
@@ -57,7 +60,20 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
         return 0U;
     }
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
+    if (!omnia_pcm_prebuffer_try_start(&g_pcm_prebuffer, avail_frames)) {
+        xSemaphoreGive(g_ring_lock);
+        return 0U;
+    }
+
     const size_t to_read = (avail_frames < max_frames) ? avail_frames : max_frames;
+    if (to_read < max_frames) {
+        /* We already started playback, so a short feeder block is an underrun.
+         * Keep its remaining frames, pad this DMA block with zeros, then wait
+         * for the larger adaptive threshold before sending PCM again. */
+        omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
+    } else {
+        omnia_pcm_prebuffer_note_success(&g_pcm_prebuffer, to_read);
+    }
     size_t bytes_rem = to_read * frame_bytes;
     uint8_t *out_p = (uint8_t *)dst_lr;
 
@@ -85,6 +101,10 @@ size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames
     const size_t frame_bytes = sizeof(int32_t) * 2U;
 
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    if (!g_pcm_write_enabled) {
+        xSemaphoreGive(g_ring_lock);
+        return 0U;
+    }
     if (g_pools->pcm_wr >= g_pools->pcm_size ||
         g_pools->pcm_rd >= g_pools->pcm_size ||
         g_pools->pcm_filled > g_pools->pcm_size) {
@@ -118,7 +138,28 @@ void omnia_audio_pcm_clear(void)
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
     g_pools->pcm_rd = g_pools->pcm_wr = 0U;
     g_pools->pcm_filled = 0U;
+    omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
+}
+
+void omnia_audio_pcm_stream_reset(bool accept_writes)
+{
+    if (!g_pools || !g_pools->pcm_ring || !g_ring_lock) return;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    g_pools->pcm_rd = g_pools->pcm_wr = 0U;
+    g_pools->pcm_filled = 0U;
+    g_pcm_write_enabled = accept_writes;
+    omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
+    xSemaphoreGive(g_ring_lock);
+}
+
+bool omnia_audio_pcm_is_buffering(void)
+{
+    if (!g_ring_lock || !g_pools) return true;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    const bool buffering = g_pcm_prebuffer.buffering;
+    xSemaphoreGive(g_ring_lock);
+    return buffering;
 }
 
 static void core1_i2s_feeder_task(void *arg)
@@ -223,6 +264,8 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     g_fs_hz = initial_fs_hz;
     g_ring_lock = ring_lock;
     g_i2s_lock = i2s_lock;
+    g_pcm_write_enabled = false;
+    omnia_pcm_prebuffer_init(&g_pcm_prebuffer, initial_fs_hz);
 
     /* Строго 8 дескрипторов по 384 стереофрейма (32-bit L+R) = ровно 24 КБ Internal DMA SRAM */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_SLAVE);
@@ -285,6 +328,8 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
             xSemaphoreTake(g_ring_lock, portMAX_DELAY);
             g_pools->pcm_rd = g_pools->pcm_wr = 0U;
             g_pools->pcm_filled = 0U;
+            omnia_pcm_prebuffer_set_rate(&g_pcm_prebuffer, fs_hz);
+            omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
             xSemaphoreGive(g_ring_lock);
         }
         ESP_LOGI(TAG, "Fs=%lu Hz: буфер очищен, %u мс тишины в I2S",

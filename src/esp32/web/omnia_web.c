@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -73,7 +74,9 @@ typedef struct {
     char body[2800];
 } radio_get_workspace_t;
 
-static radio_get_workspace_t s_radio_get_workspace;
+EXT_RAM_BSS_ATTR static radio_get_workspace_t s_radio_get_workspace;
+EXT_RAM_BSS_ATTR static omnia_wifi_ap_t s_wifi_scan_aps[OMNIA_WIFI_SCAN_MAX];
+EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072];
 
 /* ==========================================================================
  *  Утилиты ответа
@@ -759,17 +762,18 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
     omnia_wifi_status_t st;
     omnia_wifi_get_status(&st);
 
-    omnia_wifi_ap_t aps[OMNIA_WIFI_SCAN_MAX];
+    omnia_wifi_ap_t *aps = s_wifi_scan_aps;
     const uint8_t n = omnia_wifi_scan_get(aps, OMNIA_WIFI_SCAN_MAX);
 
-    /* 20 сетей * ~90 байт (с пометкой «текущая») + пролог: static, не стек. */
-    static char buf[3072];
-    int o = snprintf(buf, sizeof(buf),
+    /* PSRAM BSS: не занимать стек httpd задачей результата Wi-Fi-скана. */
+    char *buf = s_wifi_scan_response;
+    const size_t buf_cap = sizeof(s_wifi_scan_response);
+    int o = snprintf(buf, buf_cap,
                      "{\"ok\":true,\"busy\":%s,\"timed_out\":%s,\"status\":%u,\"age_s\":%u,\"nets\":[",
                      st.scan_busy ? "true" : "false",
                      st.scan_timed_out ? "true" : "false",
                      (unsigned)st.scan_status, (unsigned)st.scan_age_s);
-    if (o < 0 || (size_t)o >= sizeof(buf)) return send_err(req, OMNIA_WEB_ERR_AT32);
+    if (o < 0 || (size_t)o >= buf_cap) return send_err(req, OMNIA_WEB_ERR_AT32);
     for (uint8_t i = 0; i < n && i < OMNIA_WIFI_SCAN_MAX; ++i) {
         char ssid[OMNIA_WIFI_SSID_MAX * 2 + 8];
         json_escape(aps[i].ssid, ssid, sizeof(ssid));
@@ -779,7 +783,7 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
         snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
                  aps[i].bssid[0], aps[i].bssid[1], aps[i].bssid[2],
                  aps[i].bssid[3], aps[i].bssid[4], aps[i].bssid[5]);
-        const int w = snprintf(buf + o, sizeof(buf) - (size_t)o,
+        const int w = snprintf(buf + o, buf_cap - (size_t)o,
                                "%s{\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,"
                                "\"secure\":%s,\"auth\":\"%s\",\"bssid\":\"%s\",\"current\":%s}",
                                i ? "," : "", ssid, (int)aps[i].rssi,
@@ -787,12 +791,12 @@ static esp_err_t h_wifi_scan(httpd_req_t *req)
                                aps[i].secure ? "true" : "false",
                                omnia_wifi_auth_name(aps[i].authmode), bssid,
                                current ? "true" : "false");
-        if (w < 0 || (size_t)w >= sizeof(buf) - (size_t)o) {
+        if (w < 0 || (size_t)w >= buf_cap - (size_t)o) {
             return send_err(req, OMNIA_WEB_ERR_AT32);
         }
         o += w;
     }
-    const size_t remaining = sizeof(buf) - (size_t)o;
+    const size_t remaining = buf_cap - (size_t)o;
     const int tail = snprintf(buf + o, remaining, "]}");
     if (tail < 0 || (size_t)tail >= remaining) return send_err(req, OMNIA_WEB_ERR_AT32);
     return send_json(req, 200, buf);
@@ -864,6 +868,7 @@ static const char *radio_state_name(omnia_radio_state_t state)
 {
     switch (state) {
     case OMNIA_RADIO_CONNECTING: return "connecting";
+    case OMNIA_RADIO_BUFFERING: return "buffering";
     case OMNIA_RADIO_PLAYING: return "playing";
     case OMNIA_RADIO_PAUSED: return "paused";
     case OMNIA_RADIO_ERROR: return "error";

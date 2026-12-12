@@ -89,6 +89,9 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz);
 void      omnia_audio_set_test_generator(bool enable, float freq_hz, float level_dbfs);
 size_t    omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames);
 void      omnia_audio_pcm_clear(void);
+/* Flush the PCM ring and atomically enable/disable producer writes for a radio epoch. */
+void      omnia_audio_pcm_stream_reset(bool accept_writes);
+bool      omnia_audio_pcm_is_buffering(void);
 
 /* ── Адресная подсветка 12x WS2812 и кардиоритм Standby «lub-dub» (RMT TX) ── */
 typedef enum {

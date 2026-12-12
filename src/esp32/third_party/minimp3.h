@@ -238,6 +238,15 @@ typedef struct
     uint8_t ist_pos[2][39];
 } mp3dec_scratch_t;
 
+#ifdef MINIMP3_STATIC_SCRATCH
+#ifndef MINIMP3_STATIC_SCRATCH_ATTR
+#define MINIMP3_STATIC_SCRATCH_ATTR
+#endif
+/* File-scope storage lets embedded callers place the large decoder scratch in
+ * PSRAM; the single decoder owner makes this shared object non-reentrant. */
+static MINIMP3_STATIC_SCRATCH_ATTR mp3dec_scratch_t s_mp3dec_scratch;
+#endif
+
 static void bs_init(bs_t *bs, const uint8_t *data, int bytes)
 {
     bs->buf   = data;
@@ -1815,13 +1824,14 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
     bs_t bs_frame[1];
 #ifdef MINIMP3_STATIC_SCRATCH
     /* Optional for single-owner embedded decoders: this scratch is ~17 KiB.
-     * Keeping it static avoids exhausting small RTOS task stacks. Calls must
-     * not be concurrent when this option is enabled. */
-    static mp3dec_scratch_t scratch;
-    memset(&scratch, 0, sizeof(scratch));
+     * Keeping it out of the task stack avoids exhausting RTOS stacks. Calls
+     * must not be concurrent when this option is enabled. */
+    mp3dec_scratch_t *scratch = &s_mp3dec_scratch;
+    memset(scratch, 0, sizeof(*scratch));
 #else
-    mp3dec_scratch_t scratch;
-    memset(scratch.ist_pos, 0, sizeof(scratch.ist_pos)); /* avoid use-of-uninitialized-value (scfsi reuse) */
+    mp3dec_scratch_t scratch_storage;
+    mp3dec_scratch_t *scratch = &scratch_storage;
+    memset(scratch->ist_pos, 0, sizeof(scratch->ist_pos)); /* avoid use-of-uninitialized-value (scfsi reuse) */
 #endif
 
     if (mp3_bytes > 4 && dec->header[0] == 0xff && hdr_compare(dec->header, mp3))
@@ -1865,23 +1875,23 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
 
     if (info->layer == 3)
     {
-        int main_data_begin = L3_read_side_info(bs_frame, scratch.gr_info, hdr);
+        int main_data_begin = L3_read_side_info(bs_frame, scratch->gr_info, hdr);
         if (main_data_begin < 0 || bs_frame->pos > bs_frame->limit)
         {
             mp3dec_init(dec);
             return 0;
         }
-        success = L3_restore_reservoir(dec, bs_frame, &scratch, main_data_begin);
+        success = L3_restore_reservoir(dec, bs_frame, scratch, main_data_begin);
         if (success)
         {
             for (igr = 0; igr < (HDR_TEST_MPEG1(hdr) ? 2 : 1); igr++, pcm += 576*info->channels)
             {
-                memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
-                L3_decode(dec, &scratch, scratch.gr_info + igr*info->channels, info->channels);
-                mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 18, info->channels, pcm, scratch.syn[0]);
+                memset(scratch->grbuf, 0, sizeof(scratch->grbuf));
+                L3_decode(dec, scratch, scratch->gr_info + igr*info->channels, info->channels);
+                mp3d_synth_granule(dec->qmf_state, scratch->grbuf[0], 18, info->channels, pcm, scratch->syn[0]);
             }
         }
-        L3_save_reservoir(dec, &scratch);
+        L3_save_reservoir(dec, scratch);
     } else
     {
 #ifdef MINIMP3_ONLY_MP3
@@ -1890,15 +1900,15 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
         L12_scale_info sci[1];
         L12_read_scale_info(hdr, bs_frame, sci);
 
-        memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
+        memset(scratch->grbuf, 0, sizeof(scratch->grbuf));
         for (i = 0, igr = 0; igr < 3; igr++)
         {
-            if (12 == (i += L12_dequantize_granule(scratch.grbuf[0] + i, bs_frame, sci, info->layer | 1)))
+            if (12 == (i += L12_dequantize_granule(scratch->grbuf[0] + i, bs_frame, sci, info->layer | 1)))
             {
                 i = 0;
-                L12_apply_scf_384(sci, sci->scf + igr, scratch.grbuf[0]);
-                mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 12, info->channels, pcm, scratch.syn[0]);
-                memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
+                L12_apply_scf_384(sci, sci->scf + igr, scratch->grbuf[0]);
+                mp3d_synth_granule(dec->qmf_state, scratch->grbuf[0], 12, info->channels, pcm, scratch->syn[0]);
+                memset(scratch->grbuf, 0, sizeof(scratch->grbuf));
                 pcm += 384*info->channels;
             }
             if (bs_frame->pos > bs_frame->limit)

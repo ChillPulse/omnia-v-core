@@ -17,6 +17,7 @@
 set(OMNIA_ESP32_SOURCES
     esp32/main.c
     esp32/audio_i2s_slave.c
+    esp32/omnia_pcm_prebuffer.c
     esp32/at32_bridge.c
     esp32/bench_command.c
     esp32/bench_console.c
@@ -32,6 +33,7 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_web.c
     esp32/web/omnia_web_api.c
     esp32/web/omnia_radio_parser.c
+    esp32/web/omnia_byte_ring.c
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
     esp32/web/omnia_radio.c

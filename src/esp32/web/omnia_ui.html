@@ -979,11 +979,13 @@ function renderPlayer(){
                    sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
   const radioPlaying = radioData && radioData.state !== "stopped";
   const radioPaused = radioData && radioData.state === "paused";
+  const radioStateName = radioData ? ({connecting:"подключение…", buffering:"буферизация…",
+    playing:"в эфире", paused:"пауза", error:"ошибка"}[radioData.state] || radioData.state) : "";
   $("pTrack").textContent = radioPlaying
     ? (radioData.title || radioData.station || "Подключаемся к станции…")
     : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"));
   $("pArtist").textContent = radioPlaying
-    ? (radioData.station || "Интернет-радио") + " · " + radioData.state
+    ? (radioData.station || "Интернет-радио") + " · " + radioStateName
     : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
   if (radioData && radioData.state === "error") $("pArtist").textContent = radioData.error || "Ошибка радиопотока";
   /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */

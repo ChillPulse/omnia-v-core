@@ -5,8 +5,10 @@
 
 #include "omnia_ws.h"
 
+#include <errno.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -28,8 +30,10 @@ static const char *TAG = "omnia_ws";
 #define OMNIA_WS_TX_MAX          1280U   /* тот же JSON состояния, что у GET /api/state */
 
 static httpd_handle_t    s_server;
+static char              s_ws_session_marker;
 static SemaphoreHandle_t s_lock;      /* клиенты */
 static int               s_fds[OMNIA_WS_MAX_CLIENTS];
+EXT_RAM_BSS_ATTR static char s_state_json[OMNIA_WS_TX_MAX];
 static bool              s_dirty;     /* есть непереданное состояние */
 static bool              s_queued;    /* задача отправки уже в очереди httpd */
 static bool              s_keepalive_run;
@@ -132,8 +136,8 @@ static void ws_push_work(void *arg)
 
     if (n == 0U) return;
 
-    static char json[OMNIA_WS_TX_MAX];
-    if (omnia_web_build_state(json, sizeof(json)) != ESP_OK) {
+    char *json = s_state_json;
+    if (omnia_web_build_state(json, sizeof(s_state_json)) != ESP_OK) {
         ESP_LOGW(TAG, "не удалось собрать состояние для WS");
         return;
     }
@@ -199,6 +203,10 @@ void omnia_ws_bind(httpd_handle_t server)
 esp_err_t omnia_ws_handler(httpd_req_t *req)
 {
     const int fd = httpd_req_to_sockfd(req);
+    if (httpd_ws_get_fd_info(req->handle, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+        ESP_LOGW(TAG, "запрос /ws без завершённого WebSocket-handshake, fd=%d", fd);
+        return ESP_FAIL;
+    }
 
     /* Handshake уже выполнил httpd (httpd_uri_t.is_websocket = true).
      * Origin проверяем здесь: сторонний сайт не должен управлять трактом через
@@ -212,16 +220,26 @@ esp_err_t omnia_ws_handler(httpd_req_t *req)
         return ESP_FAIL;   /* httpd закроет сокет */
     }
 
+    /* sess_ctx survives per-frame callbacks and resets when the TCP session is
+     * destroyed, unlike an fd-only test (the OS may reuse a stale descriptor). */
+    const bool first_callback = req->sess_ctx != &s_ws_session_marker;
     const int added = client_add(fd);
     if (added < 0) {
         ESP_LOGW(TAG, "нет слота под WS-клиент fd=%d", fd);
         return ESP_FAIL;
     }
-    if (added > 0) {
-        ESP_LOGI(TAG, "WS подключён: fd=%d, origin=%s", fd,
-                 has_origin ? origin : "нет (не браузер)");
+    if (first_callback) {
+        req->sess_ctx = &s_ws_session_marker;
+        if (added > 0) {
+            ESP_LOGI(TAG, "WS подключён: fd=%d, origin=%s", fd,
+                     has_origin ? origin : "нет (не браузер)");
+        }
+        schedule_push();
+        /* IDF invokes the handler for the HTTP GET upgrade before any frame is
+         * available. The session marker identifies that first callback; the
+         * method is HTTP_GET for upgrade and zero-initialized WS frame requests. */
+        return ESP_OK;
     }
-    schedule_push();
 
     /* UI только слушает: команды идут HTTP POST с CSRF-заголовком. Входящие
      * кадры читаем и отбрасываем — httpd сам отдаёт PING/PONG/CLOSE, а кадр с
@@ -230,10 +248,18 @@ esp_err_t omnia_ws_handler(httpd_req_t *req)
     uint8_t buf[OMNIA_WS_RX_MAX];
     pkt.payload = buf;
     pkt.type = HTTPD_WS_TYPE_TEXT;
+    errno = 0;
     const esp_err_t err = httpd_ws_recv_frame(req, &pkt, sizeof(buf));
+    const int recv_errno = errno;
     if (err != ESP_OK) {
+        if (recv_errno == EAGAIN || recv_errno == EWOULDBLOCK || recv_errno == EINTR) {
+            ESP_LOGD(TAG, "WS recv fd=%d would block (errno=%d); keeping session",
+                     fd, recv_errno);
+            return ESP_OK;
+        }
         ESP_LOGD(TAG, "WS recv fd=%d: %s", fd, esp_err_to_name(err));
-        return ESP_OK;
+        client_drop(fd);
+        return ESP_FAIL; /* non-retryable receive errors must close the session */
     }
     if (pkt.type == HTTPD_WS_TYPE_CLOSE) {
         ESP_LOGI(TAG, "WS fd=%d закрыт клиентом", fd);
