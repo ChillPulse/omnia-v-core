@@ -19,20 +19,19 @@ static void test_initial_and_adaptive_threshold(void)
     omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.buffering);
     assert(gate.underruns == 1U);
-    assert(gate.target_ms == 1750U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 84000U);
+    assert(gate.target_ms == 6000U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == 288000U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) * 8U <= 2560U * 1024U);
+    assert((48000U * 8U) * 8U > 2560U * 1024U);
     /* Repeated empty feeder iterations during rebuffering do not escalate it. */
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == 1750U);
-    assert(!omnia_pcm_prebuffer_try_start(&gate, 83999U));
-    assert(omnia_pcm_prebuffer_try_start(&gate, 84000U));
+    assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MAX_MS);
+    assert(!omnia_pcm_prebuffer_try_start(&gate, 287999U));
+    assert(omnia_pcm_prebuffer_try_start(&gate, 288000U));
 
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == 2000U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 96000U);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 96000U));
-    omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MAX_MS);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == 288000U);
 }
 
 static void test_stability_decay_and_rate_change(void)
@@ -42,12 +41,15 @@ static void test_stability_decay_and_rate_change(void)
     assert(omnia_pcm_prebuffer_target_frames(&gate) == 66150U);
     assert(omnia_pcm_prebuffer_try_start(&gate, 66150U));
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == 1750U);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 77175U));
+    assert(gate.target_ms == 6000U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == 264600U);
+    assert(omnia_pcm_prebuffer_try_start(&gate, 264600U));
 
-    omnia_pcm_prebuffer_note_success(&gate, 44100U * 30U);
-    assert(gate.target_ms == 1750U);
-    omnia_pcm_prebuffer_note_success(&gate, 44100U * 30U);
+    omnia_pcm_prebuffer_note_success(&gate, 44100U * 60U);
+    assert(gate.target_ms == 5750U);
+    for (unsigned minute = 0U; minute < 17U; ++minute) {
+        omnia_pcm_prebuffer_note_success(&gate, 44100U * 60U);
+    }
     assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MIN_MS);
 
     omnia_pcm_prebuffer_set_rate(&gate, 48000U);

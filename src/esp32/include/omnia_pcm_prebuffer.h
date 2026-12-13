@@ -11,7 +11,8 @@ extern "C" {
 #endif
 
 #define OMNIA_PCM_PREBUFFER_MIN_MS       1500U
-#define OMNIA_PCM_PREBUFFER_MAX_MS       2000U
+/* A six-second cushion fits the 2.5 MiB stereo PCM ring at 48 kHz. */
+#define OMNIA_PCM_PREBUFFER_MAX_MS       6000U
 #define OMNIA_PCM_PREBUFFER_STEP_MS       250U
 #define OMNIA_PCM_PREBUFFER_STABLE_MS   60000U
 

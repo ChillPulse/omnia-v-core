@@ -120,6 +120,16 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -o /tmp/omnia-test-radio-parser-san
 /tmp/omnia-test-radio-parser-san
 
+echo "== Host: persistent radio favorites model and JSON import =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_radio_favorites.c src/esp32/web/omnia_radio_favorites.c \
+  src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-favorites
+/tmp/omnia-test-radio-favorites
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web tests/test_radio_favorites.c src/esp32/web/omnia_radio_favorites.c \
+  src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-favorites-san
+/tmp/omnia-test-radio-favorites-san
+
 echo "== Host: compressed audio byte ring =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_byte_ring.c src/esp32/web/omnia_byte_ring.c -o /tmp/omnia-test-byte-ring

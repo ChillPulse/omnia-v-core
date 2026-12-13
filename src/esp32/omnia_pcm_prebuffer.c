@@ -51,11 +51,10 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
     gate->buffering = true;
     gate->stable_frames = 0U;
     ++gate->underruns;
-    if (gate->target_ms < OMNIA_PCM_PREBUFFER_MAX_MS) {
-        const uint16_t next = (uint16_t)(gate->target_ms + OMNIA_PCM_PREBUFFER_STEP_MS);
-        gate->target_ms = (next > OMNIA_PCM_PREBUFFER_MAX_MS)
-            ? OMNIA_PCM_PREBUFFER_MAX_MS : next;
-    }
+    /* After one starvation event, prefer a full cushion over repeated short
+     * play/rebuffer cycles on bursty long-distance streams. Stable playback
+     * still decays this target gradually back toward the 1.5 s minimum. */
+    gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;
 }
 
 void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames)

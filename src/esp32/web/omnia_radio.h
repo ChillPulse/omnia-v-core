@@ -18,10 +18,14 @@ typedef enum {
 
 typedef struct {
     omnia_radio_state_t state;
-    char station[96];
-    char title[160];
-    char error[96];
+    char station[OMNIA_RADIO_STATION_CAP];
+    char title[OMNIA_RADIO_TITLE_CAP];
+    char error[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
+    char codec[8];
+    char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
+    uint16_t bitrate_kbps;
+    uint32_t sample_rate_hz;
 } omnia_radio_status_t;
 
 esp_err_t omnia_radio_init(omnia_static_pools_t *pools);

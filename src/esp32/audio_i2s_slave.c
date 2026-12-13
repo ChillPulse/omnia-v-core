@@ -65,15 +65,16 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
         return 0U;
     }
 
-    const size_t to_read = (avail_frames < max_frames) ? avail_frames : max_frames;
-    if (to_read < max_frames) {
-        /* We already started playback, so a short feeder block is an underrun.
-         * Keep its remaining frames, pad this DMA block with zeros, then wait
-         * for the larger adaptive threshold before sending PCM again. */
+    if (avail_frames < max_frames) {
+        /* Never splice a short PCM tail into a DMA block of silence: that
+         * produces an audible tempo/phase hiccup. Preserve every queued frame,
+         * send a complete silent block, and resume only at the raised threshold. */
         omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
-    } else {
-        omnia_pcm_prebuffer_note_success(&g_pcm_prebuffer, to_read);
+        xSemaphoreGive(g_ring_lock);
+        return 0U;
     }
+    const size_t to_read = max_frames;
+    omnia_pcm_prebuffer_note_success(&g_pcm_prebuffer, to_read);
     size_t bytes_rem = to_read * frame_bytes;
     uint8_t *out_p = (uint8_t *)dst_lr;
 
@@ -186,13 +187,16 @@ static void core1_i2s_feeder_task(void *arg)
         portEXIT_CRITICAL(&g_tone_lock);
 
         if (!tone_en) {
-            const uint32_t silent = (silence < I2S_FEED_CHUNK_FRAMES) ? silence
-                                                                     : I2S_FEED_CHUNK_FRAMES;
-            if (silent > 0U) memset(block, 0, silent * 2U * sizeof(int32_t));
-            const size_t got = pcm_ring_pop(&block[silent * 2U], I2S_FEED_CHUNK_FRAMES - silent);
-            if (got < I2S_FEED_CHUNK_FRAMES - silent) {
-                memset(&block[(silent + got) * 2U], 0,
-                       (I2S_FEED_CHUNK_FRAMES - silent - got) * 2U * sizeof(int32_t));
+            if (silence > 0U) {
+                /* Keep the entire feeder block silent during Fs settling; do
+                 * not consume or splice new-rate PCM into the tail of this block. */
+                memset(block, 0, I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t));
+            } else {
+                const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES);
+                if (got < I2S_FEED_CHUNK_FRAMES) {
+                    memset(&block[got * 2U], 0,
+                           (I2S_FEED_CHUNK_FRAMES - got) * 2U * sizeof(int32_t));
+                }
             }
         } else {
             /* Хвост паузы (лид-ин старта или перестройка Fs) отдаём нулями. */
