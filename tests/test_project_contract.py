@@ -256,7 +256,8 @@ class ProjectContract(unittest.TestCase):
         sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
         self.assertIn('.crt_bundle_attach = esp_crt_bundle_attach', radio)
         self.assertIn('CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y', sdkconfig)
-        self.assertRegex(radio, r'#define RADIO_NETWORK_TASK_STACK_BYTES\s+20480U')
+        self.assertRegex(radio, r'#define RADIO_NETWORK_TASK_STACK_BYTES\s+24576U')
+        self.assertRegex(radio, r'#define RADIO_DECODER_TASK_STACK_BYTES\s+16384U')
         self.assertIn('RADIO_NETWORK_TASK_STACK_BYTES', radio)
         self.assertIn('EXT_RAM_BSS_ATTR static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];', radio)
         self.assertIn('#define MINIMP3_STATIC_SCRATCH', radio)
@@ -283,7 +284,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('(evt->data_len < 0 || (evt->data_len > 0 && !evt->data))', event)
         self.assertIn('evt->event_id != HTTP_EVENT_ON_FINISH', event)
         self.assertIn('!stream_active(s_worker.generation)', event)
-        self.assertIn('omnia_radio_playlist_append(', event)
+        self.assertIn('process_response_body(', event)
+        self.assertIn('omnia_radio_playlist_append(', radio)
         self.assertNotIn('memcpy(s_playlist +', event)
         self.assertIn('!g_ring_lock', audio)
         self.assertIn('!g_pools->pcm_ring', audio)
@@ -333,7 +335,8 @@ class ProjectContract(unittest.TestCase):
         audio_path = radio[radio.index('static bool audio_bytes('):
                            radio.index('static esp_err_t http_event(')]
 
-        self.assertIn('audio_stream_bytes', event)
+        self.assertIn('process_response_body(', event)
+        self.assertIn('audio_stream_bytes', audio_path)
         self.assertIn('compressed_ring_write', audio_path)
         self.assertNotIn('mp3dec_decode_frame', event)
         self.assertNotIn('decode_available', event)
@@ -355,6 +358,53 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
         self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
         self.assertIn('MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT', audio)
+
+    def test_static_websocket_context_is_never_freed_by_httpd(self):
+        """Static sess_ctx markers must override httpd's default free()."""
+        ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+
+        self.assertIn('static void noop_free_ctx(void *ctx)', ws)
+        self.assertIn('req->sess_ctx = &s_ws_session_marker;', ws)
+        self.assertIn('req->free_ctx = noop_free_ctx;', ws)
+        self.assertEqual(ws.count('req->sess_ctx ='), 1)
+        self.assertIn('.user_ctx = NULL', web)
+        self.assertIn('.user_ctx = NULL', ws + web)
+        self.assertIn('config.global_user_ctx  = NULL', web)
+
+    def test_radio_manual_redirect_autoheal_and_monitor_decoder(self):
+        """Redirect TLS lifetimes, background retries and radio states are bounded."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        parser_h = (ROOT / 'src/esp32/web/omnia_radio_parser.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        platformio = (ROOT / 'platformio.ini').read_text()
+        event = radio[radio.index('static esp_err_t http_event('):
+                      radio.index('static bool extract_playlist_url(')]
+        run = radio[radio.index('static void run_station('):
+                    radio.index('static void radio_task(')]
+
+        self.assertIn('.disable_auto_redirect = true', run)
+        for status in ('301', '302', '307', '308'):
+            self.assertIn(f'status == {status}', radio)
+        self.assertIn('RADIO_MAX_REDIRECT_HOPS        6U', radio)
+        self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
+        self.assertIn('RADIO_AUTO_HEAL_DELAY_MS       500U', radio)
+        self.assertLess(run.index('esp_http_client_perform(client)'),
+                        run.index('esp_http_client_cleanup(client)'))
+        self.assertLess(run.index('esp_http_client_cleanup(client)'),
+                        run.index('if (http_status_is_redirect(status))'))
+        self.assertIn('compressed_ring_reopen(generation)', radio)
+        self.assertIn('if (!autoheal_wait(cmd->generation, &reconnect_retries', run)
+        self.assertNotIn('omnia_audio_pcm_stream_reset', run)
+        self.assertNotIn('store_error("сетевая ошибка потока")', run)
+        self.assertNotIn('set_state(OMNIA_RADIO_BUFFERING', event)
+        self.assertIn('set_state(OMNIA_RADIO_PLAYING, "")', radio)
+        self.assertIn('OMNIA_RADIO_URL_CAP            1024U', parser_h)
+        self.assertIn('char url[OMNIA_RADIO_URL_CAP], station[OMNIA_RADIO_STATION_CAP]', web)
+        self.assertIn('s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP]', web)
+        self.assertIn('char body[6144]', web)
+        self.assertRegex(platformio,
+                         r'(?m)^monitor_filters\s*=\s*default,\s*esp32_exception_decoder\s*$')
 
     def test_http_sockets_and_bssid_lock(self):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()

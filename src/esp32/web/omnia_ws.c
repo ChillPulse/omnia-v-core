@@ -32,6 +32,13 @@ static const char *TAG = "omnia_ws";
 static httpd_handle_t    s_server;
 static char              s_ws_session_marker;
 static SemaphoreHandle_t s_lock;      /* клиенты */
+
+/* httpd frees sess_ctx with free() unless this callback is supplied. The WS
+ * marker has static storage duration and must never be passed to the heap. */
+static void noop_free_ctx(void *ctx)
+{
+    (void)ctx;
+}
 static int               s_fds[OMNIA_WS_MAX_CLIENTS];
 EXT_RAM_BSS_ATTR static char s_state_json[OMNIA_WS_TX_MAX];
 static bool              s_dirty;     /* есть непереданное состояние */
@@ -230,6 +237,7 @@ esp_err_t omnia_ws_handler(httpd_req_t *req)
     }
     if (first_callback) {
         req->sess_ctx = &s_ws_session_marker;
+        req->free_ctx = noop_free_ctx;
         if (added > 0) {
             ESP_LOGI(TAG, "WS подключён: fd=%d, origin=%s", fd,
                      has_origin ? origin : "нет (не браузер)");

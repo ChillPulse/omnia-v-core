@@ -84,6 +84,70 @@ static void test_http_headers(void)
     puts("[OK] HTTP headers: case-insensitive fields, long values, strict metaint");
 }
 
+static void test_text_plain_body_classification(void)
+{
+    static omnia_radio_parser_t parser;
+    size_t consumed = 0U;
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain; charset=utf-8"));
+    assert(parser.text_plain_pending && !parser.audio_mode && !parser.playlist_mode);
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"#EX", 3U,
+                                                &consumed));
+    assert(consumed == 3U && parser.text_plain_pending);
+    const char m3u_tail[] = "TM3U\nhttp://";
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)m3u_tail,
+                                                sizeof(m3u_tail) - 1U, &consumed));
+    assert(consumed == 4U && !parser.text_plain_pending);
+    assert(parser.playlist_mode && !parser.audio_mode);
+    assert(parser.body_probe_len == 7U && memcmp(parser.body_probe, "#EXTM3U", 7U) == 0);
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain"));
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"[playlist]", 10U,
+                                                &consumed));
+    assert(consumed == 10U && parser.playlist_mode && !parser.audio_mode);
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain"));
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"https:", 6U,
+                                                &consumed));
+    assert(consumed == 6U && parser.text_plain_pending);
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"//cdn.example/live", 18U,
+                                                &consumed));
+    assert(consumed == 2U && parser.playlist_mode && !parser.audio_mode);
+    assert(parser.body_probe_len == 8U && memcmp(parser.body_probe, "https://", 8U) == 0);
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain"));
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"http", 4U,
+                                                &consumed));
+    assert(consumed == 4U && parser.text_plain_pending);
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"://station", 10U,
+                                                &consumed));
+    assert(consumed == 3U && parser.playlist_mode && !parser.audio_mode);
+    assert(parser.body_probe_len == 7U && memcmp(parser.body_probe, "http://", 7U) == 0);
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain"));
+    const uint8_t mp3_prefix[] = {'I', 'D', '3', 0U, 1U};
+    assert(omnia_radio_parser_probe_text_plain(&parser, mp3_prefix, sizeof(mp3_prefix),
+                                                &consumed));
+    assert(consumed == 1U && !parser.text_plain_pending);
+    assert(parser.audio_mode && !parser.playlist_mode);
+    assert(parser.body_probe_len == 1U && parser.body_probe[0] == 'I');
+    assert(sizeof(mp3_prefix) - consumed == 4U); /* caller can immediately replay the rest */
+
+    omnia_radio_parser_init(&parser, false);
+    assert(omnia_radio_parser_header(&parser, "Content-Type", "text/plain"));
+    assert(omnia_radio_parser_probe_text_plain(&parser, (const uint8_t *)"ht", 2U, &consumed));
+    assert(parser.text_plain_pending && consumed == 2U);
+    omnia_radio_parser_finish_body(&parser);
+    assert(parser.audio_mode && !parser.playlist_mode && !parser.text_plain_pending);
+    assert(parser.body_probe_len == 2U);
+    puts("[OK] text/plain: split M3U/PLS/URL prefixes and immediate audio fallback");
+}
+
 static void test_url_validation_and_playlists(void)
 {
     static omnia_radio_parser_t parser;
@@ -135,6 +199,67 @@ static void test_url_validation_and_playlists(void)
     assert(omnia_radio_playlist_append(playlist, sizeof(playlist), &used, NULL, 0U));
     assert(used == sizeof(playlist) - 1U && playlist[used] == '\0');
     puts("[OK] playlists: M3U/PLS, malformed/long URLs, append capacity boundary");
+}
+
+static void test_redirect_url_resolution_and_long_urls(void)
+{
+    char resolved[OMNIA_RADIO_URL_CAP];
+    const char *base = "https://radio.example/path/list.m3u?old=1";
+    assert(omnia_radio_url_resolve(base, "https://cdn.example/live", resolved,
+                                   sizeof(resolved)));
+    assert(strcmp(resolved, "https://cdn.example/live") == 0);
+    assert(omnia_radio_url_resolve(base, "//cdn.example/live", resolved,
+                                   sizeof(resolved)));
+    assert(strcmp(resolved, "https://cdn.example/live") == 0);
+    assert(omnia_radio_url_resolve(base, "/stream/live", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/stream/live") == 0);
+    assert(omnia_radio_url_resolve(base, "/a/./b/../live", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/a/live") == 0);
+    assert(omnia_radio_url_resolve(base, "/audio//path", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/audio//path") == 0);
+    assert(omnia_radio_url_resolve(base, "https://cdn.example/a/../live", resolved,
+                                   sizeof(resolved)));
+    assert(strcmp(resolved, "https://cdn.example/live") == 0);
+    assert(omnia_radio_url_resolve(base, "live", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/path/live") == 0);
+    assert(omnia_radio_url_resolve(base, "../live", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/live") == 0);
+    assert(omnia_radio_url_resolve(base, "./live", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/path/live") == 0);
+    assert(omnia_radio_url_resolve(base, "?token=2", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "https://radio.example/path/list.m3u?token=2") == 0);
+    assert(omnia_radio_url_resolve("http://radio.example", "live", resolved,
+                                   sizeof(resolved)));
+    assert(strcmp(resolved, "http://radio.example/live") == 0);
+    assert(!omnia_radio_url_resolve(base, "ftp://cdn.example/live", resolved,
+                                    sizeof(resolved)));
+    assert(resolved[0] == '\0');
+
+    assert(OMNIA_RADIO_URL_CAP == 1024U);
+    char long_url[OMNIA_RADIO_URL_CAP];
+    const char prefix[] = "https://cdn.example/stream?token=";
+    const size_t prefix_len = sizeof(prefix) - 1U;
+    memcpy(long_url, prefix, prefix_len);
+    memset(long_url + prefix_len, 'a', sizeof(long_url) - prefix_len - 1U);
+    long_url[sizeof(long_url) - 1U] = '\0';
+    const size_t long_len = strlen(long_url);
+    assert(long_len == OMNIA_RADIO_URL_CAP - 1U);
+    assert(omnia_radio_url_is_http((const uint8_t *)long_url, long_len));
+    assert(omnia_radio_url_resolve("https://redirect.example/", long_url,
+                                   resolved, sizeof(resolved)));
+    assert(strcmp(resolved, long_url) == 0);
+
+    uint8_t long_playlist[OMNIA_RADIO_URL_CAP];
+    char extracted[OMNIA_RADIO_URL_CAP];
+    char too_small[OMNIA_RADIO_URL_CAP - 1U];
+    memcpy(long_playlist, long_url, long_len);
+    assert(omnia_radio_playlist_extract_url(long_playlist, long_len,
+                                            extracted, sizeof(extracted)));
+    assert(strcmp(extracted, long_url) == 0);
+    assert(!omnia_radio_playlist_extract_url(long_playlist, long_len,
+                                             too_small, sizeof(too_small)));
+    assert(too_small[0] == '\0');
+    puts("[OK] redirects: absolute/relative Location and 1023-byte CDN URL bounds");
 }
 
 static void feed_chunks(omnia_radio_parser_t *parser,
@@ -254,7 +379,9 @@ int main(void)
     puts("=== Internet radio parser safety tests ===");
     test_bounded_status_copy();
     test_http_headers();
+    test_text_plain_body_classification();
     test_url_validation_and_playlists();
+    test_redirect_url_resolution_and_long_urls();
     test_icy_stream_titles_and_bounds();
     puts("=== ALL RADIO PARSER TESTS PASSED ===");
     return 0;

@@ -125,6 +125,221 @@ bool omnia_radio_url_is_http(const uint8_t *url, size_t len)
     return true;
 }
 
+static bool append_url_part(char *out, size_t out_cap, size_t *used,
+                            const char *part, size_t part_len)
+{
+    if (!out || !used || (!part && part_len > 0U) || *used >= out_cap ||
+        part_len > out_cap - *used - 1U) {
+        return false;
+    }
+    if (part_len > 0U) memmove(out + *used, part, part_len);
+    *used += part_len;
+    out[*used] = '\0';
+    return true;
+}
+
+static bool normalize_http_url_path(char *url, size_t out_cap)
+{
+    size_t url_len = strlen(url);
+    const size_t scheme_len = span_equal_ci((const uint8_t *)url, url_len,
+                                             "https://", 8U) ? 8U : 7U;
+    size_t authority_end = scheme_len;
+    while (authority_end < url_len && url[authority_end] != '/' &&
+           url[authority_end] != '?' && url[authority_end] != '#') {
+        ++authority_end;
+    }
+    size_t path_end = authority_end;
+    while (path_end < url_len && url[path_end] != '?' && url[path_end] != '#') {
+        ++path_end;
+    }
+    if (path_end == authority_end) return true;
+
+    /* Remove only literal dot segments. Work in place so repeated slashes and
+     * all other path bytes remain unchanged. `path_end` excludes query/fragment. */
+    const size_t path_start = authority_end;
+    size_t pos = path_start;
+    while (pos < path_end) {
+        if (url[pos] != '/') {
+            ++pos;
+            continue;
+        }
+
+        if (pos + 2U < path_end && url[pos + 1U] == '.' &&
+            url[pos + 2U] == '/') {
+            /* /./ -> / */
+            const size_t source = pos + 3U;
+            memmove(url + pos + 1U, url + source, url_len - source + 1U);
+            path_end -= 2U;
+            url_len -= 2U;
+            continue;
+        }
+        if (pos + 2U == path_end && url[pos + 1U] == '.') {
+            /* A final /. is equivalent to the trailing slash. */
+            const size_t source = pos + 2U;
+            memmove(url + pos + 1U, url + source, url_len - source + 1U);
+            --path_end;
+            --url_len;
+            pos = path_end;
+            continue;
+        }
+        if (pos + 2U < path_end && url[pos + 1U] == '.' &&
+            url[pos + 2U] == '.' &&
+            (pos + 3U == path_end || url[pos + 3U] == '/')) {
+            /* Remove the previous segment and /.., keeping the following '/'. */
+            size_t remove_start = pos;
+            size_t previous = pos;
+            while (previous > path_start && url[previous - 1U] != '/') --previous;
+            if (previous > path_start) remove_start = previous - 1U;
+            const size_t source = pos + 3U;
+            const size_t removed = source - remove_start;
+            memmove(url + remove_start, url + source, url_len - source + 1U);
+            path_end -= removed;
+            url_len -= removed;
+            if (source == path_end + removed &&
+                (path_end == path_start || url[path_end - 1U] != '/')) {
+                if (url_len + 1U >= out_cap) return false;
+                memmove(url + path_end + 1U, url + path_end,
+                        url_len - path_end + 1U);
+                url[path_end] = '/';
+                ++path_end;
+                ++url_len;
+            }
+            pos = path_start;
+            continue;
+        }
+        ++pos;
+    }
+    return true;
+}
+
+static bool finish_resolved_url(char *out, size_t out_cap, size_t used)
+{
+    if (!out || out_cap == 0U) return false;
+    if (used == 0U || used >= out_cap) {
+        out[0] = '\0';
+        return false;
+    }
+    out[used] = '\0';
+    if (!normalize_http_url_path(out, out_cap)) {
+        out[0] = '\0';
+        return false;
+    }
+    used = strlen(out);
+    if (!omnia_radio_url_is_http((const uint8_t *)out, used)) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool omnia_radio_url_resolve(const char *base_url, const char *location,
+                             char *out, size_t out_cap)
+{
+    if (out && out_cap > 0U) out[0] = '\0';
+    if (!base_url || !location || !out || out_cap == 0U) return false;
+
+    const size_t base_len = strlen(base_url);
+    if (!omnia_radio_url_is_http((const uint8_t *)base_url, base_len)) return false;
+
+    size_t location_start = 0U;
+    size_t location_end = strlen(location);
+    while (location_start < location_end &&
+           ascii_space((uint8_t)location[location_start])) ++location_start;
+    while (location_end > location_start &&
+           ascii_space((uint8_t)location[location_end - 1U])) --location_end;
+    if (location_start == location_end) return false;
+    const char *reference = location + location_start;
+    size_t reference_len = location_end - location_start;
+    for (size_t i = 0U; i < reference_len; ++i) {
+        if (reference[i] == '#') {
+            reference_len = i; /* Fragments are never part of an HTTP request. */
+            break;
+        }
+    }
+
+    /* Absolute HTTP(S) redirects need no base URL components. */
+    if (span_equal_ci((const uint8_t *)reference, reference_len, "http://", 7U) ||
+        span_equal_ci((const uint8_t *)reference, reference_len, "https://", 8U)) {
+        if (reference_len == 0U || reference_len >= out_cap ||
+            !omnia_radio_url_is_http((const uint8_t *)reference, reference_len)) {
+            return false;
+        }
+        memmove(out, reference, reference_len);
+        out[reference_len] = '\0';
+        return finish_resolved_url(out, out_cap, reference_len);
+    }
+
+    /* Other URI schemes (for example ftp:) are not valid HTTP redirects.
+     * A colon in the first path segment is not a relative-path reference. */
+    size_t first_segment_end = 0U;
+    while (first_segment_end < reference_len && reference[first_segment_end] != '/' &&
+           reference[first_segment_end] != '?') {
+        if (reference[first_segment_end] == ':') return false;
+        ++first_segment_end;
+    }
+
+    const size_t scheme_len = span_equal_ci((const uint8_t *)base_url, base_len,
+                                             "https://", 8U) ? 8U : 7U;
+    size_t authority_end = scheme_len;
+    while (authority_end < base_len && base_url[authority_end] != '/' &&
+           base_url[authority_end] != '?' && base_url[authority_end] != '#') {
+        ++authority_end;
+    }
+
+    size_t used = 0U;
+    if (reference_len >= 2U && reference[0] == '/' && reference[1] == '/') {
+        if (!append_url_part(out, out_cap, &used, base_url, scheme_len) ||
+            !append_url_part(out, out_cap, &used, reference + 2U,
+                             reference_len - 2U)) {
+            return false;
+        }
+        return finish_resolved_url(out, out_cap, used);
+    }
+
+    /* A fragment-only Location resolves to the same resource without fragment. */
+    if (reference_len == 0U) {
+        size_t base_resource_len = 0U;
+        while (base_resource_len < base_len && base_url[base_resource_len] != '#') {
+            ++base_resource_len;
+        }
+        if (!append_url_part(out, out_cap, &used, base_url, base_resource_len)) return false;
+        return finish_resolved_url(out, out_cap, used);
+    }
+
+    if (reference[0] == '/') {
+        if (!append_url_part(out, out_cap, &used, base_url, authority_end) ||
+            !append_url_part(out, out_cap, &used, reference, reference_len)) {
+            return false;
+        }
+        return finish_resolved_url(out, out_cap, used);
+    }
+
+    size_t base_path_end = authority_end;
+    while (base_path_end < base_len && base_url[base_path_end] != '?' &&
+           base_url[base_path_end] != '#') {
+        ++base_path_end;
+    }
+    if (reference[0] == '?') {
+        if (!append_url_part(out, out_cap, &used, base_url, base_path_end) ||
+            !append_url_part(out, out_cap, &used, reference, reference_len)) {
+            return false;
+        }
+        return finish_resolved_url(out, out_cap, used);
+    }
+
+    size_t directory_end = base_path_end;
+    while (directory_end > authority_end && base_url[directory_end - 1U] != '/') {
+        --directory_end;
+    }
+    if (!append_url_part(out, out_cap, &used, base_url, directory_end)) return false;
+    if (directory_end == authority_end &&
+        (base_path_end == authority_end || base_url[directory_end] != '/')) {
+        if (!append_url_part(out, out_cap, &used, "/", 1U)) return false;
+    }
+    if (!append_url_part(out, out_cap, &used, reference, reference_len)) return false;
+    return finish_resolved_url(out, out_cap, used);
+}
+
 void omnia_radio_parser_init(omnia_radio_parser_t *parser, bool playlist_mode)
 {
     if (!parser) return;
@@ -188,10 +403,19 @@ bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
         copy_header_text(parser->station, sizeof(parser->station), value);
     } else if (cstr_equal_ci(key, "content-type")) {
         copy_header_text(parser->content_type, sizeof(parser->content_type), value);
+        parser->text_plain_pending = false;
+        parser->body_probe_len = 0U;
         if (contains_ci(value, "mpegurl") || contains_ci(value, "scpls") ||
-            contains_ci(value, "application/pls+xml") || contains_ci(value, "text/plain")) {
+            contains_ci(value, "application/pls+xml")) {
             parser->playlist_mode = true;
             parser->audio_mode = false;
+        } else if (contains_ci(value, "text/plain")) {
+            /* Many stations label both M3U documents and their MPEG stream as
+             * text/plain. Do not buffer a live stream as a playlist until its
+             * first body bytes actually match one of the playlist signatures. */
+            parser->playlist_mode = false;
+            parser->audio_mode = false;
+            parser->text_plain_pending = true;
         } else if (contains_ci(value, "audio/") ||
                    contains_ci(value, "application/octet-stream")) {
             parser->playlist_mode = false;
@@ -199,6 +423,65 @@ bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
         }
     }
     return true;
+}
+
+static void classify_text_plain(omnia_radio_parser_t *parser, bool playlist)
+{
+    parser->text_plain_pending = false;
+    parser->playlist_mode = playlist;
+    parser->audio_mode = !playlist;
+}
+
+bool omnia_radio_parser_probe_text_plain(omnia_radio_parser_t *parser,
+                                         const uint8_t *input, size_t input_len,
+                                         size_t *consumed)
+{
+    static const char *const signatures[] = {
+        "#EXTM3U", "[playlist]", "http://", "https://"
+    };
+    if (consumed) *consumed = 0U;
+    if (!parser || !consumed || (input_len > 0U && !input)) return false;
+    if (!parser->text_plain_pending) return true;
+
+    for (size_t i = 0U; i < input_len; ++i) {
+        if (parser->body_probe_len >= sizeof(parser->body_probe)) {
+            classify_text_plain(parser, false);
+            return true;
+        }
+        parser->body_probe[parser->body_probe_len++] = input[i];
+        *consumed = i + 1U;
+
+        bool possible_prefix = false;
+        bool complete_signature = false;
+        for (size_t candidate = 0U;
+             candidate < sizeof(signatures) / sizeof(signatures[0]); ++candidate) {
+            const size_t signature_len = strlen(signatures[candidate]);
+            if (parser->body_probe_len <= signature_len &&
+                span_equal_ci(parser->body_probe, parser->body_probe_len,
+                              signatures[candidate], parser->body_probe_len)) {
+                possible_prefix = true;
+                if (parser->body_probe_len == signature_len) {
+                    complete_signature = true;
+                }
+            }
+        }
+        if (complete_signature) {
+            classify_text_plain(parser, true);
+            return true;
+        }
+        if (!possible_prefix) {
+            classify_text_plain(parser, false);
+            return true;
+        }
+    }
+    return true;
+}
+
+void omnia_radio_parser_finish_body(omnia_radio_parser_t *parser)
+{
+    if (parser && parser->text_plain_pending) {
+        classify_text_plain(parser, false);
+    }
 }
 
 bool omnia_radio_playlist_append(uint8_t *dst, size_t cap, size_t *used,
