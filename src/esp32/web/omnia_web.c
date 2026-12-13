@@ -70,11 +70,14 @@ typedef struct {
     char custom_url[OMNIA_RADIO_URL_CAP];
     char custom_name[OMNIA_RADIO_STATION_CAP];
     char custom_url_json[OMNIA_RADIO_URL_CAP * 2U];
-    char custom_name_json[OMNIA_RADIO_STATION_CAP * 2U];
-    char body[2800];
+    char custom_name_json[OMNIA_RADIO_STATION_CAP * 6U];
+    char body[6144];
 } radio_get_workspace_t;
 
+#define OMNIA_WEB_RADIO_POST_BODY_CAP \
+    (OMNIA_RADIO_URL_CAP * 2U + OMNIA_RADIO_STATION_CAP * 2U + 128U)
 EXT_RAM_BSS_ATTR static radio_get_workspace_t s_radio_get_workspace;
+EXT_RAM_BSS_ATTR static char s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP];
 EXT_RAM_BSS_ATTR static omnia_wifi_ap_t s_wifi_scan_aps[OMNIA_WIFI_SCAN_MAX];
 EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072];
 
@@ -902,14 +905,14 @@ static esp_err_t h_radio_get(httpd_req_t *req)
 static esp_err_t h_radio_post(httpd_req_t *req)
 {
     if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
-    char body[OMNIA_WEB_BODY_MAX];
-    const int n = read_body(req, body, sizeof(body));
+    char *body = s_radio_post_body;
+    const int n = read_body(req, body, sizeof(s_radio_post_body));
     if (n < 0 || !omnia_web_json_valid(body, (size_t)n)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
     char action[16] = {0};
     (void)omnia_web_json_string(body, (size_t)n, "action", action, sizeof(action));
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (strcmp(action, "play") == 0) {
-        char url[384], station[96];
+        char url[OMNIA_RADIO_URL_CAP], station[OMNIA_RADIO_STATION_CAP];
         bool save = false;
         if (!omnia_web_json_string(body, (size_t)n, "url", url, sizeof(url)))
             return send_err(req, OMNIA_WEB_ERR_SYNTAX);
@@ -954,6 +957,7 @@ esp_err_t omnia_web_start(void)
     config.server_port      = 80;
     config.lru_purge_enable = true;   /* один телефон + ноутбук: старые сокеты чистим */
     config.stack_size       = 8192;   /* JSON + TLS-free, но с запасом на snprintf */
+    config.global_user_ctx  = NULL;   /* handlers use no process-wide heap/static context */
     /* Browser tab + phone + keep-alive/scan requests must not evict one another. */
     /* ESP-IDF HTTPD needs max_open_sockets + 3 lwIP sockets internally.
      * sdkconfig.defaults raises LWIP_MAX_SOCKETS to 16; leave socket headroom

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "esp_err.h"
 #include "omnia_esp32.h"
+#include "omnia_radio_parser.h"
 
 typedef enum {
     OMNIA_RADIO_STOPPED = 0,
@@ -20,7 +21,7 @@ typedef struct {
     char station[96];
     char title[160];
     char error[96];
-    char url[384];
+    char url[OMNIA_RADIO_URL_CAP];
 } omnia_radio_status_t;
 
 esp_err_t omnia_radio_init(omnia_static_pools_t *pools);

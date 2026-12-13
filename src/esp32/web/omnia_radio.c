@@ -28,8 +28,11 @@
 static const char *TAG = "omnia_radio";
 #define RADIO_DECODE_WINDOW_BYTES      (16U * 1024U)
 #define RADIO_HTTP_CHUNK_BYTES         2048U
-#define RADIO_NETWORK_TASK_STACK_BYTES 20480U
-#define RADIO_DECODER_TASK_STACK_BYTES 8192U
+#define RADIO_NETWORK_TASK_STACK_BYTES 24576U
+#define RADIO_DECODER_TASK_STACK_BYTES 16384U
+#define RADIO_MAX_REDIRECT_HOPS        6U
+#define RADIO_AUTO_HEAL_MAX_RETRIES    5U
+#define RADIO_AUTO_HEAL_DELAY_MS       500U
 #define RADIO_NVS_NS                   "radio_cfg"
 #define RADIO_NVS_URL                  "user_url"
 #define RADIO_NVS_NAME                 "user_name"
@@ -50,6 +53,11 @@ typedef struct {
     char station[OMNIA_RADIO_STATION_CAP];
     char next_url[OMNIA_RADIO_URL_CAP];
     uint8_t audio_chunk[RADIO_HTTP_CHUNK_BYTES];
+    int http_status;
+    bool redirect_response;
+    bool redirect_location_seen;
+    bool redirect_location_invalid;
+    bool audio_started;
 } radio_worker_buffers_t;
 
 static omnia_static_pools_t *s_pools;
@@ -151,6 +159,18 @@ static void compressed_ring_mark_eof(uint32_t generation)
     if (!s_compressed_lock) return;
     if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return;
     if (s_compressed_generation == generation) s_compressed_eof = true;
+    xSemaphoreGive(s_compressed_lock);
+    if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+}
+
+/* A broken live connection has reached EOF, but already-decoded PCM remains
+ * queued for playback. Reopening the compressed FIFO preserves its buffered
+ * bytes while allowing a fresh HTTP response to append after the reconnect. */
+static void compressed_ring_reopen(uint32_t generation)
+{
+    if (!s_compressed_lock) return;
+    if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return;
+    if (s_compressed_generation == generation) s_compressed_eof = false;
     xSemaphoreGive(s_compressed_lock);
     if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
 }
@@ -384,6 +404,9 @@ static void radio_decoder_task(void *arg)
             s_decode_window, sizeof(s_decode_window), generation, &eof);
         if (current_stream_generation() != generation) continue;
         if (available == 0U) {
+            /* Reset decoder reservoir state at a clean stream boundary, even
+             * when EOF followed an exact frame boundary with no tail bytes. */
+            if (eof) mp3dec_init(&s_mp3);
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
@@ -474,6 +497,102 @@ static bool audio_stream_bytes(const uint8_t *data, size_t len)
     return offset == len || !stream_active(s_worker.generation);
 }
 
+static bool http_status_is_redirect(int status)
+{
+    return status == 301 || status == 302 || status == 307 || status == 308;
+}
+
+static bool header_name_is(const char *header, const char *expected)
+{
+    if (!header || !expected) return false;
+    size_t i = 0U;
+    while (header[i] != '\0' && expected[i] != '\0' &&
+           tolower((unsigned char)header[i]) == tolower((unsigned char)expected[i])) {
+        ++i;
+    }
+    return header[i] == '\0' && expected[i] == '\0';
+}
+
+static void capture_redirect_location(const char *value)
+{
+    if (!value) {
+        s_worker.redirect_location_invalid = true;
+        return;
+    }
+    const size_t len = bounded_strlen(value, sizeof(s_worker.next_url));
+    if (len == 0U || len >= sizeof(s_worker.next_url)) {
+        s_worker.redirect_location_invalid = true;
+        return;
+    }
+    if (s_worker.redirect_location_seen && strcmp(s_worker.next_url, value) != 0) {
+        s_worker.redirect_location_invalid = true;
+        return;
+    }
+    copy_text(s_worker.next_url, sizeof(s_worker.next_url), value);
+    s_worker.redirect_location_seen = true;
+}
+
+static bool append_playlist_data(const uint8_t *data, size_t len)
+{
+    if (!omnia_radio_playlist_append(s_parser.playlist, sizeof(s_parser.playlist),
+                                     &s_parser.playlist_len, data, len)) {
+        set_state(OMNIA_RADIO_ERROR, "плейлист слишком велик");
+        s_stop_requested = true;
+        return false;
+    }
+    return true;
+}
+
+static bool feed_audio_data(const uint8_t *data, size_t len)
+{
+    if (len == 0U) return true;
+    if (!s_worker.audio_started) {
+        s_worker.audio_started = true;
+        if (!s_paused) set_state(OMNIA_RADIO_PLAYING, "");
+    }
+    return audio_stream_bytes(data, len);
+}
+
+static bool process_response_body(const uint8_t *data, size_t len)
+{
+    if (s_parser.text_plain_pending) {
+        size_t consumed = 0U;
+        if (!omnia_radio_parser_probe_text_plain(&s_parser, data, len, &consumed)) {
+            set_state(OMNIA_RADIO_ERROR, "не удалось определить text/plain поток");
+            s_stop_requested = true;
+            return false;
+        }
+        if (s_parser.text_plain_pending) return true; /* retain the split prefix */
+
+        const size_t probe_len = s_parser.body_probe_len;
+        bool ok;
+        if (s_parser.playlist_mode) {
+            ok = append_playlist_data(s_parser.body_probe, probe_len);
+            if (ok && consumed < len) ok = append_playlist_data(data + consumed, len - consumed);
+        } else {
+            ok = feed_audio_data(s_parser.body_probe, probe_len);
+            if (ok && consumed < len) ok = feed_audio_data(data + consumed, len - consumed);
+        }
+        s_parser.body_probe_len = 0U;
+        return ok;
+    }
+
+    if (s_parser.playlist_mode || !s_parser.audio_mode) {
+        return append_playlist_data(data, len);
+    }
+    return feed_audio_data(data, len);
+}
+
+static bool finish_text_plain_probe(void)
+{
+    if (!s_parser.text_plain_pending) return true;
+    omnia_radio_parser_finish_body(&s_parser);
+    if (!s_parser.audio_mode || s_parser.body_probe_len == 0U) return true;
+    const bool ok = feed_audio_data(s_parser.body_probe, s_parser.body_probe_len);
+    s_parser.body_probe_len = 0U;
+    return ok;
+}
+
 static esp_err_t http_event(esp_http_client_event_t *evt)
 {
     if (!evt) {
@@ -491,9 +610,25 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
         ESP_LOGE(TAG, "HTTP client delivered invalid data event (len=%d)", evt->data_len);
         return ESP_ERR_INVALID_ARG;
     }
+
+    if (evt->client) {
+        const int status = esp_http_client_get_status_code(evt->client);
+        if (status > 0) s_worker.http_status = status;
+        if (http_status_is_redirect(status)) s_worker.redirect_response = true;
+    }
+
     switch (evt->event_id) {
     case HTTP_EVENT_ON_HEADER:
         if (evt->header_key && evt->header_value) {
+            if (header_name_is(evt->header_key, "Location")) {
+                /* Capture Location even if the status accessor is not populated
+                 * until perform() returns; the final status decides whether it
+                 * is followed. */
+                capture_redirect_location(evt->header_value);
+            }
+            if (s_worker.redirect_response) {
+                break; /* A redirect response must not pollute the stream parser. */
+            }
             if (!omnia_radio_parser_header(&s_parser, evt->header_key, evt->header_value)) {
                 ESP_LOGW(TAG, "invalid HTTP radio header: %s", evt->header_key);
                 set_state(OMNIA_RADIO_ERROR, "некорректный HTTP/ICY-заголовок");
@@ -509,23 +644,21 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
         break;
     case HTTP_EVENT_ON_DATA:
         if (!stream_active(s_worker.generation)) return ESP_FAIL;
-        if (s_parser.playlist_mode || !s_parser.audio_mode) {
-            if (!omnia_radio_playlist_append(s_parser.playlist, sizeof(s_parser.playlist),
-                                             &s_parser.playlist_len,
-                                             (const uint8_t *)evt->data,
-                                             (size_t)evt->data_len)) {
-                set_state(OMNIA_RADIO_ERROR, "плейлист слишком велик");
-                s_stop_requested = true;
-                return ESP_ERR_INVALID_SIZE;
-            }
-        } else {
-            if (!s_paused) set_state(OMNIA_RADIO_BUFFERING, "");
-            if (!audio_stream_bytes((const uint8_t *)evt->data,
-                                    (size_t)evt->data_len)) return ESP_FAIL;
+        if (s_worker.redirect_response ||
+            (s_worker.http_status != 0 &&
+             (s_worker.http_status < 200 || s_worker.http_status >= 300))) {
+            break; /* Never feed redirect/error pages to the MP3 decoder. */
         }
+        if (!process_response_body((const uint8_t *)evt->data,
+                                   (size_t)evt->data_len)) return ESP_FAIL;
         break;
     case HTTP_EVENT_ON_FINISH:
-        compressed_ring_mark_eof(s_worker.generation);
+        if (!s_worker.redirect_response) {
+            if (stream_active(s_worker.generation) && !finish_text_plain_probe()) {
+                return ESP_FAIL;
+            }
+            compressed_ring_mark_eof(s_worker.generation);
+        }
         break;
     default:
         break;
@@ -547,6 +680,24 @@ static void store_error(const char *message)
     ESP_LOGW(TAG, "%s", message);
 }
 
+static bool autoheal_wait(uint32_t generation, unsigned *retries,
+                          const char *reason)
+{
+    if (!retries || !stream_active(generation)) return false;
+    if (*retries >= RADIO_AUTO_HEAL_MAX_RETRIES) {
+        store_error("сетевая ошибка, автопереподключение исчерпано");
+        return false;
+    }
+    ++*retries;
+    ESP_LOGW(TAG, "Radio Auto-Heal %u/%u: %s, повтор через %u мс",
+             *retries, RADIO_AUTO_HEAL_MAX_RETRIES, reason,
+             RADIO_AUTO_HEAL_DELAY_MS);
+    vTaskDelay(pdMS_TO_TICKS(RADIO_AUTO_HEAL_DELAY_MS));
+    if (!stream_active(generation)) return false;
+    compressed_ring_reopen(generation);
+    return true;
+}
+
 static void run_station(const radio_cmd_t *cmd)
 {
     if (!cmd || !s_queue || !s_compressed_lock || !s_pcm_block ||
@@ -558,57 +709,123 @@ static void run_station(const radio_cmd_t *cmd)
     s_worker.generation = cmd->generation;
     copy_text(s_worker.url, sizeof(s_worker.url), cmd->url);
     copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
+    s_worker.audio_started = false;
 
-    for (int playlist_depth = 0; playlist_depth < 3 &&
-         stream_active(cmd->generation); ++playlist_depth) {
-        /* Each playlist hop starts with an empty compressed FIFO; the final
-         * audio URL is decoded by the independent worker for this generation. */
+    unsigned playlist_depth = 0U;
+    unsigned redirect_hops = 0U;
+    unsigned reconnect_retries = 0U;
+    while (playlist_depth < 3U && stream_active(cmd->generation)) {
+        /* Playlist bodies are never decoded, so start each resolved playlist
+         * hop with a clean compressed FIFO. Auto-Heal retries below only reopen
+         * the FIFO and deliberately preserve the already-buffered PCM ring. */
         compressed_ring_reset(cmd->generation);
-        const bool playlist_url = has_suffix_ci(s_worker.url, ".m3u") ||
-                                  has_suffix_ci(s_worker.url, ".m3u8") ||
-                                  has_suffix_ci(s_worker.url, ".pls");
-        omnia_radio_parser_init(&s_parser, playlist_url);
+        bool followed_playlist = false;
 
-        esp_http_client_config_t config = {
-            .url = s_worker.url,
-            .event_handler = http_event,
-            .user_data = NULL,
-            .timeout_ms = 5000,
-            .buffer_size = 8192,
-            .buffer_size_tx = 512,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-            .user_agent = "OMNIA-Streamer/2.0",
-            .disable_auto_redirect = false,
-            .max_redirection_count = 6,
-        };
-        esp_http_client_handle_t client = esp_http_client_init(&config);
-        if (!client) { store_error("не удалось открыть HTTP-клиент"); return; }
-        (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
-        (void)esp_http_client_set_header(client, "Accept", "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
-        set_state(OMNIA_RADIO_CONNECTING, "");
-        const esp_err_t err = esp_http_client_perform(client);
-        const int status = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        /* ON_FINISH is not guaranteed on every socket error/cancellation. */
-        compressed_ring_mark_eof(cmd->generation);
-        if (!stream_active(cmd->generation)) return;
-        if (err != ESP_OK || status < 200 || status >= 300) {
-            store_error(err == ESP_OK ? "радиостанция вернула HTTP ошибку" : "сетевая ошибка потока");
-            return;
-        }
-        if (s_parser.playlist_mode || (!s_parser.audio_mode && s_parser.playlist_len > 0U)) {
-            if (!extract_playlist_url((const char *)s_parser.playlist,
-                                      s_worker.next_url, sizeof(s_worker.next_url))) {
-                store_error("в плейлисте нет URL потока"); return;
+        while (stream_active(cmd->generation)) {
+            const bool playlist_url = has_suffix_ci(s_worker.url, ".m3u") ||
+                                      has_suffix_ci(s_worker.url, ".m3u8") ||
+                                      has_suffix_ci(s_worker.url, ".pls");
+            omnia_radio_parser_init(&s_parser, playlist_url);
+            s_worker.http_status = 0;
+            s_worker.redirect_response = false;
+            s_worker.redirect_location_seen = false;
+            s_worker.redirect_location_invalid = false;
+            s_worker.next_url[0] = '\0';
+
+            esp_http_client_config_t config = {
+                .url = s_worker.url,
+                .event_handler = http_event,
+                .user_data = NULL,
+                .timeout_ms = 5000,
+                .buffer_size = 8192,
+                .buffer_size_tx = 512,
+                .crt_bundle_attach = esp_crt_bundle_attach,
+                .user_agent = "OMNIA-Streamer/2.0",
+                .disable_auto_redirect = true,
+            };
+            esp_http_client_handle_t client = esp_http_client_init(&config);
+            if (!client) {
+                compressed_ring_mark_eof(cmd->generation);
+                if (!autoheal_wait(cmd->generation, &reconnect_retries,
+                                   "не удалось создать HTTP-клиент")) return;
+                continue;
             }
-            copy_text(s_worker.url, sizeof(s_worker.url), s_worker.next_url);
-            continue;
+            (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
+            (void)esp_http_client_set_header(client, "Accept",
+                                             "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
+            const esp_err_t err = esp_http_client_perform(client);
+            int status = esp_http_client_get_status_code(client);
+            /* A redirect is followed only after this handle (including TLS
+             * state) has been fully cleaned up. The next iteration creates a
+             * fresh client/TLS session for the Location target. */
+            esp_http_client_cleanup(client);
+            if (status == 0) status = s_worker.http_status;
+            if (!stream_active(cmd->generation)) return;
+
+            if (http_status_is_redirect(status)) {
+                if (s_worker.redirect_location_invalid ||
+                    !s_worker.redirect_location_seen) {
+                    store_error("HTTP-перенаправление без корректного Location");
+                    return;
+                }
+                if (redirect_hops >= RADIO_MAX_REDIRECT_HOPS) {
+                    store_error("слишком много HTTP-перенаправлений");
+                    return;
+                }
+                char resolved_url[OMNIA_RADIO_URL_CAP];
+                if (!omnia_radio_url_resolve(s_worker.url, s_worker.next_url,
+                                             resolved_url, sizeof(resolved_url))) {
+                    store_error("некорректный URL HTTP-перенаправления");
+                    return;
+                }
+                copy_text(s_worker.url, sizeof(s_worker.url), resolved_url);
+                ++redirect_hops;
+                compressed_ring_reopen(cmd->generation);
+                continue;
+            }
+
+            /* ON_FINISH is not guaranteed on every socket error/cancellation. */
+            compressed_ring_mark_eof(cmd->generation);
+            if (!stream_active(cmd->generation)) return;
+            if (err != ESP_OK || status == 0 || status >= 500) {
+                if (!autoheal_wait(cmd->generation, &reconnect_retries,
+                                   "ошибка TCP/HTTP потока")) return;
+                continue;
+            }
+            if (status < 200 || status >= 300) {
+                store_error("радиостанция вернула HTTP ошибку");
+                return;
+            }
+            if (!finish_text_plain_probe()) return;
+
+            if (s_parser.playlist_mode ||
+                (!s_parser.audio_mode && s_parser.playlist_len > 0U)) {
+                if (!extract_playlist_url((const char *)s_parser.playlist,
+                                          s_worker.next_url, sizeof(s_worker.next_url))) {
+                    store_error("в плейлисте нет URL потока");
+                    return;
+                }
+                copy_text(s_worker.url, sizeof(s_worker.url), s_worker.next_url);
+                reconnect_retries = 0U;
+                ++playlist_depth;
+                followed_playlist = true;
+                break;
+            }
+
+            portENTER_CRITICAL(&s_state_mux);
+            copy_text(s_state.station, sizeof(s_state.station),
+                      s_parser.station[0] ? s_parser.station : s_worker.station);
+            portEXIT_CRITICAL(&s_state_mux);
+
+            /* A live response ending (cleanly or via TCP error) is a stream
+             * interruption. Keep the PCM PSRAM ring running and reconnect in
+             * the background instead of changing the station to ERROR. */
+            if (!autoheal_wait(cmd->generation, &reconnect_retries,
+                               err == ESP_OK ? "поток завершился" : "разрыв TCP")) return;
         }
-        portENTER_CRITICAL(&s_state_mux);
-        copy_text(s_state.station, sizeof(s_state.station),
-                  s_parser.station[0] ? s_parser.station : s_worker.station);
-        portEXIT_CRITICAL(&s_state_mux);
-        return; /* live response normally ends only on Stop/network error */
+
+        if (!stream_active(cmd->generation)) return;
+        if (!followed_playlist) return;
     }
     if (stream_active(cmd->generation)) store_error("слишком много уровней плейлиста");
 }

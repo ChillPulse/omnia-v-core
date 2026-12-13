@@ -10,16 +10,20 @@
 extern "C" {
 #endif
 
-#define OMNIA_RADIO_URL_CAP             384U
+#define OMNIA_RADIO_URL_CAP            1024U
 #define OMNIA_RADIO_STATION_CAP          96U
 #define OMNIA_RADIO_TITLE_CAP            160U
 #define OMNIA_RADIO_CONTENT_TYPE_CAP      64U
 #define OMNIA_RADIO_PLAYLIST_CAP        4096U
 #define OMNIA_RADIO_ICY_METADATA_CAP    1024U
+#define OMNIA_RADIO_TEXT_PROBE_CAP        16U
 
 typedef struct {
     bool playlist_mode;
     bool audio_mode;
+    bool text_plain_pending;
+    uint8_t body_probe[OMNIA_RADIO_TEXT_PROBE_CAP];
+    size_t body_probe_len;
     char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
     char station[OMNIA_RADIO_STATION_CAP];
     uint8_t playlist[OMNIA_RADIO_PLAYLIST_CAP];
@@ -45,9 +49,28 @@ bool omnia_radio_url_is_http(const uint8_t *url, size_t len);
 void omnia_radio_parser_init(omnia_radio_parser_t *parser, bool playlist_mode);
 
 /* Parse one HTTP response header. Unknown headers are accepted and ignored.
- * Returns false for invalid pointers or a malformed/overflowing icy-metaint. */
+ * text/plain remains pending until the first body bytes identify a playlist or
+ * audio; malformed/overflowing icy-metaint values are rejected. */
 bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
                                const char *key, const char *value);
+
+/* Inspect text/plain body bytes incrementally. `consumed` is the number of
+ * bytes copied into body_probe from this input; if classification is still
+ * pending, all input bytes are consumed. Once decided, callers replay
+ * body_probe and then process input[consumed..]. */
+bool omnia_radio_parser_probe_text_plain(omnia_radio_parser_t *parser,
+                                         const uint8_t *input, size_t input_len,
+                                         size_t *consumed);
+
+/* An incomplete/empty text/plain prefix is not a playlist: finalise it as
+ * audio. Its buffered prefix remains available for the caller to replay. */
+void omnia_radio_parser_finish_body(omnia_radio_parser_t *parser);
+
+/* Resolve an HTTP(S) Location against an absolute HTTP(S) base URL. Supports
+ * absolute, protocol-relative, root-relative, query-only, and path-relative
+ * references. */
+bool omnia_radio_url_resolve(const char *base_url, const char *location,
+                             char *out, size_t out_cap);
 
 /* Append playlist bytes while reserving one byte for the terminating NUL.
  * On overflow, the input is rejected atomically and the previous body is kept. */
