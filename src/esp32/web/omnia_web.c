@@ -1043,6 +1043,45 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
         : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
 }
 
+static esp_err_t h_radio_favorites_import(httpd_req_t *req)
+{
+    if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    if (!omnia_radio_favorites_store_get())
+        return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
+
+    char *body = s_radio_favorites_post_body;
+    const int n = read_body(req, body, OMNIA_RADIO_FAVORITES_JSON_MAX + 1U);
+    if (n < 0) {
+        if (req->content_len > OMNIA_RADIO_FAVORITES_JSON_MAX)
+            return send_json(req, 413, "{\"ok\":false,\"error\":\"IMPORT_TOO_LARGE\"}");
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+
+    /* Пакетный импорт: весь плейлист (.m3u/.m3u8/.json на сотни станций)
+     * разбирается на устройстве одним запросом и сохраняется ОДНОЙ записью
+     * на Flash — никаких циклов по станциям с их таймаутами. */
+    bool too_many = false;
+    memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
+    if (!omnia_radio_favorites_parse_playlist(body, (size_t)n,
+                                              &s_radio_favorites_work, &too_many)) {
+        return too_many
+            ? send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}")
+            : send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_JSON\"}");
+    }
+    const esp_err_t err = omnia_radio_favorites_store_save(&s_radio_favorites_work);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cannot persist imported favorites: %s", esp_err_to_name(err));
+        return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
+    }
+    char response[72];
+    const int response_len = snprintf(response, sizeof(response),
+                                      "{\"ok\":true,\"count\":%u}",
+                                      (unsigned)s_radio_favorites_work.count);
+    return response_len > 0 && (size_t)response_len < sizeof(response)
+        ? send_json(req, 200, response)
+        : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
+}
+
 static esp_err_t h_radio_post(httpd_req_t *req)
 {
     if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
@@ -1161,6 +1200,8 @@ esp_err_t omnia_web_start(void)
           .handler = h_radio_favorites_get, .user_ctx = NULL },
         { .uri = "/api/radio/favorites", .method = HTTP_POST,
           .handler = h_radio_favorites_post, .user_ctx = NULL },
+        { .uri = "/api/radio/favorites/import", .method = HTTP_POST,
+          .handler = h_radio_favorites_import, .user_ctx = NULL },
         { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
 #ifdef CONFIG_HTTPD_WS_SUPPORT
         /* WebSocket состояния: handshake делает httpd, Origin проверяет

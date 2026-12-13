@@ -85,7 +85,7 @@ static void test_import_validation_and_replace(void)
     puts("[OK] Radio favorites replace is bounded and rejects invalid JSON/URLs");
 }
 
-static void test_fifty_entry_limit_and_clear(void)
+static void test_capacity_limit_and_clear(void)
 {
     omnia_radio_favorite_request_t request;
     size_t used = (size_t)snprintf(request_body, sizeof(request_body),
@@ -114,13 +114,94 @@ static void test_fifty_entry_limit_and_clear(void)
     assert(omnia_radio_favorites_parse_request(clear, sizeof(clear) - 1U,
                                                 &request, &imported));
     assert(!request.has_items);
-    puts("[OK] Radio favorites cap at 50 and support empty replace/clear");
+    printf("[OK] Radio favorites capacity %u and empty replace/clear\n",
+           (unsigned)OMNIA_RADIO_FAVORITES_MAX);
+}
+
+static void test_playlist_m3u_batch_import(void)
+{
+    /* Весь M3U-плейлист одним телом: сотни станций, имена из #EXTINF,
+     * дедупликация по URL, фолбэк имени из хоста. */
+    static char m3u[128U * 1024U];
+    size_t used = (size_t)snprintf(m3u, sizeof(m3u), "#EXTM3U\n");
+    const unsigned total = 400U;
+    for (unsigned i = 0U; i < total; ++i) {
+        const int n = snprintf(m3u + used, sizeof(m3u) - used,
+                               "#EXTINF:-1,Station %u\nhttps://s%u.example/live.mp3\n",
+                               i, i);
+        assert(n > 0 && (size_t)n < sizeof(m3u) - used);
+        used += (size_t)n;
+    }
+    /* Дубликат URL и строка-мусор не рушат импорт и не занимают слоты
+     * (повторный URL обновляет имя станции — та же семантика, что у upsert). */
+    used += (size_t)snprintf(m3u + used, sizeof(m3u) - used,
+                             "#EXTINF:-1,Duplicate\nhttps://s0.example/live.mp3\n"
+                             "not a url at all\n");
+    bool too_many = false;
+    assert(omnia_radio_favorites_parse_playlist(m3u, used, &imported, &too_many));
+    assert(!too_many);
+    assert(imported.count == total);
+    assert(strcmp(imported.items[0].name, "Duplicate") == 0);
+    assert(strcmp(imported.items[0].url, "https://s0.example/live.mp3") == 0);
+    assert(strcmp(imported.items[total - 1U].name, "Station 399") == 0);
+
+    /* M3U без #EXTINF: имя берётся из хоста. */
+    const char bare[] = "#EXTM3U\r\nhttp://ice.example:8000/stream\n";
+    assert(omnia_radio_favorites_parse_playlist(bare, sizeof(bare) - 1U,
+                                                &imported, &too_many));
+    assert(imported.count == 1U);
+    assert(strcmp(imported.items[0].name, "ice.example") == 0);
+    puts("[OK] Playlist M3U batch import: hundreds of stations in one body");
+}
+
+static void test_playlist_json_batch_import(void)
+{
+    /* JSON-экспорт каталога: алиасы title/url_resolved, мусорные поля,
+     * записи без URL пропускаются, строки без имени получают фолбэк. */
+    const char body[] =
+        "{\"version\":2,\"stations\":["
+        "{\"title\":\"A\",\"url_resolved\":\"https://a.example/x\",\"url\":\"ftp://ignore\",\"extra\":[1,2]},"
+        "{\"name\":\"B\",\"url\":\"http://b.example\"},"
+        "{\"station\":\"C\"},"
+        "{\"url\":\"https://c.example/live\"}]}";
+    bool too_many = false;
+    assert(omnia_radio_favorites_parse_playlist(body, sizeof(body) - 1U,
+                                                &imported, &too_many));
+    assert(!too_many);
+    assert(imported.count == 3U);
+    assert(strcmp(imported.items[0].name, "A") == 0);
+    assert(strcmp(imported.items[0].url, "https://a.example/x") == 0);
+    assert(strcmp(imported.items[1].name, "B") == 0);
+    assert(strcmp(imported.items[2].name, "Интернет-радио") == 0);
+
+    /* Пустой/нераспознанный ввод — отказ; переполнение ёмкости — too_many. */
+    assert(!omnia_radio_favorites_parse_playlist("[]", 2U, &imported, &too_many));
+    assert(!too_many);
+    assert(!omnia_radio_favorites_parse_playlist("", 0U, &imported, &too_many));
+
+    static char many[128U * 1024U];
+    size_t used = (size_t)snprintf(many, sizeof(many), "[");
+    for (unsigned i = 0U; i < OMNIA_RADIO_FAVORITES_MAX + 3U; ++i) {
+        const int n = snprintf(many + used, sizeof(many) - used,
+                               "%s{\"name\":\"S%u\",\"url\":\"https://m%u.example\"}",
+                               i == 0U ? "" : ",", i, i);
+        assert(n > 0 && (size_t)n < sizeof(many) - used);
+        used += (size_t)n;
+    }
+    assert(used + 1U < sizeof(many));
+    many[used++] = ']';
+    too_many = false;
+    assert(!omnia_radio_favorites_parse_playlist(many, used, &imported, &too_many));
+    assert(too_many);
+    puts("[OK] Playlist JSON batch import: aliases, fallbacks, capacity guard");
 }
 
 int main(void)
 {
     test_json_escaping_and_mutations();
     test_import_validation_and_replace();
-    test_fifty_entry_limit_and_clear();
+    test_capacity_limit_and_clear();
+    test_playlist_m3u_batch_import();
+    test_playlist_json_batch_import();
     return 0;
 }

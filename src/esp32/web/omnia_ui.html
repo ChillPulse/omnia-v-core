@@ -332,7 +332,7 @@
     </div>
     <div class="bar"><i id="pBar"></i></div>
     <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
-    <div class="note" id="pNote">Интернет-радио: Play/Pause/Stop · DSP MUTE управляется отдельной кнопкой ниже.</div>
+    <div class="note" id="pNote">Интернет-радио: Play/Pause/Stop · Play автоматически снимает MUTE тракта.</div>
   </div>
 
   <section class="card">
@@ -355,11 +355,11 @@
     <div class="btns" id="radioPresets"></div>
     <div class="row" style="margin-top:10px">
       <input id="radioSearch" type="search" placeholder="Поиск станции по каталогу" autocomplete="off">
-      <button id="radioSearchBtn">Найти до 50</button>
+      <button id="radioSearchBtn">Найти</button>
     </div>
     <label class="radio-filter"><input id="radioMp3Only" type="checkbox" checked> Только MP3</label>
     <div id="radioResults" class="netlist"></div>
-    <div class="lbl" style="margin-top:14px">Избранное · до 50 станций</div>
+    <div class="lbl" style="margin-top:14px">Избранное · до 512 станций</div>
     <div class="favorite-actions">
       <button id="radioExportJson">Экспорт JSON</button>
       <button id="radioExportM3u">Экспорт M3U</button>
@@ -693,9 +693,12 @@ function toast(msg, kind){
   toast._t = setTimeout(() => { t.className = ""; }, 2600);
 }
 
-async function api(path, body, timeoutMs=8000){
+async function api(path, body, timeoutMs=8000, raw=false){
+  /* raw=true: тело уходит как есть (пакетный импорт плейлиста целиком). */
   const opt = body === undefined ? {method:"GET", headers:{"X-OMNIA":"1"}}
-    : {method:"POST", headers:CSRF, body:JSON.stringify(body)};
+    : {method:"POST",
+       headers: raw ? {"X-OMNIA":"1","Content-Type":"text/plain; charset=utf-8"} : CSRF,
+       body: raw ? body : JSON.stringify(body)};
   let r, j = null;
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -713,11 +716,11 @@ async function api(path, body, timeoutMs=8000){
       UNSUPPORTED: "не поддерживается этой прошивкой",
       AT32_TIMEOUT: "AT32 не ответил",
       AT32_REJECTED: "AT32 отклонил команду",
-      FAVORITES_FULL: "список избранного заполнен (50 станций)",
+      FAVORITES_FULL: "список избранного заполнен (512 станций)",
       FAVORITE_NOT_FOUND: "станция уже удалена",
       FAVORITES_STORAGE_ERROR: "не удалось сохранить избранное во флеш-память",
       STORAGE_UNAVAILABLE: "хранилище избранного недоступно",
-      IMPORT_TOO_LARGE: "файл импорта слишком велик",
+      IMPORT_TOO_LARGE: "файл импорта слишком велик (лимит 256 КиБ)",
       INVALID_FAVORITES_JSON: "некорректный файл станций",
       BAD_JSON: "некорректный запрос"
     }[code] || code;
@@ -1021,13 +1024,18 @@ function renderPlayer(){
   $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!radioPlaying && !muted) ? "100%" : "0%";
   $("pPos").textContent = radioPlaying ? "LIVE" : (muted ? "—:—" : "LIVE");
   $("pDur").textContent = radioPlaying ? (radioPaused ? "ПАУЗА" : "LIVE") : (muted ? "MUTE" : "LIVE");
-  /* Центральная кнопка: MUTE — значит звук стоит, показываем «плей» (можно
-   * снять), звук идёт — показываем «пауза». */
-  const showPlay = radioPlaying ? radioPaused : muted;
+  /* Центральная кнопка: ▶ показываем, когда звук не идёт — после Stop/ошибки
+   * она переключается на ▶ и по нажатию снова запускает последнюю станцию,
+   * а MUTE снимается автоматически. Во время эфира — «пауза». */
+  const radioLive = radioData && (radioData.state === "connecting" ||
+    radioData.state === "buffering" || radioData.state === "playing" ||
+    radioData.state === "paused");
+  const showPlay = radioLive ? radioPaused : true;
   $("pPlay").classList.toggle("is-muted", showPlay);
   $("pPlay").setAttribute("aria-label", showPlay ? "Играть" : "Пауза");
-  $("pPlay").title = radioPlaying ? (radioPaused ? "Продолжить радио" : "Пауза радио")
-                                  : (muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)");
+  $("pPlay").title = radioLive ? (radioPaused ? "Продолжить радио" : "Пауза радио")
+    : (radioLastSelection ? "Играть последнюю станцию"
+                          : (muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)"));
   const radioFormat = radioData && radioData.codec
     ? radioData.codec + (radioData.bitrate_kbps ? " · " + radioData.bitrate_kbps + " kbps" : "")
     : (radioData && radioData.state === "error" ? "ошибка кодека" : "MP3 · ожидание фрейма");
@@ -1085,6 +1093,11 @@ async function radioPlay(url, name, save){
   radioData = {state:"connecting", station:name, title:"", url:url,
     codec:"", bitrate_kbps:0, sample_rate_hz:0, content_type:"", error:""};
   render();
+  /* Флагманский Play: звук начинается сразу — если тракт замьючен, снимаем
+   * MUTE параллельно со стартом (прошивка сделает это и на своей стороне). */
+  const shownMuted = (muteDesired !== null && audioPendingCount > 0)
+    ? muteDesired : !!(state && state.muted);
+  if (shownMuted) sendMute(false);
   try {
     await api("/api/radio", {action:"play", url:url, station:name, save:!!save}, 15000);
     $("radioNote").textContent = "Подключаемся: " + name;
@@ -1158,6 +1171,41 @@ async function radioFavoriteAdd(name, url){
     toast("Станция добавлена в избранное", "good");
   } catch(e){ toast(e.message, "bad"); }
 }
+/* Каталог Radio Browser: полная выдача (limit=250) без искусственного
+ * обрезания, а уточняющая фильтрация — мгновенно в браузере по мере ввода. */
+let radioSearchResults = [];
+function radioRenderSearchResults(){
+  const box = $("radioResults");
+  box.textContent = "";
+  const query = $("radioSearch").value.trim().toLowerCase();
+  const mp3Only = $("radioMp3Only").checked;
+  const visible = radioSearchResults.filter(entry => {
+    if (mp3Only && !entry.isMp3) return false;
+    if (query && !entry.name.toLowerCase().includes(query) &&
+        !entry.details.toLowerCase().includes(query)) return false;
+    return true;
+  });
+  if (!visible.length){
+    box.textContent = mp3Only
+      ? "Нет MP3-станций в этой выдаче. Снимите фильтр, чтобы посмотреть остальные."
+      : "Нет станций по текущему фильтру.";
+    return;
+  }
+  for (const entry of visible){
+    const row = radioMakeEntry(entry.name, entry.details);
+    const play = document.createElement("button");
+    play.textContent = "Играть";
+    play.onclick = () => radioPlay(entry.url, entry.name, false);
+    const favorite = document.createElement("button");
+    const isSaved = radioFavorites.some(item => item.url === entry.url);
+    favorite.className = "favorite-star";
+    favorite.textContent = isSaved ? "★ В избранном" : "☆ В избранное";
+    favorite.disabled = isSaved;
+    favorite.onclick = () => radioFavoriteAdd(entry.name, entry.url);
+    row.append(play, favorite);
+    box.appendChild(row);
+  }
+}
 async function radioSearch(){
   const query = $("radioSearch").value.trim();
   if (!query){ toast("Введите название станции", "bad"); return; }
@@ -1165,93 +1213,49 @@ async function radioSearch(){
   box.textContent = "Ищем станции…";
   try {
     const url = "https://all.api.radio-browser.info/json/stations/search?name=" +
-      encodeURIComponent(query) + "&limit=50&hidebroken=true&order=clickcount&reverse=true";
+      encodeURIComponent(query) + "&limit=250&hidebroken=true&order=clickcount&reverse=true";
     const response = await fetch(url, {headers:{"Accept":"application/json"}});
     if (!response.ok) throw new Error("Radio Browser HTTP " + response.status);
     const stations = await response.json();
-    box.textContent = "";
-    if (!Array.isArray(stations) || !stations.length){ box.textContent = "Ничего не найдено."; return; }
-    const mp3Only = $("radioMp3Only").checked;
-    const visible = stations.filter(station => {
+    radioSearchResults = (Array.isArray(stations) ? stations : []).map(station => {
       const codec = String(station.codec || "").toLowerCase();
-      const isMp3 = codec.includes("mp3") || codec.includes("mpeg");
       const urlValue = station.url_resolved || station.url || "";
-      return radioIsHttpUrl(urlValue) && (!mp3Only || isMp3);
-    });
-    if (!visible.length){ box.textContent = mp3Only
-      ? "Нет MP3-станций в первых 50 результатах. Снимите фильтр, чтобы посмотреть остальные."
-      : "Нет доступных HTTP(S)-потоков."; return; }
-    for (const station of visible){
-      const urlValue = station.url_resolved || station.url;
-      const name = station.name || station.url_resolved || "Станция";
-      const details = [station.codec, station.bitrate ? station.bitrate + " kbps" : "", station.country]
-        .filter(Boolean).join(" · ");
-      const row = radioMakeEntry(name, details);
-      const play = document.createElement("button");
-      play.textContent = "Играть";
-      play.onclick = () => radioPlay(urlValue, name, false);
-      const favorite = document.createElement("button");
-      const isSaved = radioFavorites.some(item => item.url === urlValue);
-      favorite.className = "favorite-star";
-      favorite.textContent = isSaved ? "★ В избранном" : "☆ В избранное";
-      favorite.disabled = isSaved;
-      favorite.onclick = () => radioFavoriteAdd(name, urlValue);
-      row.append(play, favorite);
-      box.appendChild(row);
-    }
+      return {
+        name: station.name || urlValue || "Станция",
+        url: urlValue,
+        details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "", station.country]
+          .filter(Boolean).join(" · "),
+        isMp3: codec.includes("mp3") || codec.includes("mpeg")
+      };
+    }).filter(entry => radioIsHttpUrl(entry.url));
+    if (!radioSearchResults.length){ box.textContent = "Ничего не найдено."; return; }
+    radioRenderSearchResults();
   } catch(e){ box.textContent = "Каталог недоступен из браузера: " + e.message; }
 }
 function radioExport(format){
   window.location.href = "/api/radio/favorites?format=" + encodeURIComponent(format);
 }
-function radioImportM3u(text){
-  const result = [];
-  let pendingName = "";
-  for (const rawLine of text.split(/\r?\n/)){
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (line.toUpperCase().startsWith("#EXTINF:")){
-      const comma = line.indexOf(",");
-      pendingName = comma >= 0 ? line.slice(comma + 1).trim() : "";
-    } else if (!line.startsWith("#") && radioIsHttpUrl(line)){
-      let fallback = "Интернет-радио";
-      try { fallback = new URL(line).hostname; } catch(e){}
-      result.push({name:pendingName || fallback, url:line});
-      pendingName = "";
-    }
-  }
-  return result;
-}
+/* Пакетный импорт: файл (.json/.m3u) уходит на устройство одним запросом
+ * (POST /api/radio/favorites/import), разбирается там целиком и сохраняется
+ * одной записью на Flash. Никаких циклов «по станции за запрос» с их
+ * таймаутами и искусственных потолков в 50 станций. */
 async function radioImportFile(file){
-  if (file.size > 160 * 1024) throw new Error("Файл превышает лимит 160 КиБ");
+  if (file.size > 256 * 1024) throw new Error("Файл превышает лимит 256 КиБ");
   const text = await file.text();
-  let items;
-  if (/\.(m3u8?|txt)$/i.test(file.name) || /^\s*#EXTM3U/im.test(text)){
-    items = radioImportM3u(text);
-  } else {
-    const parsed = JSON.parse(text);
-    const source = Array.isArray(parsed) ? parsed :
-      (parsed && (parsed.items || parsed.favorites || parsed.stations));
-    if (!Array.isArray(source)) throw new Error("В JSON нет списка станций");
-    items = source.map(item => ({
-      name:String(item.name || item.station || item.title || "Интернет-радио").trim(),
-      url:String(item.url_resolved || item.url || "").trim()
-    }));
-  }
-  const unique = new Map();
-  for (const item of items){
-    if (!radioIsHttpUrl(item.url)) continue;
-    if (!item.name) item.name = "Интернет-радио";
-    unique.set(item.url, item);
-  }
-  if (!unique.size) throw new Error("В файле не найдено HTTP(S)-станций");
-  if (unique.size > 50) throw new Error("Можно импортировать не более 50 станций");
-  await api("/api/radio/favorites", {action:"replace", items:Array.from(unique.values())});
+  if (!text.trim()) throw new Error("Файл пуст");
+  const result = await api("/api/radio/favorites/import", text, 30000, true);
   await radioFavoritesRefresh();
-  toast("Импортировано станций: " + unique.size, "good");
+  toast("Импортировано станций: " + (result && result.count != null ? result.count : 0), "good");
 }
 $("radioSearchBtn").onclick = radioSearch;
 $("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radioSearch(); });
+/* Уточнение поиска — мгновенно, по уже загруженной выдаче, без запросов. */
+$("radioSearch").addEventListener("input", () => {
+  if (radioSearchResults.length) radioRenderSearchResults();
+});
+$("radioMp3Only").addEventListener("change", () => {
+  if (radioSearchResults.length) radioRenderSearchResults();
+});
 $("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);
 $("radioSavePlay").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Моя станция", true);
 $("radioExportJson").onclick = () => radioExport("json");

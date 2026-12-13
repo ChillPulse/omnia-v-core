@@ -31,6 +31,11 @@ static const char *TAG = "omnia_radio";
 #define RADIO_DECODE_WINDOW_BYTES      (16U * 1024U)
 #define RADIO_HTTP_CHUNK_BYTES         2048U
 #define RADIO_HTTP_TIMEOUT_MS          12000U
+/* Poll slice of the non-blocking open/fetch/read loop in run_station(): every
+ * blocking esp_http_client call is bounded by this timeout, so Play/Stop and
+ * station switches are observed within one slice without ever calling the
+ * client API from a foreign task. */
+#define RADIO_HTTP_READ_TIMEOUT_MS     200U
 #define RADIO_HTTP_BUFFER_BYTES        16384
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
 #define RADIO_MP3_LOCK_TIMEOUT_US     10000000LL
@@ -59,6 +64,7 @@ typedef struct {
     char station[OMNIA_RADIO_STATION_CAP];
     char next_url[OMNIA_RADIO_URL_CAP];
     uint8_t audio_chunk[RADIO_HTTP_CHUNK_BYTES];
+    uint8_t http_read_scratch[RADIO_HTTP_CHUNK_BYTES];
     int http_status;
     bool redirect_response;
     bool redirect_location_seen;
@@ -72,10 +78,6 @@ static QueueHandle_t s_queue;
 static SemaphoreHandle_t s_submit_lock;
 static SemaphoreHandle_t s_compressed_lock;
 static SemaphoreHandle_t s_decoder_reset_ack;
-static SemaphoreHandle_t s_http_client_lock;
-static SemaphoreHandle_t s_http_cancel_lock;
-static esp_http_client_handle_t s_active_http_client;
-static uint32_t s_http_cancel_users;
 static TaskHandle_t s_decoder_task;
 static radio_cmd_t s_submit_command;
 static uint32_t s_submit_generation;
@@ -152,77 +154,6 @@ static void acknowledge_decoder_reset(uint32_t generation)
 static bool stream_active(uint32_t generation)
 {
     return radio_active() && current_stream_generation() == generation;
-}
-
-/* The network task owns/cleans up the client; this mutex pins its lifetime while
- * another task cancels a blocked perform(). It is never held across perform(). */
-static bool publish_http_client(esp_http_client_handle_t client, uint32_t generation)
-{
-    if (!client || !s_http_client_lock ||
-        xSemaphoreTake(s_http_client_lock, portMAX_DELAY) != pdTRUE) return false;
-    const bool active = stream_active(generation) && s_active_http_client == NULL;
-    if (active) s_active_http_client = client;
-    xSemaphoreGive(s_http_client_lock);
-    return active;
-}
-
-static void unpublish_http_client(esp_http_client_handle_t client)
-{
-    if (!client || !s_http_client_lock ||
-        xSemaphoreTake(s_http_client_lock, portMAX_DELAY) != pdTRUE) return;
-    if (s_active_http_client == client) s_active_http_client = NULL;
-    xSemaphoreGive(s_http_client_lock);
-
-    /* A cancellation holds a reference until the ESP-IDF API returns. The
-     * network task waits only after perform() has returned and never while
-     * holding the pointer mutex, so cleanup cannot race a live cancel call. */
-    for (;;) {
-        if (xSemaphoreTake(s_http_client_lock, portMAX_DELAY) != pdTRUE) return;
-        const bool cancel_in_flight = s_http_cancel_users != 0U;
-        xSemaphoreGive(s_http_client_lock);
-        if (!cancel_in_flight) break;
-        vTaskDelay(pdMS_TO_TICKS(1));
-    }
-}
-
-static void cancel_active_http_client(void)
-{
-    if (!s_http_client_lock || !s_http_cancel_lock ||
-        xSemaphoreTake(s_http_client_lock, portMAX_DELAY) != pdTRUE) return;
-    const esp_http_client_handle_t client = s_active_http_client;
-    if (client) ++s_http_cancel_users;
-    xSemaphoreGive(s_http_client_lock);
-    if (!client) return;
-
-    if (xSemaphoreTake(s_http_cancel_lock, portMAX_DELAY) == pdTRUE) {
-        if (xSemaphoreTake(s_http_client_lock, portMAX_DELAY) == pdTRUE) {
-            const bool still_active = s_active_http_client == client;
-            xSemaphoreGive(s_http_client_lock);
-            if (still_active) {
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 4)
-                const esp_err_t err = esp_http_client_cancel_request(client);
-                if (err == ESP_OK) {
-                    ESP_LOGI(TAG, "cancelled active HTTP stream for station switch/stop");
-                } else {
-                    ESP_LOGW(TAG, "HTTP cancel returned %s; closing the client socket",
-                             esp_err_to_name(err));
-                    (void)esp_http_client_close(client);
-                }
-#else
-                /* Older PlatformIO bundles lack cancel_request(); closing the
-                 * transport still interrupts its blocking socket read. */
-                ESP_LOGW(TAG, "HTTP cancel API unavailable; closing active client socket");
-                (void)esp_http_client_close(client);
-#endif
-            }
-        }
-        xSemaphoreGive(s_http_cancel_lock);
-    }
-
-    if (xSemaphoreTake(s_http_client_lock, portMAX_DELAY) == pdTRUE) {
-        if (s_http_cancel_users > 0U) --s_http_cancel_users;
-        xSemaphoreGive(s_http_client_lock);
-    }
 }
 
 static void compressed_ring_reset(uint32_t generation)
@@ -371,7 +302,12 @@ static bool record_stream_error(uint32_t generation, const char *message)
 
 static void fail_stream(uint32_t generation, const char *message)
 {
-    if (record_stream_error(generation, message)) cancel_active_http_client();
+    /* record_stream_error() flips s_stop_requested, which makes the network
+     * task leave its bounded read loop within one read timeout and clean up
+     * the HTTP client on its own. No cross-thread client calls: they raced
+     * esp_http_client_cleanup() and double-freed the TLS state (tlsf_free:
+     * block already marked as free). */
+    (void)record_stream_error(generation, message);
 }
 
 /* The mailbox item is static as well: Play/Stop calls may come from HTTPD or
@@ -379,7 +315,7 @@ static void fail_stream(uint32_t generation, const char *message)
 static esp_err_t queue_command(radio_cmd_kind_t kind,
                                const char *url, const char *station)
 {
-    if (!s_queue || !s_submit_lock || !s_compressed_lock || !s_http_client_lock ||
+    if (!s_queue || !s_submit_lock || !s_compressed_lock ||
         !s_decoder_task || xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -395,10 +331,11 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     s_paused = false;
     s_pause_muted = false;
     /* Disable producers before flushing. The decoder acknowledges this epoch
-     * before a new network request can re-enable PCM writes. */
+     * before a new network request can re-enable PCM writes. The network task
+     * notices the new generation within one read timeout, tears the previous
+     * HTTP session down itself and then dequeues this command. */
     omnia_audio_pcm_stream_reset(false);
     compressed_ring_reset(s_submit_generation);
-    cancel_active_http_client();
 
     portENTER_CRITICAL(&s_state_mux);
     s_state.state = (kind == RADIO_CMD_PLAY) ? OMNIA_RADIO_CONNECTING : OMNIA_RADIO_STOPPED;
@@ -653,7 +590,6 @@ static void radio_decoder_task(void *arg)
                 write_decoded_pcm(s_decoded, samples, info.channels,
                                   (uint32_t)info.hz, (uint32_t)info.bitrate_kbps,
                                   generation, &pcm_stream_ready);
-                if (!stream_active(generation)) cancel_active_http_client();
             } else if (!mp3_frame_seen && first_audio_us != 0 &&
                        esp_timer_get_time() - first_audio_us >= RADIO_MP3_LOCK_TIMEOUT_US) {
                 fail_stream(generation, "Неподдерживаемый кодек: радиопоток должен быть MP3 Layer III");
@@ -992,20 +928,59 @@ static void run_station(const radio_cmd_t *cmd)
                                    "не удалось создать HTTP-клиент")) return;
                 continue;
             }
+            (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
             (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
             (void)esp_http_client_set_header(client, "Accept",
                                              "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
-            if (!stream_active(cmd->generation) ||
-                !publish_http_client(client, cmd->generation)) {
-                esp_http_client_cleanup(client);
-                return;
+
+            /* Non-blocking session: esp_http_client_open() +
+             * fetch_headers() + read() instead of a blocking perform().
+             * Every blocking call is bounded by RADIO_HTTP_READ_TIMEOUT_MS
+             * (connect keeps RADIO_HTTP_TIMEOUT_MS) and each loop turn
+             * re-checks stream_active(), so Play/Stop and station switches
+             * are honored within one read timeout. This task is the only
+             * owner of the handle and the only caller of cleanup() — foreign
+             * cancel/close calls raced TLS teardown and caused
+             * tlsf_free: block already marked as free. */
+            esp_err_t err = ESP_ERR_TIMEOUT;
+            bool headers_done = false;
+            int body_result = 0;  /* 0: поток завершился, < 0: разрыв TCP */
+            if (stream_active(cmd->generation)) {
+                err = esp_http_client_open(client, 0);
+                if (err == ESP_OK) {
+                    (void)esp_http_client_set_timeout_ms(
+                        client, (int)RADIO_HTTP_READ_TIMEOUT_MS);
+                    int header_waited_ms = 0;
+                    while (stream_active(cmd->generation)) {
+                        const int64_t content_length =
+                            esp_http_client_fetch_headers(client);
+                        if (content_length != -ESP_ERR_HTTP_EAGAIN) {
+                            headers_done = content_length >= 0;
+                            if (!headers_done) err = ESP_FAIL;
+                            break;
+                        }
+                        header_waited_ms += (int)RADIO_HTTP_READ_TIMEOUT_MS;
+                        if (header_waited_ms >= (int)RADIO_HTTP_TIMEOUT_MS) {
+                            err = ESP_ERR_TIMEOUT;
+                            break;
+                        }
+                    }
+                }
             }
-            /* cancel_active_http_client() can close this live request from the
-             * command task. Unpublish immediately on return so cleanup can never
-             * race a cancellation call against a freed client handle. */
-            const esp_err_t err = esp_http_client_perform(client);
-            unpublish_http_client(client);
             int status = esp_http_client_get_status_code(client);
+            if (headers_done) {
+                for (;;) {
+                    if (!stream_active(cmd->generation)) break;
+                    const int n = esp_http_client_read(
+                        client, (char *)s_worker.http_read_scratch,
+                        (int)sizeof(s_worker.http_read_scratch));
+                    if (n == -ESP_ERR_HTTP_EAGAIN) continue;
+                    if (n <= 0) {
+                        if (n < 0) body_result = n;
+                        break;
+                    }
+                }
+            }
             /* A redirect is followed only after this handle (including TLS
              * state) has been fully cleaned up. The next iteration creates a
              * fresh client/TLS session for the Location target. */
@@ -1048,7 +1023,6 @@ static void run_station(const radio_cmd_t *cmd)
                 return;
             }
             if (!finish_text_plain_probe()) return;
-
             if (s_parser.playlist_mode ||
                 (!s_parser.audio_mode && s_parser.playlist_len > 0U)) {
                 if (!extract_playlist_url((const char *)s_parser.playlist,
@@ -1072,7 +1046,7 @@ static void run_station(const radio_cmd_t *cmd)
              * interruption. Keep the PCM PSRAM ring running and reconnect in
              * the background instead of changing the station to ERROR. */
             if (!autoheal_wait(cmd->generation, &reconnect_retries,
-                               err == ESP_OK ? "поток завершился" : "разрыв TCP")) return;
+                               body_result == 0 ? "поток завершился" : "разрыв TCP")) return;
         }
 
         if (!stream_active(cmd->generation)) return;
@@ -1138,16 +1112,11 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     SemaphoreHandle_t submit_lock = xSemaphoreCreateMutex();
     SemaphoreHandle_t compressed_lock = xSemaphoreCreateMutex();
     SemaphoreHandle_t reset_ack = xSemaphoreCreateBinary();
-    SemaphoreHandle_t http_client_lock = xSemaphoreCreateMutex();
-    SemaphoreHandle_t http_cancel_lock = xSemaphoreCreateMutex();
-    if (!queue || !submit_lock || !compressed_lock || !reset_ack ||
-        !http_client_lock || !http_cancel_lock) {
+    if (!queue || !submit_lock || !compressed_lock || !reset_ack) {
         if (queue) vQueueDelete(queue);
         if (submit_lock) vSemaphoreDelete(submit_lock);
         if (compressed_lock) vSemaphoreDelete(compressed_lock);
         if (reset_ack) vSemaphoreDelete(reset_ack);
-        if (http_client_lock) vSemaphoreDelete(http_client_lock);
-        if (http_cancel_lock) vSemaphoreDelete(http_cancel_lock);
         return ESP_ERR_NO_MEM;
     }
 
@@ -1159,10 +1128,6 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     s_submit_lock = submit_lock;
     s_compressed_lock = compressed_lock;
     s_decoder_reset_ack = reset_ack;
-    s_http_client_lock = http_client_lock;
-    s_http_cancel_lock = http_cancel_lock;
-    s_active_http_client = NULL;
-    s_http_cancel_users = 0U;
     s_decoder_task = NULL;
     omnia_byte_ring_init(&s_compressed_ring, pools->compressed_ring,
                          pools->compressed_size);
@@ -1207,18 +1172,12 @@ task_create_failed:
     s_submit_lock = NULL;
     s_compressed_lock = NULL;
     s_decoder_reset_ack = NULL;
-    s_http_client_lock = NULL;
-    s_http_cancel_lock = NULL;
-    s_active_http_client = NULL;
-    s_http_cancel_users = 0U;
     s_decoder_task = NULL;
     s_pools = NULL;
     vQueueDelete(queue);
     vSemaphoreDelete(submit_lock);
     vSemaphoreDelete(compressed_lock);
     vSemaphoreDelete(reset_ack);
-    vSemaphoreDelete(http_client_lock);
-    vSemaphoreDelete(http_cancel_lock);
     return ESP_ERR_NO_MEM;
 }
 
@@ -1230,9 +1189,15 @@ esp_err_t omnia_radio_play(const char *url, const char *station)
     const size_t url_len = bounded_strlen(url, OMNIA_RADIO_URL_CAP);
     if (url_len >= OMNIA_RADIO_URL_CAP) return ESP_ERR_INVALID_SIZE;
     if (!omnia_radio_url_is_http((const uint8_t *)url, url_len)) return ESP_ERR_INVALID_ARG;
-    if (s_pause_muted) {
+    /* Флагманская логика Play: звук должен начаться сразу. Если тракт AT32
+     * замьючен — кнопкой MUTE или паузой радио — снимаем MUTE до старта
+     * потока, чтобы не требовать отдельного нажатия «Снять MUTE». */
+    omnia_at32_status_t at32;
+    omnia_at32_get_latest_status(&at32);
+    if (s_pause_muted || at32.muted) {
         const omnia_cmd_mute_t unmute = { .ramp_ms = 50U, .hard_xsmt = 0U };
         (void)omnia_at32_send_cmd_sync(OMNIA_CMD_UNMUTE, &unmute, sizeof(unmute), 400U);
+        s_pause_muted = false;
     }
     return queue_command(RADIO_CMD_PLAY, url, station && *station ? station : url);
 }

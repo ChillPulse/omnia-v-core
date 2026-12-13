@@ -17,7 +17,6 @@
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
 EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;
-EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_candidate;
 static uint8_t s_partition_probe[1024];
 static bool s_storage_ready;
 static bool s_loaded;
@@ -185,13 +184,21 @@ esp_err_t omnia_radio_favorites_store_init(void)
 
     uint32_t generation0 = 0U;
     uint32_t generation1 = 0U;
-    const bool valid0 = load_slot(RADIO_FAVORITES_SLOT0, &s_favorites, &generation0);
-    const bool valid1 = load_slot(RADIO_FAVORITES_SLOT1, &s_candidate, &generation1);
+    /* Один рабочий буфер и «перечитывание» победителя: сначала читаем slot0,
+     * потом slot1 поверх него (поколение slot0 уже сохранено). Если по
+     * поколению новее slot0 — перечитываем его ещё раз. Никаких вторых
+     * статических копий списка на 550 КиБ PSRAM. */
+    bool valid0 = load_slot(RADIO_FAVORITES_SLOT0, &s_favorites, &generation0);
+    const bool valid1 = load_slot(RADIO_FAVORITES_SLOT1, &s_favorites, &generation1);
     if (valid1 && (!valid0 || generation_is_newer(generation1, generation0))) {
-        s_favorites = s_candidate;
         s_generation = generation1;
         s_active_slot = 1U;
     } else if (valid0) {
+        if (!load_slot(RADIO_FAVORITES_SLOT0, &s_favorites, &generation0)) {
+            ESP_LOGE(TAG, "favorites slot 0 failed to reload; starting empty");
+            memset(&s_favorites, 0, sizeof(s_favorites));
+            generation0 = 0U;
+        }
         s_generation = generation0;
         s_active_slot = 0U;
     } else {
@@ -216,7 +223,9 @@ const omnia_radio_favorites_t *omnia_radio_favorites_store_get(void)
 esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favorites)
 {
     if (!s_storage_ready || !s_loaded || !favorites) return ESP_ERR_INVALID_STATE;
-    if (!omnia_radio_favorites_replace(&s_candidate, favorites))
+    /* Валидация без копии: список приходит уже нормализованным (upsert/replace),
+     * а сама запись — один последовательный проход по одному файлу-слоту. */
+    if (!omnia_radio_favorites_validate(favorites))
         return ESP_ERR_INVALID_ARG;
 
     const unsigned target_slot = (s_active_slot == 0U) ? 1U : 0U;
@@ -225,9 +234,9 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
     uint8_t header[RADIO_FAVORITES_HEADER_SIZE] = {0};
     memcpy(header, s_magic, sizeof(s_magic));
     put_le16(&header[8], RADIO_FAVORITES_VERSION);
-    put_le16(&header[10], (uint16_t)s_candidate.count);
+    put_le16(&header[10], (uint16_t)favorites->count);
     put_le32(&header[12], next_generation);
-    put_le32(&header[16], favorites_checksum(&s_candidate));
+    put_le32(&header[16], favorites_checksum(favorites));
 
     FILE *file = fopen(path, "wb");
     if (!file) {
@@ -235,8 +244,8 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         return ESP_FAIL;
     }
     bool ok = fwrite(header, 1U, sizeof(header), file) == sizeof(header);
-    for (size_t i = 0U; ok && i < s_candidate.count; ++i) {
-        const omnia_radio_favorite_t *item = &s_candidate.items[i];
+    for (size_t i = 0U; ok && i < favorites->count; ++i) {
+        const omnia_radio_favorite_t *item = &favorites->items[i];
         const size_t name_len = strlen(item->name);
         const size_t url_len = strlen(item->url);
         uint8_t lengths[4];
@@ -254,7 +263,7 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         return ESP_FAIL;
     }
 
-    s_favorites = s_candidate;
+    s_favorites = *favorites;
     s_generation = next_generation;
     s_active_slot = target_slot;
     ESP_LOGI(TAG, "saved %u radio favorites (generation %lu)",

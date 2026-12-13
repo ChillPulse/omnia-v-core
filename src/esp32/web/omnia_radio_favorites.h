@@ -10,8 +10,14 @@
 extern "C" {
 #endif
 
-#define OMNIA_RADIO_FAVORITES_MAX          50U
-#define OMNIA_RADIO_FAVORITES_JSON_MAX (160U * 1024U)
+/* Флагманская ёмкость избранного: 512 станций (storage-раздел 8 МиБ, двухслотовое
+ * хранение; лимит выбирается под бюджет PSRAM-буферов, а не «для порядка»).
+ * Ограничение скорее защитное: типовой плейлист в сотни станций помещается
+ * целиком, одним запросом и одной записью на Flash. */
+#define OMNIA_RADIO_FAVORITES_MAX         512U
+/* Тело запроса импорта: весь плейлист (.json/.m3u) за один запрос.
+ * 256 КиБ — сотни станций с запасом на длинные имена/URL. */
+#define OMNIA_RADIO_FAVORITES_JSON_MAX (256U * 1024U)
 #define OMNIA_RADIO_FAVORITE_ACTION_CAP      16U
 
 typedef struct {
@@ -39,9 +45,11 @@ bool omnia_radio_favorites_remove(omnia_radio_favorites_t *favorites,
                                   const char *url);
 bool omnia_radio_favorites_rename(omnia_radio_favorites_t *favorites,
                                   const char *url, const char *name);
-/* Copy a complete list after validating every entry and the 50-station limit. */
+/* Copy a complete list after validating every entry and the capacity limit. */
 bool omnia_radio_favorites_replace(omnia_radio_favorites_t *dst,
                                    const omnia_radio_favorites_t *src);
+/* Validate every entry and reject duplicate URLs; no copy, no normalization. */
+bool omnia_radio_favorites_validate(const omnia_radio_favorites_t *favorites);
 
 /* Parse a bounded POST body. Actions: add, remove, rename, clear, replace.
  * replace expects {"items":[{"name":"…","url":"https://…"},…]} and writes
@@ -50,6 +58,17 @@ bool omnia_radio_favorites_replace(omnia_radio_favorites_t *dst,
 bool omnia_radio_favorites_parse_request(const char *json, size_t len,
                                          omnia_radio_favorite_request_t *request,
                                          omnia_radio_favorites_t *items);
+
+/* Пакетный импорт всего плейлиста одним телом запроса (batch import):
+ * M3U/M3U8 (#EXTINF + URL-строки) либо JSON (массив станций или объект
+ * {"items"|"favorites"|"stations":[…]}, ключи name/station/title и
+ * url/url_resolved). Пишет полный список в `items` (дедупликация по URL);
+ * вызыватель сохраняет его на Flash одной записью. Возвращает false для
+ * нераспознанного/пустого тела; при переполнении ёмкости возвращает false
+ * и, если передан `too_many`, выставляет его в true. */
+bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
+                                          omnia_radio_favorites_t *items,
+                                          bool *too_many);
 
 #ifdef __cplusplus
 }
