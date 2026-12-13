@@ -33,6 +33,8 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_web.c
     esp32/web/omnia_web_api.c
     esp32/web/omnia_radio_parser.c
+    esp32/web/omnia_radio_favorites.c
+    esp32/web/omnia_radio_favorites_store.c
     esp32/web/omnia_byte_ring.c
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
@@ -63,6 +65,8 @@ set(OMNIA_ESP32_REQUIRES
     esp_netif
     esp_http_server
     esp_http_client
+    spiffs
+    spi_flash
     mbedtls
 )
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/omnia_optional_tsens.cmake OPTIONAL)

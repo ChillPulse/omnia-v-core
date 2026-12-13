@@ -210,6 +210,9 @@ class ProjectContract(unittest.TestCase):
         radio_methods = re.findall(
             r'\{\s*\.uri\s*=\s*"/api/radio"\s*,\s*\.method\s*=\s*(HTTP_\w+)', web)
         self.assertCountEqual(radio_methods, ['HTTP_GET', 'HTTP_POST'])
+        favorite_methods = re.findall(
+            r'\{\s*\.uri\s*=\s*"/api/radio/favorites"\s*,\s*\.method\s*=\s*(HTTP_\w+)', web)
+        self.assertCountEqual(favorite_methods, ['HTTP_GET', 'HTTP_POST'])
 
         # HTTPD занимает ещё 3 внутренних lwIP sockets сверх клиентского лимита.
         open_sockets = re.search(r'config\.max_open_sockets\s*=\s*(\d+)', web)
@@ -318,6 +321,24 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
         self.assertIn('https://all.api.radio-browser.info/json/stations/search', ui)
+        self.assertIn('&limit=50&hidebroken=true', ui)
+        self.assertIn('Radio Paradise · MP3 320k', ui)
+        favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX          50U', favorites_h)
+        self.assertIn('action:"replace"', ui)
+        self.assertIn('radioExport("m3u")', ui)
+        self.assertIn('radioExport("json")', ui)
+        self.assertIn('esp_vfs_spiffs_register', store)
+        self.assertIn('.format_if_mount_failed = false', store)
+        self.assertIn('storage_partition_is_erased()', store)
+        self.assertIn('s_partition_probe[i] != 0xffU', store)
+        self.assertIn('config.format_if_mount_failed = true', store)
+        self.assertIn('spi_flash', (ROOT / 'src/esp32/CMakeLists.txt').read_text())
+        self.assertIn('radio-favorites-0.bin', store)
+        self.assertIn('radio-favorites-1.bin', store)
+        self.assertIn('omnia_radio_favorites_parse_request', favorites)
         self.assertIn('radioControl("pause")', ui)
         self.assertIn('radioControl("resume")', ui)
         self.assertIn('radioControl("stop")', ui)
@@ -353,7 +374,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_pcm_prebuffer_note_underrun', audio)
         self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       1500U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2000U',
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       6000U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
         self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
         self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
@@ -389,22 +410,75 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('RADIO_MAX_REDIRECT_HOPS        6U', radio)
         self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
         self.assertIn('RADIO_AUTO_HEAL_DELAY_MS       500U', radio)
-        self.assertLess(run.index('esp_http_client_perform(client)'),
-                        run.index('esp_http_client_cleanup(client)'))
-        self.assertLess(run.index('esp_http_client_cleanup(client)'),
-                        run.index('if (http_status_is_redirect(status))'))
+        perform_at = run.index('esp_http_client_perform(client)')
+        cleanup_at = run.index('esp_http_client_cleanup(client)', perform_at)
+        self.assertLess(perform_at, cleanup_at)
+        self.assertLess(cleanup_at, run.index('if (http_status_is_redirect(status))'))
         self.assertIn('compressed_ring_reopen(generation)', radio)
         self.assertIn('if (!autoheal_wait(cmd->generation, &reconnect_retries', run)
         self.assertNotIn('omnia_audio_pcm_stream_reset', run)
         self.assertNotIn('store_error("сетевая ошибка потока")', run)
         self.assertNotIn('set_state(OMNIA_RADIO_BUFFERING', event)
-        self.assertIn('set_state(OMNIA_RADIO_PLAYING, "")', radio)
+        self.assertIn('set_state(paused ? OMNIA_RADIO_PAUSED : OMNIA_RADIO_PLAYING, "")', radio)
         self.assertIn('OMNIA_RADIO_URL_CAP            1024U', parser_h)
         self.assertIn('char url[OMNIA_RADIO_URL_CAP], station[OMNIA_RADIO_STATION_CAP]', web)
         self.assertIn('s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP]', web)
         self.assertIn('char body[6144]', web)
         self.assertRegex(platformio,
                          r'(?m)^monitor_filters\s*=\s*default,\s*esp32_exception_decoder\s*$')
+
+    def test_radio_switch_cancels_socket_and_gates_i2s_until_mp3_lock(self):
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        header = (ROOT / 'src/esp32/web/omnia_radio.h').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        pcm_gate = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
+        pcm_header = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+
+        self.assertIn('esp_http_client_cancel_request(client)', radio)
+        record_error = radio[radio.index('static bool record_stream_error('):
+                             radio.index('static void fail_stream(')]
+        fail_stream = radio[radio.index('static void fail_stream('):
+                            radio.index('/* The mailbox item')]
+        self.assertIn('s_stream_generation == generation', record_error)
+        self.assertIn('omnia_audio_pcm_stream_reset(false)', record_error)
+        self.assertIn('record_stream_error(generation, message)', fail_stream)
+        self.assertIn('s_http_cancel_users', radio)
+        self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
+        self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
+        self.assertIn('if (content_type_is_unsupported(s_parser.content_type))', radio)
+        self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
+        self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
+        self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
+        queue = radio[radio.index('static esp_err_t queue_command('):
+                      radio.index('static void update_title(')]
+        self.assertIn('cancel_active_http_client()', queue)
+        self.assertIn('omnia_audio_pcm_stream_reset(false)', queue)
+        decoder = radio[radio.index('static void radio_decoder_task('):
+                        radio.index('static bool audio_bytes(')]
+        pcm_writer = radio[radio.index('static void write_decoded_pcm('):
+                          radio.index('static void radio_decoder_task(')]
+        self.assertIn('set_audio_rate(hz)', pcm_writer)
+        self.assertIn('(samples > 0 && !frame_header_seen)', decoder)
+        self.assertLess(pcm_writer.index('set_audio_rate(hz)'),
+                        pcm_writer.index('omnia_audio_pcm_stream_reset(true)'))
+        network = radio[radio.index('static void radio_task('):
+                        radio.index('esp_err_t omnia_radio_init(')]
+        self.assertNotIn('omnia_audio_pcm_stream_reset(true)', network)
+        for field in ('codec[8]', 'bitrate_kbps', 'sample_rate_hz', 'content_type'):
+            self.assertIn(field, header)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       6000U', pcm_header)
+        pop = audio[audio.index('static size_t pcm_ring_pop('):
+                    audio.index('size_t omnia_audio_pcm_write(')]
+        self.assertIn('if (avail_frames < max_frames)', pop)
+        self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', pop)
+        self.assertIn('return 0U;', pop)
+        self.assertIn('gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;', pcm_gate)
+        self.assertIn('s_state.bitrate_kbps', radio)
+        self.assertIn('s_state.sample_rate_hz', radio)
+        timeout_guard = decoder.index('>= RADIO_MP3_LOCK_TIMEOUT_US')
+        no_sync_discard = decoder.index('available >= sizeof(s_decode_window)')
+        self.assertLess(timeout_guard, no_sync_discard,
+                        'continuous invalid bytes must not bypass the codec-lock timeout')
 
     def test_http_sockets_and_bssid_lock(self):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
@@ -677,6 +751,16 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('g_tone_phase = 0.0f;', setter)
         self.assertIn('I2S_FS_SETTLE_MS', setter)
         self.assertIn('g_silence_frames = (fs_hz * I2S_FS_SETTLE_MS) / 1000U;', setter)
+        feeder = audio[ audio.index('static void core1_i2s_feeder_task('):
+                       audio.index('esp_err_t omnia_audio_i2s_init(')]
+        pcm_start = feeder.index('if (!tone_en) {')
+        pcm_end = feeder.index('\n        } else {', pcm_start)
+        pcm_branch = feeder[pcm_start:pcm_end]
+        self.assertIn('if (silence > 0U)', pcm_branch)
+        self.assertLess(pcm_branch.index('if (silence > 0U)'),
+                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES)'))
+        self.assertLess(pcm_branch.index('memset(block, 0,'),
+                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES)'))
         # Канал создаётся ровно один раз — при инициализации.
         self.assertEqual(audio.count('i2s_new_channel('), 1)
 

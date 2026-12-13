@@ -43,6 +43,8 @@
 #include "omnia_ws.h"
 #include "omnia_radio.h"
 #include "omnia_radio_parser.h"
+#include "omnia_radio_favorites.h"
+#include "omnia_radio_favorites_store.h"
 
 static const char *TAG = "omnia_web";
 
@@ -67,6 +69,8 @@ typedef struct {
     char title[OMNIA_RADIO_TITLE_CAP * 2U];
     char error[OMNIA_RADIO_STATION_CAP * 2U];
     char url[OMNIA_RADIO_URL_CAP * 2U];
+    char codec[16];
+    char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP * 2U];
     char custom_url[OMNIA_RADIO_URL_CAP];
     char custom_name[OMNIA_RADIO_STATION_CAP];
     char custom_url_json[OMNIA_RADIO_URL_CAP * 2U];
@@ -78,6 +82,10 @@ typedef struct {
     (OMNIA_RADIO_URL_CAP * 2U + OMNIA_RADIO_STATION_CAP * 2U + 128U)
 EXT_RAM_BSS_ATTR static radio_get_workspace_t s_radio_get_workspace;
 EXT_RAM_BSS_ATTR static char s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP];
+EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_radio_favorites_work;
+EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];
+EXT_RAM_BSS_ATTR static char s_radio_favorite_name_json[OMNIA_RADIO_STATION_CAP * 2U];
+EXT_RAM_BSS_ATTR static char s_radio_favorite_url_json[OMNIA_RADIO_URL_CAP * 2U];
 EXT_RAM_BSS_ATTR static omnia_wifi_ap_t s_wifi_scan_aps[OMNIA_WIFI_SCAN_MAX];
 EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072];
 
@@ -89,9 +97,12 @@ static esp_err_t send_json(httpd_req_t *req, int http_status, const char *body)
 {
     httpd_resp_set_status(req, http_status == 200 ? "200 OK"
                            : http_status == 400 ? "400 Bad Request"
+                           : http_status == 404 ? "404 Not Found"
                            : http_status == 409 ? "409 Conflict"
+                           : http_status == 413 ? "413 Payload Too Large"
                            : http_status == 422 ? "422 Unprocessable Entity"
                            : http_status == 501 ? "501 Not Implemented"
+                           : http_status == 503 ? "503 Service Unavailable"
                            : http_status == 202 ? "202 Accepted"
                            : http_status == 502 ? "502 Bad Gateway"
                            : http_status == 504 ? "504 Gateway Timeout"
@@ -888,6 +899,8 @@ static esp_err_t h_radio_get(httpd_req_t *req)
     json_escape(w->status.title, w->title, sizeof(w->title));
     json_escape(w->status.error, w->error, sizeof(w->error));
     json_escape(w->status.url, w->url, sizeof(w->url));
+    json_escape(w->status.codec, w->codec, sizeof(w->codec));
+    json_escape(w->status.content_type, w->content_type, sizeof(w->content_type));
     omnia_radio_get_custom(w->custom_url, sizeof(w->custom_url),
                            w->custom_name, sizeof(w->custom_name));
     json_escape(w->custom_url, w->custom_url_json, sizeof(w->custom_url_json));
@@ -895,11 +908,139 @@ static esp_err_t h_radio_get(httpd_req_t *req)
     const int n = snprintf(w->body, sizeof(w->body),
         "{\"ok\":true,\"state\":\"%s\",\"station\":\"%s\","
         "\"title\":\"%s\",\"error\":\"%s\",\"url\":\"%s\","
-        "\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
+        "\"codec\":\"%s\",\"bitrate_kbps\":%u,\"sample_rate_hz\":%lu,"
+        "\"content_type\":\"%s\",\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
         radio_state_name(w->status.state), w->station, w->title, w->error,
-        w->url, w->custom_url_json, w->custom_name_json);
+        w->url, w->codec, (unsigned)w->status.bitrate_kbps,
+        (unsigned long)w->status.sample_rate_hz, w->content_type,
+        w->custom_url_json, w->custom_name_json);
     return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)
                                                 : send_err(req, OMNIA_WEB_ERR_AT32);
+}
+
+static bool radio_favorites_equal(const omnia_radio_favorites_t *a,
+                                  const omnia_radio_favorites_t *b)
+{
+    if (!a || !b || a->count != b->count) return false;
+    for (size_t i = 0U; i < a->count; ++i) {
+        if (strcmp(a->items[i].name, b->items[i].name) != 0 ||
+            strcmp(a->items[i].url, b->items[i].url) != 0) return false;
+    }
+    return true;
+}
+
+static esp_err_t radio_favorites_send_json(httpd_req_t *req,
+                                           const omnia_radio_favorites_t *favorites)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (httpd_resp_sendstr_chunk(req, "{\"ok\":true,\"items\":[") != ESP_OK) return ESP_FAIL;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        const omnia_radio_favorite_t *item = &favorites->items[i];
+        json_escape(item->name, s_radio_favorite_name_json,
+                    sizeof(s_radio_favorite_name_json));
+        json_escape(item->url, s_radio_favorite_url_json,
+                    sizeof(s_radio_favorite_url_json));
+        if ((i > 0U && httpd_resp_sendstr_chunk(req, ",") != ESP_OK) ||
+            httpd_resp_sendstr_chunk(req, "{\"name\":\"") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, s_radio_favorite_name_json) != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, "\",\"url\":\"") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, s_radio_favorite_url_json) != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, "\"}") != ESP_OK) return ESP_FAIL;
+    }
+    if (httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0U);
+}
+
+static esp_err_t radio_favorites_send_m3u(httpd_req_t *req,
+                                          const omnia_radio_favorites_t *favorites)
+{
+    httpd_resp_set_type(req, "audio/x-mpegurl; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=omnia-radio-favorites.m3u");
+    if (httpd_resp_sendstr_chunk(req, "#EXTM3U\n") != ESP_OK) return ESP_FAIL;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        const omnia_radio_favorite_t *item = &favorites->items[i];
+        if (httpd_resp_sendstr_chunk(req, "#EXTINF:-1,") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, item->name) != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, "\n") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, item->url) != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, "\n") != ESP_OK) return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0U);
+}
+
+static esp_err_t h_radio_favorites_get(httpd_req_t *req)
+{
+    const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
+    if (!favorites) return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
+
+    char query[32] = {0};
+    char format[12] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK)
+        (void)httpd_query_key_value(query, "format", format, sizeof(format));
+    if (strcmp(format, "m3u") == 0) return radio_favorites_send_m3u(req, favorites);
+    if (strcmp(format, "json") == 0)
+        httpd_resp_set_hdr(req, "Content-Disposition",
+                           "attachment; filename=omnia-radio-favorites.json");
+    return radio_favorites_send_json(req, favorites);
+}
+
+static esp_err_t h_radio_favorites_post(httpd_req_t *req)
+{
+    if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    const omnia_radio_favorites_t *current = omnia_radio_favorites_store_get();
+    if (!current) return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
+
+    char *body = s_radio_favorites_post_body;
+    const int n = read_body(req, body, OMNIA_RADIO_FAVORITES_JSON_MAX + 1U);
+    if (n < 0) {
+        if (req->content_len > OMNIA_RADIO_FAVORITES_JSON_MAX)
+            return send_json(req, 413, "{\"ok\":false,\"error\":\"IMPORT_TOO_LARGE\"}");
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+
+    s_radio_favorites_work = *current;
+    omnia_radio_favorite_request_t request = {0};
+    if (!omnia_radio_favorites_parse_request(body, (size_t)n, &request,
+                                              &s_radio_favorites_work)) {
+        return send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_JSON\"}");
+    }
+
+    if (strcmp(request.action, "add") == 0) {
+        if (!omnia_radio_favorites_upsert(&s_radio_favorites_work,
+                                          request.name, request.url)) {
+            return send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}");
+        }
+    } else if (strcmp(request.action, "remove") == 0) {
+        if (!omnia_radio_favorites_remove(&s_radio_favorites_work, request.url))
+            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+    } else if (strcmp(request.action, "rename") == 0) {
+        if (!omnia_radio_favorites_rename(&s_radio_favorites_work,
+                                          request.url, request.name))
+            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+    } else if (strcmp(request.action, "clear") == 0) {
+        memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
+    } else if (strcmp(request.action, "replace") != 0) {
+        return send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_ACTION\"}");
+    }
+
+    if (!radio_favorites_equal(current, &s_radio_favorites_work)) {
+        const esp_err_t err = omnia_radio_favorites_store_save(&s_radio_favorites_work);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "cannot persist radio favorites: %s", esp_err_to_name(err));
+            return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
+        }
+    }
+    char response[72];
+    const omnia_radio_favorites_t *saved = omnia_radio_favorites_store_get();
+    const int response_len = snprintf(response, sizeof(response),
+                                      "{\"ok\":true,\"count\":%u}",
+                                      saved ? (unsigned)saved->count : 0U);
+    return response_len > 0 && (size_t)response_len < sizeof(response)
+        ? send_json(req, 200, response)
+        : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
 }
 
 static esp_err_t h_radio_post(httpd_req_t *req)
@@ -953,6 +1094,10 @@ esp_err_t omnia_web_start(void)
     if (s_server) {
         return ESP_OK;
     }
+    const esp_err_t favorites_err = omnia_radio_favorites_store_init();
+    if (favorites_err != ESP_OK)
+        ESP_LOGW(TAG, "radio favorites storage unavailable: %s",
+                 esp_err_to_name(favorites_err));
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port      = 80;
     config.lru_purge_enable = true;   /* один телефон + ноутбук: старые сокеты чистим */
@@ -966,8 +1111,8 @@ esp_err_t omnia_web_start(void)
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
     config.uri_match_fn     = httpd_uri_match_wildcard;
-    /* КРИТИЧНО: HTTPD_DEFAULT_CONFIG() даёт только 8 URI slots, а сейчас
-     * подключено 17 маршрутов, включая radio и WebSocket. Лишние молча не регистрировались:
+    /* КРИТИЧНО: HTTPD_DEFAULT_CONFIG() даёт только 8 URI slots; список маршрутов
+     * теперь включает radio status, избранное и WebSocket. Лишние молча не регистрировались:
      * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
@@ -1012,6 +1157,10 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_GET,  .handler = h_radio_get, .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_POST, .handler = h_radio_post,.user_ctx = NULL },
+        { .uri = "/api/radio/favorites", .method = HTTP_GET,
+          .handler = h_radio_favorites_get, .user_ctx = NULL },
+        { .uri = "/api/radio/favorites", .method = HTTP_POST,
+          .handler = h_radio_favorites_post, .user_ctx = NULL },
         { .uri = "/api/mclk",     .method = HTTP_POST, .handler = h_mclk,       .user_ctx = NULL },
 #ifdef CONFIG_HTTPD_WS_SUPPORT
         /* WebSocket состояния: handshake делает httpd, Origin проверяет

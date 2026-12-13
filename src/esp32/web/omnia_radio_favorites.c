@@ -1,0 +1,519 @@
+/* Bounded radio favorites model and JSON parser; no ESP-IDF or heap dependency. */
+#include "omnia_radio_favorites.h"
+
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    const char *cursor;
+    const char *end;
+} json_cursor_t;
+
+static bool json_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void skip_space(json_cursor_t *json)
+{
+    while (json && json->cursor < json->end && json_space(*json->cursor)) {
+        ++json->cursor;
+    }
+}
+
+static bool take_char(json_cursor_t *json, char expected)
+{
+    if (!json) return false;
+    skip_space(json);
+    if (json->cursor >= json->end || *json->cursor != expected) return false;
+    ++json->cursor;
+    return true;
+}
+
+static int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool read_u16_escape(json_cursor_t *json, uint16_t *value)
+{
+    if (!json || !value || (size_t)(json->end - json->cursor) < 4U) return false;
+    uint16_t parsed = 0U;
+    for (size_t i = 0U; i < 4U; ++i) {
+        const int nibble = hex_value(json->cursor[i]);
+        if (nibble < 0) return false;
+        parsed = (uint16_t)((parsed << 4U) | (uint16_t)nibble);
+    }
+    json->cursor += 4;
+    *value = parsed;
+    return true;
+}
+
+static bool read_utf8_codepoint(json_cursor_t *json, uint8_t first,
+                                uint32_t *codepoint)
+{
+    if (!json || !codepoint) return false;
+    unsigned continuation_count;
+    uint32_t value;
+    uint32_t minimum;
+    if (first >= 0xc2U && first <= 0xdfU) {
+        continuation_count = 1U;
+        value = (uint32_t)(first & 0x1fU);
+        minimum = 0x80U;
+    } else if (first >= 0xe0U && first <= 0xefU) {
+        continuation_count = 2U;
+        value = (uint32_t)(first & 0x0fU);
+        minimum = 0x800U;
+    } else if (first >= 0xf0U && first <= 0xf4U) {
+        continuation_count = 3U;
+        value = (uint32_t)(first & 0x07U);
+        minimum = 0x10000U;
+    } else {
+        return false;
+    }
+    if ((size_t)(json->end - json->cursor) < continuation_count) return false;
+    for (unsigned i = 0U; i < continuation_count; ++i) {
+        const uint8_t next = (uint8_t)json->cursor[i];
+        if ((next & 0xc0U) != 0x80U) return false;
+        value = (value << 6U) | (uint32_t)(next & 0x3fU);
+    }
+    if (value < minimum || value > 0x10ffffU ||
+        (value >= 0xd800U && value <= 0xdfffU)) return false;
+    json->cursor += continuation_count;
+    *codepoint = value;
+    return true;
+}
+
+static bool append_codepoint(char *out, size_t cap, size_t *used, uint32_t codepoint)
+{
+    if (!used || codepoint == 0U || codepoint > 0x10ffffU ||
+        (codepoint >= 0xd800U && codepoint <= 0xdfffU)) return false;
+
+    uint8_t bytes[4];
+    size_t count;
+    if (codepoint <= 0x7fU) {
+        bytes[0] = (uint8_t)codepoint;
+        count = 1U;
+    } else if (codepoint <= 0x7ffU) {
+        bytes[0] = (uint8_t)(0xc0U | (codepoint >> 6U));
+        bytes[1] = (uint8_t)(0x80U | (codepoint & 0x3fU));
+        count = 2U;
+    } else if (codepoint <= 0xffffU) {
+        bytes[0] = (uint8_t)(0xe0U | (codepoint >> 12U));
+        bytes[1] = (uint8_t)(0x80U | ((codepoint >> 6U) & 0x3fU));
+        bytes[2] = (uint8_t)(0x80U | (codepoint & 0x3fU));
+        count = 3U;
+    } else {
+        bytes[0] = (uint8_t)(0xf0U | (codepoint >> 18U));
+        bytes[1] = (uint8_t)(0x80U | ((codepoint >> 12U) & 0x3fU));
+        bytes[2] = (uint8_t)(0x80U | ((codepoint >> 6U) & 0x3fU));
+        bytes[3] = (uint8_t)(0x80U | (codepoint & 0x3fU));
+        count = 4U;
+    }
+
+    if (out) {
+        if (cap == 0U || *used >= cap || count > cap - *used - 1U) return false;
+        memcpy(out + *used, bytes, count);
+    }
+    *used += count;
+    return true;
+}
+
+static bool parse_json_string(json_cursor_t *json, char *out, size_t out_cap)
+{
+    if (!json || (out && out_cap == 0U)) return false;
+    skip_space(json);
+    if (json->cursor >= json->end || *json->cursor != '"') return false;
+    ++json->cursor;
+    size_t used = 0U;
+
+    while (json->cursor < json->end) {
+        const uint8_t c = (uint8_t)*json->cursor++;
+        if (c == (uint8_t)'"') {
+            if (out) out[used] = '\0';
+            return true;
+        }
+        if (c < 0x20U) return false;
+
+        uint32_t codepoint = c;
+        if (c >= 0x80U) {
+            if (!read_utf8_codepoint(json, c, &codepoint)) return false;
+        } else if (c == (uint8_t)'\\') {
+            if (json->cursor >= json->end) return false;
+            const char escape = *json->cursor++;
+            switch (escape) {
+            case '"': codepoint = '"'; break;
+            case '\\': codepoint = '\\'; break;
+            case '/': codepoint = '/'; break;
+            case 'b': codepoint = '\b'; break;
+            case 'f': codepoint = '\f'; break;
+            case 'n': codepoint = '\n'; break;
+            case 'r': codepoint = '\r'; break;
+            case 't': codepoint = '\t'; break;
+            case 'u': {
+                uint16_t first;
+                if (!read_u16_escape(json, &first)) return false;
+                if (first >= 0xd800U && first <= 0xdbffU) {
+                    if ((size_t)(json->end - json->cursor) < 6U ||
+                        json->cursor[0] != '\\' || json->cursor[1] != 'u') return false;
+                    json->cursor += 2;
+                    uint16_t second;
+                    if (!read_u16_escape(json, &second) ||
+                        second < 0xdc00U || second > 0xdfffU) return false;
+                    codepoint = 0x10000U +
+                        (((uint32_t)first - 0xd800U) << 10U) +
+                        ((uint32_t)second - 0xdc00U);
+                } else if (first >= 0xdc00U && first <= 0xdfffU) {
+                    return false;
+                } else {
+                    codepoint = first;
+                }
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+        if (!append_codepoint(out, out_cap, &used, codepoint)) return false;
+    }
+    return false;
+}
+
+static bool skip_number(json_cursor_t *json)
+{
+    if (!json) return false;
+    const char *p = json->cursor;
+    if (p < json->end && *p == '-') ++p;
+    if (p >= json->end) return false;
+    if (*p == '0') {
+        ++p;
+        if (p < json->end && *p >= '0' && *p <= '9') return false;
+    } else {
+        if (*p < '1' || *p > '9') return false;
+        do { ++p; } while (p < json->end && *p >= '0' && *p <= '9');
+    }
+    if (p < json->end && *p == '.') {
+        ++p;
+        if (p >= json->end || *p < '0' || *p > '9') return false;
+        do { ++p; } while (p < json->end && *p >= '0' && *p <= '9');
+    }
+    if (p < json->end && (*p == 'e' || *p == 'E')) {
+        ++p;
+        if (p < json->end && (*p == '+' || *p == '-')) ++p;
+        if (p >= json->end || *p < '0' || *p > '9') return false;
+        do { ++p; } while (p < json->end && *p >= '0' && *p <= '9');
+    }
+    json->cursor = p;
+    return true;
+}
+
+static bool skip_value(json_cursor_t *json, unsigned depth);
+
+static bool skip_object(json_cursor_t *json, unsigned depth)
+{
+    if (!take_char(json, '{')) return false;
+    skip_space(json);
+    if (json->cursor < json->end && *json->cursor == '}') {
+        ++json->cursor;
+        return true;
+    }
+    for (;;) {
+        if (!parse_json_string(json, NULL, 0U) || !take_char(json, ':') ||
+            !skip_value(json, depth + 1U)) return false;
+        skip_space(json);
+        if (json->cursor >= json->end) return false;
+        if (*json->cursor == '}') {
+            ++json->cursor;
+            return true;
+        }
+        if (*json->cursor != ',') return false;
+        ++json->cursor;
+    }
+}
+
+static bool skip_array(json_cursor_t *json, unsigned depth)
+{
+    if (!take_char(json, '[')) return false;
+    skip_space(json);
+    if (json->cursor < json->end && *json->cursor == ']') {
+        ++json->cursor;
+        return true;
+    }
+    for (;;) {
+        if (!skip_value(json, depth + 1U)) return false;
+        skip_space(json);
+        if (json->cursor >= json->end) return false;
+        if (*json->cursor == ']') {
+            ++json->cursor;
+            return true;
+        }
+        if (*json->cursor != ',') return false;
+        ++json->cursor;
+    }
+}
+
+static bool match_literal(json_cursor_t *json, const char *literal)
+{
+    const size_t length = strlen(literal);
+    if (!json || (size_t)(json->end - json->cursor) < length ||
+        memcmp(json->cursor, literal, length) != 0) return false;
+    json->cursor += length;
+    return true;
+}
+
+static bool skip_value(json_cursor_t *json, unsigned depth)
+{
+    if (!json || depth > 8U) return false;
+    skip_space(json);
+    if (json->cursor >= json->end) return false;
+    switch (*json->cursor) {
+    case '"': return parse_json_string(json, NULL, 0U);
+    case '{': return skip_object(json, depth);
+    case '[': return skip_array(json, depth);
+    case 't': return match_literal(json, "true");
+    case 'f': return match_literal(json, "false");
+    case 'n': return match_literal(json, "null");
+    default: return skip_number(json);
+    }
+}
+
+static bool valid_name(const char *name, char *normalized, size_t cap)
+{
+    if (!name || !normalized || cap == 0U) return false;
+    size_t length = 0U;
+    while (length < cap && name[length] != '\0') ++length;
+    if (length == 0U || length >= cap) return false;
+
+    size_t first = 0U;
+    while (first < length && (name[first] == ' ' || name[first] == '\t' ||
+                              name[first] == '\r' || name[first] == '\n')) ++first;
+    while (length > first && (name[length - 1U] == ' ' || name[length - 1U] == '\t' ||
+                              name[length - 1U] == '\r' || name[length - 1U] == '\n')) --length;
+    if (first == length) return false;
+
+    const size_t normalized_len = length - first;
+    if (normalized_len >= cap) return false;
+    for (size_t i = first; i < length; ++i) {
+        const uint8_t c = (uint8_t)name[i];
+        if (c < 0x20U || c == 0x7fU) return false;
+    }
+    memmove(normalized, name + first, normalized_len);
+    normalized[normalized_len] = '\0';
+    return true;
+}
+
+static bool valid_entry(const char *name, const char *url,
+                       char *normalized_name, size_t name_cap)
+{
+    if (!valid_name(name, normalized_name, name_cap) || !url) return false;
+    size_t url_len = 0U;
+    while (url_len < OMNIA_RADIO_URL_CAP && url[url_len] != '\0') ++url_len;
+    return url_len > 0U && url_len < OMNIA_RADIO_URL_CAP &&
+           omnia_radio_url_is_http((const uint8_t *)url, url_len);
+}
+
+bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,
+                                  const char *name, const char *url)
+{
+    if (!favorites || favorites->count > OMNIA_RADIO_FAVORITES_MAX) return false;
+    char normalized_name[OMNIA_RADIO_STATION_CAP];
+    if (!valid_entry(name, url, normalized_name, sizeof(normalized_name))) return false;
+
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) == 0) {
+            omnia_radio_copy_text(favorites->items[i].name,
+                                  sizeof(favorites->items[i].name), normalized_name);
+            return true;
+        }
+    }
+    if (favorites->count >= OMNIA_RADIO_FAVORITES_MAX) return false;
+    omnia_radio_favorite_t *item = &favorites->items[favorites->count++];
+    omnia_radio_copy_text(item->name, sizeof(item->name), normalized_name);
+    omnia_radio_copy_text(item->url, sizeof(item->url), url);
+    return true;
+}
+
+bool omnia_radio_favorites_remove(omnia_radio_favorites_t *favorites,
+                                  const char *url)
+{
+    if (!favorites || !url || favorites->count > OMNIA_RADIO_FAVORITES_MAX) return false;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) != 0) continue;
+        if (i + 1U < favorites->count) {
+            memmove(&favorites->items[i], &favorites->items[i + 1U],
+                    (favorites->count - i - 1U) * sizeof(favorites->items[0]));
+        }
+        --favorites->count;
+        memset(&favorites->items[favorites->count], 0, sizeof(favorites->items[0]));
+        return true;
+    }
+    return false;
+}
+
+bool omnia_radio_favorites_rename(omnia_radio_favorites_t *favorites,
+                                  const char *url, const char *name)
+{
+    if (!favorites || !url || favorites->count > OMNIA_RADIO_FAVORITES_MAX) return false;
+    char normalized_name[OMNIA_RADIO_STATION_CAP];
+    if (!valid_name(name, normalized_name, sizeof(normalized_name))) return false;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) == 0) {
+            omnia_radio_copy_text(favorites->items[i].name,
+                                  sizeof(favorites->items[i].name), normalized_name);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool omnia_radio_favorites_replace(omnia_radio_favorites_t *dst,
+                                   const omnia_radio_favorites_t *src)
+{
+    if (!dst || !src || src->count > OMNIA_RADIO_FAVORITES_MAX) return false;
+    for (size_t i = 0U; i < src->count; ++i) {
+        char normalized[OMNIA_RADIO_STATION_CAP];
+        if (!valid_entry(src->items[i].name, src->items[i].url,
+                         normalized, sizeof(normalized))) return false;
+        for (size_t j = 0U; j < i; ++j) {
+            if (strcmp(src->items[i].url, src->items[j].url) == 0) return false;
+        }
+    }
+    if (dst != src) *dst = *src;
+    for (size_t i = 0U; i < dst->count; ++i) {
+        char normalized[OMNIA_RADIO_STATION_CAP];
+        (void)valid_name(dst->items[i].name, normalized, sizeof(normalized));
+        omnia_radio_copy_text(dst->items[i].name, sizeof(dst->items[i].name), normalized);
+    }
+    return true;
+}
+
+static bool parse_favorite_item(json_cursor_t *json,
+                                omnia_radio_favorites_t *favorites)
+{
+    if (!favorites || !take_char(json, '{')) return false;
+    char name[OMNIA_RADIO_STATION_CAP] = {0};
+    char url[OMNIA_RADIO_URL_CAP] = {0};
+    bool name_seen = false;
+    bool url_seen = false;
+    skip_space(json);
+    if (json->cursor < json->end && *json->cursor == '}') return false;
+
+    for (;;) {
+        char key[24];
+        if (!parse_json_string(json, key, sizeof(key)) || !take_char(json, ':')) return false;
+        if (strcmp(key, "name") == 0 || strcmp(key, "station") == 0) {
+            if (name_seen || !parse_json_string(json, name, sizeof(name))) return false;
+            name_seen = true;
+        } else if (strcmp(key, "url") == 0) {
+            if (url_seen || !parse_json_string(json, url, sizeof(url))) return false;
+            url_seen = true;
+        } else if (!skip_value(json, 1U)) {
+            return false;
+        }
+        skip_space(json);
+        if (json->cursor >= json->end) return false;
+        if (*json->cursor == '}') {
+            ++json->cursor;
+            break;
+        }
+        if (*json->cursor != ',') return false;
+        ++json->cursor;
+    }
+    return name_seen && url_seen &&
+           omnia_radio_favorites_upsert(favorites, name, url);
+}
+
+static bool parse_items(json_cursor_t *json, omnia_radio_favorites_t *favorites)
+{
+    if (!favorites || !take_char(json, '[')) return false;
+    favorites->count = 0U;
+    skip_space(json);
+    if (json->cursor < json->end && *json->cursor == ']') {
+        ++json->cursor;
+        return true;
+    }
+    for (;;) {
+        if (!parse_favorite_item(json, favorites)) return false;
+        skip_space(json);
+        if (json->cursor >= json->end) return false;
+        if (*json->cursor == ']') {
+            ++json->cursor;
+            return true;
+        }
+        if (*json->cursor != ',') return false;
+        ++json->cursor;
+    }
+}
+
+bool omnia_radio_favorites_parse_request(const char *body, size_t len,
+                                         omnia_radio_favorite_request_t *request,
+                                         omnia_radio_favorites_t *items)
+{
+    if (!body || !request || len < 2U || len > OMNIA_RADIO_FAVORITES_JSON_MAX) return false;
+    memset(request, 0, sizeof(*request));
+    json_cursor_t json = { .cursor = body, .end = body + len };
+    if (!take_char(&json, '{')) return false;
+
+    bool action_seen = false;
+    bool name_seen = false;
+    bool url_seen = false;
+    bool items_seen = false;
+    skip_space(&json);
+    if (json.cursor < json.end && *json.cursor == '}') return false;
+    for (;;) {
+        char key[24];
+        if (!parse_json_string(&json, key, sizeof(key)) || !take_char(&json, ':')) return false;
+        if (strcmp(key, "action") == 0) {
+            if (action_seen || !parse_json_string(&json, request->action,
+                                                  sizeof(request->action))) return false;
+            action_seen = true;
+        } else if (strcmp(key, "name") == 0 || strcmp(key, "station") == 0) {
+            if (name_seen || !parse_json_string(&json, request->name,
+                                                sizeof(request->name))) return false;
+            name_seen = true;
+        } else if (strcmp(key, "url") == 0) {
+            if (url_seen || !parse_json_string(&json, request->url,
+                                               sizeof(request->url))) return false;
+            url_seen = true;
+        } else if (strcmp(key, "items") == 0) {
+            if (items_seen || !items || !parse_items(&json, items)) return false;
+            items_seen = true;
+        } else if (!skip_value(&json, 1U)) {
+            return false;
+        }
+        skip_space(&json);
+        if (json.cursor >= json.end) return false;
+        if (*json.cursor == '}') {
+            ++json.cursor;
+            break;
+        }
+        if (*json.cursor != ',') return false;
+        ++json.cursor;
+    }
+    skip_space(&json);
+    if (json.cursor != json.end || !action_seen) return false;
+    request->has_items = items_seen;
+
+    if (strcmp(request->action, "add") == 0) {
+        char normalized[OMNIA_RADIO_STATION_CAP];
+        return !items_seen && name_seen && url_seen &&
+               valid_entry(request->name, request->url, normalized, sizeof(normalized));
+    }
+    if (strcmp(request->action, "rename") == 0) {
+        char normalized[OMNIA_RADIO_STATION_CAP];
+        return !items_seen && name_seen && url_seen &&
+               valid_name(request->name, normalized, sizeof(normalized)) &&
+               omnia_radio_url_is_http((const uint8_t *)request->url,
+                                       strlen(request->url));
+    }
+    if (strcmp(request->action, "remove") == 0) {
+        return !items_seen && url_seen && omnia_radio_url_is_http((const uint8_t *)request->url,
+                                                                   strlen(request->url));
+    }
+    if (strcmp(request->action, "clear") == 0) return !items_seen && !name_seen && !url_seen;
+    if (strcmp(request->action, "replace") == 0) return items_seen && !name_seen && !url_seen;
+    return false;
+}
