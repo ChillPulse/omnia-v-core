@@ -303,10 +303,14 @@ class ProjectContract(unittest.TestCase):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
-        for token in ('esp_http_client_perform', 'MP3', 'OMNIA_CMD_SET_FS',
+        # Non-blocking session: open -> fetch_headers -> read loop, no perform().
+        for token in ('esp_http_client_open', 'esp_http_client_fetch_headers',
+                      'esp_http_client_read', 'esp_http_client_set_timeout_ms',
+                      'MP3', 'OMNIA_CMD_SET_FS',
                       'omnia_audio_pcm_write', 'pools->compressed_ring',
                       'extract_playlist_url'):
             self.assertIn(token, radio)
+        self.assertNotIn('esp_http_client_perform', radio)
         self.assertIn('icy-metaint', parser)
         self.assertIn('StreamTitle', parser)
         self.assertIn('EXT_RAM_BSS_ATTR static omnia_radio_parser_t s_parser;', radio)
@@ -321,13 +325,19 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
         self.assertIn('https://all.api.radio-browser.info/json/stations/search', ui)
-        self.assertIn('&limit=50&hidebroken=true', ui)
+        self.assertIn('&limit=250&hidebroken=true', ui)
         self.assertIn('Radio Paradise · MP3 320k', ui)
         favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
         favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
-        self.assertIn('OMNIA_RADIO_FAVORITES_MAX          50U', favorites_h)
-        self.assertIn('action:"replace"', ui)
+        # Флагманская ёмкость избранного: 512 станций, без искусственного потолка.
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         512U', favorites_h)
+        self.assertNotIn('OMNIA_RADIO_FAVORITES_MAX          50U', favorites_h)
+        # Пакетный импорт: весь плейлист одним запросом, одна запись на Flash.
+        self.assertIn('omnia_radio_favorites_parse_playlist', favorites)
+        self.assertIn('"/api/radio/favorites/import"', web)
+        self.assertIn('h_radio_favorites_import', web)
+        self.assertIn('"/api/radio/favorites/import"', ui)
         self.assertIn('radioExport("m3u")', ui)
         self.assertIn('radioExport("json")', ui)
         self.assertIn('esp_vfs_spiffs_register', store)
@@ -410,9 +420,14 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('RADIO_MAX_REDIRECT_HOPS        6U', radio)
         self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
         self.assertIn('RADIO_AUTO_HEAL_DELAY_MS       500U', radio)
-        perform_at = run.index('esp_http_client_perform(client)')
-        cleanup_at = run.index('esp_http_client_cleanup(client)', perform_at)
-        self.assertLess(perform_at, cleanup_at)
+        # Неблокирующая сессия: open -> fetch_headers -> read; cleanup строго
+        # после тела ответа и до решения о редиректе (TLS-сессия закрыта до
+        # создания нового клиента для Location).
+        open_at = run.index('esp_http_client_open(client, 0)')
+        cleanup_at = run.index('esp_http_client_cleanup(client)', open_at)
+        self.assertLess(open_at, cleanup_at)
+        self.assertLess(run.index('esp_http_client_fetch_headers(client)'), cleanup_at)
+        self.assertLess(run.index('esp_http_client_read('), cleanup_at)
         self.assertLess(cleanup_at, run.index('if (http_status_is_redirect(status))'))
         self.assertIn('compressed_ring_reopen(generation)', radio)
         self.assertIn('if (!autoheal_wait(cmd->generation, &reconnect_retries', run)
@@ -427,34 +442,59 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(platformio,
                          r'(?m)^monitor_filters\s*=\s*default,\s*esp32_exception_decoder\s*$')
 
-    def test_radio_switch_cancels_socket_and_gates_i2s_until_mp3_lock(self):
+    def test_radio_switch_cooperative_exit_and_gates_i2s_until_mp3_lock(self):
+        """Смена станции/STOP: сетевая задача сама выходит из read-цикла и сама
+        уничтожает HTTP-клиент. Кросс-поточные cancel/close запрещены — именно
+        они давали tlsf_free: block already marked as free при переключении.
+        """
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
         header = (ROOT / 'src/esp32/web/omnia_radio.h').read_text()
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         pcm_gate = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
         pcm_header = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
 
-        self.assertIn('esp_http_client_cancel_request(client)', radio)
+        # Гонку двойного free убрали насовсем: никаких cancel/close из чужих
+        # потоков и никаких ссылок на активный клиент.
+        self.assertNotIn('esp_http_client_cancel_request', radio)
+        self.assertNotIn('esp_http_client_close(', radio)
+        self.assertNotIn('cancel_active_http_client', radio)
+        self.assertNotIn('s_http_cancel_users', radio)
+        self.assertNotIn('s_active_http_client', radio)
+        self.assertNotIn('esp_http_client_perform', radio)
         record_error = radio[radio.index('static bool record_stream_error('):
                              radio.index('static void fail_stream(')]
         fail_stream = radio[radio.index('static void fail_stream('):
-                            radio.index('/* The mailbox item')]
+                           radio.index('/* The mailbox item')]
         self.assertIn('s_stream_generation == generation', record_error)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', record_error)
         self.assertIn('record_stream_error(generation, message)', fail_stream)
-        self.assertIn('s_http_cancel_users', radio)
+        # Кооперативный выход: каждый виток чтения ограничен коротким таймаутом
+        # и проверяет поколение потока (смена станции/STOP видны за один виток).
+        self.assertIn('RADIO_HTTP_READ_TIMEOUT_MS     200U', radio)
+        self.assertIn('esp_http_client_set_timeout_ms(', radio)
+        run = radio[radio.index('static void run_station('):
+                    radio.index('static void radio_task(')]
+        session = run[run.index('esp_http_client_open(client, 0)'):
+                      run.index('esp_http_client_cleanup(client)')]
+        self.assertIn('stream_active(cmd->generation)', session)
+        self.assertIn('ESP_ERR_HTTP_EAGAIN', session)
+        self.assertIn('esp_http_client_fetch_headers(client)', session)
+        self.assertIn('esp_http_client_read(', session)
+        # cleanup() — единственный владелец (сетевая задача), и только в ней.
+        queue = radio[radio.index('static esp_err_t queue_command('):
+                      radio.index('static void update_title(')]
+        self.assertNotIn('esp_http_client_cleanup', queue)
+        self.assertNotIn('esp_http_client', queue)
+        decoder = radio[radio.index('static void radio_decoder_task('):
+                       radio.index('static bool audio_bytes(')]
+        self.assertNotIn('esp_http_client', decoder)
         self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
         self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
         self.assertIn('if (content_type_is_unsupported(s_parser.content_type))', radio)
         self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
         self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
         self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
-        queue = radio[radio.index('static esp_err_t queue_command('):
-                      radio.index('static void update_title(')]
-        self.assertIn('cancel_active_http_client()', queue)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', queue)
-        decoder = radio[radio.index('static void radio_decoder_task('):
-                        radio.index('static bool audio_bytes(')]
         pcm_writer = radio[radio.index('static void write_decoded_pcm('):
                           radio.index('static void radio_decoder_task(')]
         self.assertIn('set_audio_rate(hz)', pcm_writer)
@@ -462,13 +502,13 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(pcm_writer.index('set_audio_rate(hz)'),
                         pcm_writer.index('omnia_audio_pcm_stream_reset(true)'))
         network = radio[radio.index('static void radio_task('):
-                        radio.index('esp_err_t omnia_radio_init(')]
+                       radio.index('esp_err_t omnia_radio_init(')]
         self.assertNotIn('omnia_audio_pcm_stream_reset(true)', network)
         for field in ('codec[8]', 'bitrate_kbps', 'sample_rate_hz', 'content_type'):
             self.assertIn(field, header)
         self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       6000U', pcm_header)
         pop = audio[audio.index('static size_t pcm_ring_pop('):
-                    audio.index('size_t omnia_audio_pcm_write(')]
+                   audio.index('size_t omnia_audio_pcm_write(')]
         self.assertIn('if (avail_frames < max_frames)', pop)
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', pop)
         self.assertIn('return 0U;', pop)
@@ -479,6 +519,35 @@ class ProjectContract(unittest.TestCase):
         no_sync_discard = decoder.index('available >= sizeof(s_decode_window)')
         self.assertLess(timeout_guard, no_sync_discard,
                         'continuous invalid bytes must not bypass the codec-lock timeout')
+
+    def test_radio_play_autounmutes_and_stop_returns_play_icon(self):
+        """Флагманский плеер: Play снимает MUTE тракта, Stop возвращает ▶.
+
+        Контракт из железа: после MUTE звук не начинался без отдельного
+        нажатия «Снять MUTE», а после Stop центральная кнопка оставалась
+        иконкой паузы и не перезапускала последнюю станцию.
+        """
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        play = radio[radio.index('esp_err_t omnia_radio_play('):
+                     radio.index('esp_err_t omnia_radio_set_paused(')]
+        self.assertIn('omnia_at32_get_latest_status(&at32)', play)
+        self.assertIn('at32.muted', play)
+        self.assertIn('OMNIA_CMD_UNMUTE', play)
+
+        # UI: Play немедленно рисует снятие MUTE и размучивает тракт.
+        self.assertIn('if (shownMuted) sendMute(false);', ui)
+        # Центральная кнопка: ▶ во всех состояниях, кроме живого эфира.
+        self.assertIn('const showPlay = radioLive ? radioPaused : true;', ui)
+        self.assertIn('radioLastSelection ? "Играть последнюю станцию"', ui)
+
+        # Пакетный импорт сохраняет список одной записью на Flash.
+        import_handler = web[web.index('static esp_err_t h_radio_favorites_import'):
+                             web.index('static esp_err_t h_radio_post(')]
+        self.assertEqual(import_handler.count('omnia_radio_favorites_store_save('), 1)
+        self.assertIn('omnia_radio_favorites_parse_playlist(', import_handler)
 
     def test_http_sockets_and_bssid_lock(self):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
