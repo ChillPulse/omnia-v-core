@@ -527,10 +527,19 @@ class ProjectContract(unittest.TestCase):
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
-        network = radio[radio.index('static void radio_task('):radio.index('esp_err_t omnia_radio_init(')]
-        self.assertIn('esp_wifi_set_ps(WIFI_PS_NONE)', network)
-        self.assertIn('esp_wifi_set_ps(WIFI_PS_MIN_MODEM)', network)
-        self.assertLess(network.index('esp_wifi_set_ps(WIFI_PS_NONE)'), network.index('run_station(&s_worker.command)'))
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        startup = wifi[wifi.index('esp_err_t omnia_wifi_start(void)'):wifi.index('static void ap_hold_cb(TimerHandle_t t)\n{')]
+        self.assertIn('ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));', startup)
+        self.assertLess(startup.index('esp_wifi_start()'), startup.index('esp_wifi_set_ps(WIFI_PS_NONE)'))
+        self.assertNotIn('esp_wifi_set_ps(', radio)
+        for source in (ROOT / 'src/esp32').rglob('*.c'):
+            if source.name != 'omnia_ui_html.c':
+                self.assertNotIn('WIFI_PS_MIN_MODEM', source.read_text())
+                self.assertNotIn('WIFI_PS_MAX_MODEM', source.read_text())
+        run = radio[radio.index('static void run_station('):radio.index('static void radio_task(')]
+        self.assertIn('.user_agent = "VLC/3.0.21 LibVLC/3.0.21"', run)
+        self.assertIn('esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0")', run)
+        self.assertLess(run.index('"Accept-Encoding"'), run.index('esp_http_client_open(client, 0)'))
         self.assertIn('RADIO_MP3_DECODE_MIN_BYTES', radio)
         self.assertIn('omnia_mp3_no_sync_discard(available, false)', radio)
         self.assertIn('copied == omnia_byte_ring_size(&s_compressed_ring)', radio)

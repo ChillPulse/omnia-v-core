@@ -12,7 +12,6 @@
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -924,7 +923,7 @@ static void run_station(const radio_cmd_t *cmd)
                 .buffer_size = RADIO_HTTP_BUFFER_BYTES,
                 .buffer_size_tx = 512,
                 .crt_bundle_attach = esp_crt_bundle_attach,
-                .user_agent = "OMNIA-Streamer/2.0",
+                .user_agent = "VLC/3.0.21 LibVLC/3.0.21",
                 .disable_auto_redirect = true,
             };
             esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -936,6 +935,7 @@ static void run_station(const radio_cmd_t *cmd)
             }
             (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
             (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
+            (void)esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0");
             (void)esp_http_client_set_header(client, "Accept",
                                              "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
 
@@ -1089,8 +1089,6 @@ static void radio_task(void *arg)
             s_stop_requested = true;
             s_paused = false;
             s_pause_muted = false;
-            const esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-            if (ps_err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi STOP power save: %s", esp_err_to_name(ps_err));
             xSemaphoreGive(s_submit_lock);
             continue;
         }
@@ -1099,16 +1097,9 @@ static void radio_task(void *arg)
          * decoder enables the ring only after a valid MP3 frame and Fs sync. */
         s_paused = false;
         s_stop_requested = false;
-        const esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
-        if (ps_err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi radio power save: %s", esp_err_to_name(ps_err));
         xSemaphoreGive(s_submit_lock);
         run_station(&s_worker.command);
-        /* Fatal errors also end active playback; retries inside run_station
-         * keep PS disabled. Only this network owner changes Wi-Fi PS policy. */
-        if (!radio_active() && current_stream_generation() == generation) {
-            const esp_err_t idle_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-            if (idle_err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi idle power save: %s", esp_err_to_name(idle_err));
-        }
+
     }
 }
 

@@ -2,9 +2,14 @@
 
 ## Pipeline invariants
 
-- The network task alone sets `WIFI_PS_NONE` before opening a station, including
-  background reconnects and live pause. STOP and terminal failure restore
-  `WIFI_PS_MIN_MODEM`. Wi-Fi API errors are logged, not fatal to audio control.
+- `omnia_wifi_start()` sets `WIFI_PS_NONE` once at driver startup. This is a
+  mains-powered streamer: power saving stays disabled during idle, STOP, errors,
+  reconnects and AP/STA transitions, including for WebSocket/control traffic.
+  Radio commands never change that policy.
+- Every radio HTTP client (initial URL, redirect, playlist hop and reconnect)
+  sends `User-Agent: VLC/3.0.21 LibVLC/3.0.21` and
+  `Accept-Encoding: identity;q=1,*;q=0` before opening the connection, requesting
+  uncompressed transport instead of gzip or other content encodings.
 - A fresh stream/Fs reset starts at **600 ms** of stereo PCM. Underrun preserves
   the queued short tail and waits for **2750 ms**; stable recovery may decay to
   **2500 ms**, never to the quick-start threshold. Decode continues past either
@@ -85,6 +90,6 @@ Test direct MP3 URLs at 128/192/256/320 kbps on both rates, cold and warm TLS,
 then soak for at least 30 minutes each. Record underruns, reconnects, PCM/FIFO
 watermarks and output sample counts against AT32 LRCK. Induce 1–2 s network
 stalls and a full PCM ring; check that ordered samples resume without loss or
-rate modulation. Verify STOP, rapid station changes, failed URLs and Wi-Fi PS
-restoration. On 320/360/390 px phones, test long names/URLs, 512 entries, both
+rate modulation. Verify STOP, rapid station changes, failed URLs and that Wi-Fi PS
+remains disabled even while idle. On 320/360/390 px phones, test long names/URLs, 512 entries, both
 tabs, all themes and touch scrolling without icon overlap or page-wide overflow.

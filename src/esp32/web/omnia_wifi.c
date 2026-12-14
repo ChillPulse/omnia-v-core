@@ -773,6 +773,10 @@ esp_err_t omnia_wifi_start(void)
         (void)configure_sta();
     }
     ESP_ERROR_CHECK(esp_wifi_start());
+    /* Mains-powered streamer: modem sleep also delays idle WebSocket/control
+     * traffic. Keep PS disabled for the entire Wi-Fi lifetime, not just Play.
+     * STOP, reconnect and AP/STA transitions must never re-enable it. */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     if (!g_scan_wake) {
         g_scan_wake = xSemaphoreCreateBinary();
