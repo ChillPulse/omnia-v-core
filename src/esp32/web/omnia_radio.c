@@ -96,6 +96,15 @@ static portMUX_TYPE s_stream_mux = portMUX_INITIALIZER_UNLOCKED;
 static omnia_radio_status_t s_state;
 static volatile bool s_paused;
 static volatile bool s_stop_requested;
+/* Дефект живого теста §7.1: BUFFERING-watchdog после успешного старта
+ * (mp3_frame=1) уводит сессию в Auto-Heal (переподключение), а не в ERROR.
+ * Ставится задачей декодера, потребляется сетевой задачей сессии; сброс —
+ * в autoheal_wait() и queue_command() (новое поколение). */
+static volatile bool s_watchdog_reconnect;
+/* Дефект «Сейчас играет»: если запрос назвал человекочитаемое имя станции,
+ * ICY-заголовок icy-name не имеет права его перезаписывать (иначе в UI
+ * вылезает внутренний station_id вида «Radio 019e214d-…»). */
+static volatile bool s_station_name_authoritative;
 static bool s_pause_muted;
 static uint32_t s_stream_generation;
 static uint32_t s_decoder_ack_generation;
@@ -320,6 +329,31 @@ static void fail_stream(uint32_t generation, const char *message)
     (void)record_stream_error(generation, message);
 }
 
+/* Человеческое имя станции: непустое и не служебный идентификатор. UUID
+ * station_id («Radio 019e214d-…» либо чистые 32 hex) именем не является —
+ * такое значение не должно становиться «авторитетным» и перебивать ICY-имя. */
+static bool human_station_name(const char *name)
+{
+    if (!name || !*name) return false;
+    const char *p = name;
+    if ((p[0] == 'R' || p[0] == 'r') && (p[1] == 'a' || p[1] == 'A') &&
+        (p[2] == 'd' || p[2] == 'D') && (p[3] == 'i' || p[3] == 'I') &&
+        (p[4] == 'o' || p[4] == 'O') && p[5] == ' ') p += 6;
+    size_t hex = 0U, dashes = 0U;
+    for (const char *q = p; *q; ++q) {
+        const bool is_hex = (*q >= '0' && *q <= '9') ||
+                            (*q >= 'a' && *q <= 'f') ||
+                            (*q >= 'A' && *q <= 'F');
+        if (is_hex) ++hex;
+        else if (*q == '-') ++dashes;
+        else return true;  /* обычные символы — точно человекочитаемое имя */
+    }
+    const size_t len = hex + dashes; /* длина «голого» хвоста после префикса */
+    if (dashes == 4U && hex == 32U && len == 36U) return false; /* UUID */
+    if (dashes == 0U && hex == 32U && len == 32U) return false;  /* raw hex */
+    return true;
+}
+
 /* The mailbox item is static as well: Play/Stop calls may come from HTTPD or
  * other tasks, so serialize the small copy before xQueueOverwrite(). */
 static esp_err_t queue_command(radio_cmd_kind_t kind,
@@ -337,6 +371,7 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     copy_text(s_submit_command.url, sizeof(s_submit_command.url), url);
     copy_text(s_submit_command.station, sizeof(s_submit_command.station), station);
     s_stop_requested = true;
+    s_watchdog_reconnect = false; /* новая команда — хвост старого watchdog'а не тащим */
     set_stream_generation(s_submit_generation);
     s_paused = false;
     s_pause_muted = false;
@@ -367,6 +402,12 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
         copy_text(s_state.requested_url, sizeof(s_state.requested_url),
                   s_submit_command.url);
         copy_text(s_state.station_id, sizeof(s_state.station_id), station_id);
+        /* Человеческое имя из запроса (name/title) главнее ICY icy-name;
+         * URL-дубликат и UUID-подобные значения авторитетными не считаем —
+         * имён из запроса нет, пусть называет станция сама. */
+        s_station_name_authoritative =
+            human_station_name(s_submit_command.station) &&
+            strcmp(s_submit_command.station, s_submit_command.url) != 0;
     }
     portEXIT_CRITICAL(&s_state_mux);
 
@@ -612,7 +653,21 @@ static void radio_decoder_task(void *arg)
                          (unsigned)omnia_audio_pcm_filled_frames(),
                          s_worker.http_status, mp3_frame_seen ? 1 : 0,
                          (unsigned)generation);
-                fail_stream(generation, "Буферизация зависла: PCM-порог не набран за 6 с — поток остановлен");
+                if (mp3_frame_seen) {
+                    /* Аудит §7.1/P1: эфир УЖЕ шёл (mp3_frame=1) — виноват
+                     * сетевой сбой/недобор кольца, а не кодек. Уводим сессию
+                     * в Auto-Heal (переподключение), ERROR — только если
+                     * стартовать с нуля не удалось или ретраи исчерпаны. */
+                    ESP_LOGW(TAG, "BUFFERING watchdog → Auto-Heal: "
+                             "переподключение вместо ERROR");
+                    s_watchdog_reconnect = true;
+                    /* Свежее окно 6 с: иначе, пока идёт переподключение,
+                     * застрявший дедлайн сработает повторно мгновенно и
+                     * сожжёт бюджет ретраев Auto-Heal зря. */
+                    buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
+                } else {
+                    fail_stream(generation, "Буферизация зависла: PCM-порог не набран за 6 с — поток остановлен");
+                }
                 continue;
             }
         } else {
@@ -671,8 +726,11 @@ static void radio_decoder_task(void *arg)
             const bool frame_header_seen = info.hz > 0 && info.layer > 0;
             if ((frame_header_seen && info.layer != 3) ||
                 (samples > 0 && !frame_header_seen)) {
+                /* Толерантный разбор (эталон Youradio findNextSync): битый
+                 * или «чужой слой» кадр — ПРОПУСКАЕМ и ищем следующий
+                 * синхр, НЕ роняем эфир от единичного сбойного пакета.
+                 * Целиком не-MP3 поток отловит лимит «MP3 lock» выше. */
                 (void)compressed_ring_consume(consumed, generation);
-                fail_stream(generation, "Неподдерживаемый MPEG Layer: требуется MP3 Layer III");
                 continue;
             }
             if (!compressed_ring_consume(consumed, generation)) continue;
@@ -692,13 +750,30 @@ static void radio_decoder_task(void *arg)
             /* Do not carry a truncated tail into a later HTTP response. */
             (void)compressed_ring_consume(omnia_mp3_no_sync_discard(available, true), generation);
             mp3dec_init(&s_mp3);
-        } else if (available >= sizeof(s_decode_window)) {
-            /* minimp3 reports ALL input as frame_bytes on failed sync, even
-             * when it ends in a valid incomplete frame. Keep a whole frame
-             * plus sync lookahead, not merely a four-byte MPEG header. */
-            (void)compressed_ring_consume(omnia_mp3_no_sync_discard(available, false), generation);
+        } else if ((size_t)info.frame_bytes >= available) {
+            /* Толерантный MP3 (эталон Youradio findNextSync): minimp3
+             * просканировал окно (sync 0xFF 0xE0 + валидация заголовка кадра)
+             * и не нашёл НИ ОДНОГО полного кандидата — байты целиком мусор
+             * (битые кадры, обрывки Xing/VBRI/LAME/ID3v1, содержимое APIC
+             * после тега, гарбуз на стыках TCP-чанков). Жжём сразу, сохраняя
+             * хвост под частичный кадр на границе (роль findNextSync → len),
+             * не дожидаясь заполнения окна: иначе битый префикс съедает
+             * лимит «MP3 lock» и роняет валидный эфир (аудит §7.1). */
+            if (available > RADIO_MP3_SYNC_RETAIN_BYTES) {
+                (void)compressed_ring_consume(
+                    omnia_mp3_no_sync_discard(available, false), generation);
+                continue;
+            }
+            /* Хвост не больше retain — ждём свежих байтов. */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+        } else if (info.frame_bytes > 0) {
+            /* minimp3 нашёл валидный синхр со смещением, но кадр ещё
+             * неполный (стык чанков/конец окна): выравниваемся немедленно —
+             * как findNextSync в Youradio — и ждём продолжения кадра. */
+            (void)compressed_ring_consume((size_t)info.frame_bytes, generation);
         } else {
-            /* Incomplete frame: wait briefly so unknown codecs can time out. */
+            /* Валидный кадр в голове окна, данных мало: ждём продолжения
+             * (неизвестные кодеки уходят в лимит «MP3 lock»). */
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
         }
     }
@@ -903,7 +978,10 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
                     return ESP_ERR_NOT_SUPPORTED;
                 }
             }
-            if (s_parser.station[0] != '\0') {
+            /* ICY-имя заполняет пустое/неавторитетное имя: человекочитаемое
+             * имя из запроса Play (name/title) не перезаписываем — иначе в
+             * «Сейчас играет» вылезает внутренний station_id («Radio <uuid>»). */
+            if (s_parser.station[0] != '\0' && !s_station_name_authoritative) {
                 portENTER_CRITICAL(&s_state_mux);
                 copy_text(s_state.station, sizeof(s_state.station), s_parser.station);
                 portEXIT_CRITICAL(&s_state_mux);
@@ -998,6 +1076,7 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
         return false;
     }
     ++*retries;
+    s_watchdog_reconnect = false; /* этот цикл переподключения уже взят */
     ESP_LOGW(TAG, "Radio Auto-Heal %u/%u: %s, повтор через %u мс",
              *retries, RADIO_AUTO_HEAL_MAX_RETRIES, reason,
              RADIO_AUTO_HEAL_DELAY_MS);
@@ -1081,13 +1160,15 @@ static void run_station(const radio_cmd_t *cmd)
             bool headers_done = false;
             int body_result = 0;  /* 0: поток завершился (FIN), < 0: разрыв TCP;
                                    * -ESP_ERR_HTTP_EAGAIN: молчание сервера > 8 с */
+            bool watchdog_reconnect = false; /* BUFFERING-watchdog запросил Auto-Heal */
             if (stream_active(cmd->generation)) {
                 err = esp_http_client_open(client, 0);
                 if (err == ESP_OK) {
                     (void)esp_http_client_set_timeout_ms(
                         client, (int)RADIO_HTTP_READ_TIMEOUT_MS);
                     int header_waited_ms = 0;
-                    while (stream_active(cmd->generation)) {
+                    while (stream_active(cmd->generation) &&
+                           !s_watchdog_reconnect) {
                         const int64_t content_length =
                             esp_http_client_fetch_headers(client);
                         if (content_length != -ESP_ERR_HTTP_EAGAIN) {
@@ -1109,6 +1190,13 @@ static void run_station(const radio_cmd_t *cmd)
                 int64_t healthy_since_us = 0;
                 for (;;) {
                     if (!stream_active(cmd->generation)) break;
+                    if (s_watchdog_reconnect) {
+                        /* Сработал BUFFERING-watchdog после успешного старта:
+                         * уходим на Auto-Heal (переподключение), не дожидаясь
+                         * сетевого таймаута. Флаг гаснет в autoheal_wait(). */
+                        watchdog_reconnect = true;
+                        break;
+                    }
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
                         (int)sizeof(s_worker.http_read_scratch));
@@ -1143,6 +1231,16 @@ static void run_station(const radio_cmd_t *cmd)
             esp_http_client_cleanup(client);
             if (status == 0) status = s_worker.http_status;
             if (!stream_active(cmd->generation)) return;
+
+            if (watchdog_reconnect || s_watchdog_reconnect) {
+                /* Эфир шёл, но PCM-порог не набирался 6 с — Auto-Heal
+                 * (переподключение) вместо ERROR: кольцо PCM продолжит
+                 * наполняться после reopen, буферная подушка сохраняется. */
+                compressed_ring_mark_eof(cmd->generation);
+                if (!autoheal_wait(cmd->generation, &reconnect_retries,
+                                   "buffering-watchdog: переподключение")) return;
+                continue;
+            }
 
             if (http_status_is_redirect(status)) {
                 if (s_worker.redirect_location_invalid ||
@@ -1195,7 +1293,8 @@ static void run_station(const radio_cmd_t *cmd)
 
             portENTER_CRITICAL(&s_state_mux);
             copy_text(s_state.station, sizeof(s_state.station),
-                      s_parser.station[0] ? s_parser.station : s_worker.station);
+                      (s_station_name_authoritative || !s_parser.station[0])
+                          ? s_worker.station : s_parser.station);
             portEXIT_CRITICAL(&s_state_mux);
 
             /* A live response ending (cleanly or via TCP error) is a stream

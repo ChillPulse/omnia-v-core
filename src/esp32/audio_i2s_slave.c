@@ -78,22 +78,14 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     }
     const size_t to_read = max_frames;
     omnia_pcm_prebuffer_note_success(&g_pcm_prebuffer, to_read);
-    size_t bytes_rem = to_read * frame_bytes;
-    uint8_t *out_p = (uint8_t *)dst_lr;
-
-    while (bytes_rem > 0U) {
-        size_t chunk = g_pools->pcm_size - g_pools->pcm_rd;
-        if (chunk > bytes_rem) {
-            chunk = bytes_rem;
-        }
-        memcpy(out_p, &g_pools->pcm_ring[g_pools->pcm_rd], chunk);
-        g_pools->pcm_rd = (g_pools->pcm_rd + chunk) % g_pools->pcm_size;
-        g_pools->pcm_filled -= chunk;
-        out_p     += chunk;
-        bytes_rem -= chunk;
-    }
+    /* Вся обёрточная математика чтения — в omnia_pcm_ring_read: единый
+     * источник used/free для записи и чтения (живой тест дефекта «счётчик
+     * кольца переполняется»: разбор wrap-around обязан быть одним куском). */
+    const size_t got = omnia_pcm_ring_read(g_pools->pcm_ring, g_pools->pcm_size,
+                                           g_pools->pcm_rd, g_pools->pcm_filled,
+                                           dst_lr, to_read);
     xSemaphoreGive(g_ring_lock);
-    return to_read;
+    return got;
 }
 
 size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames)
@@ -161,9 +153,13 @@ size_t omnia_audio_pcm_filled_frames(void)
 {
     if (!g_ring_lock || !g_pools) return 0U;
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
-    const size_t filled = g_pools->pcm_filled;
+    /* *pcm_filled всегда считается в БАЙТАХ (кратно 8); наружу отдаём
+     * ФРЕЙМЫ — лог BUFFERING-watchdog помечает значение «фр.» и раньше
+     * показывал байты (959488 «фр.» > 327680-фр. порога кольца выглядел
+     * как переполнение счётчика; это был разнобой единиц, не wrap-around). */
+    const size_t frames = g_pools->pcm_filled / (2U * sizeof(int32_t));
     xSemaphoreGive(g_ring_lock);
-    return filled;
+    return frames;
 }
 
 static void core1_i2s_feeder_task(void *arg)

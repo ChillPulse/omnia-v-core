@@ -166,6 +166,14 @@ for test in pcm_ring mp3_stream; do
   /tmp/omnia-test-${test}-san
 done
 
+echo "== Host: PCM ring stress (10M фреймов, все границы wrap) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
+  tests/test_pcm_ring_stress.c -o /tmp/omnia-test-pcm-ring-stress
+/tmp/omnia-test-pcm-ring-stress
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/include tests/test_pcm_ring_stress.c -o /tmp/omnia-test-pcm-ring-stress-san
+/tmp/omnia-test-pcm-ring-stress-san
+
 echo "== Host: station_id (FNV-1a 64, общие векторы с UI-зеркалом) =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_station_id.c -o /tmp/omnia-test-station-id

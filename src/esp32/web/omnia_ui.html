@@ -177,6 +177,15 @@
   body[data-persona="daylight"] .transport button.play{background:rgba(11,126,168,.14);color:#0a5f7d}
   body[data-persona="daylight"] .station,
   body[data-persona="daylight"] .net{background:#f7f9fb;border-color:#dfe5eb}
+  /* Яркий свет: подсветка должна читаться так же чётко, как в тёмной теме.
+     Правило .net выше бьёт базовые .is-selected/.is-playing по specificity,
+     поэтому в дневной теме нужны собственные, более контрастные варианты
+     (дефект живого теста: активная строка тонула на светлом фоне). */
+  body[data-persona="daylight"] .radio-entry.is-selected{
+    background:#fff1d6;border-color:var(--warn);box-shadow:inset 3px 0 0 var(--warn)}
+  body[data-persona="daylight"] .radio-entry.is-playing{
+    background:#d3ecfa;border-color:var(--acc);box-shadow:inset 3px 0 0 var(--acc)}
+  body[data-persona="daylight"] .radio-entry.is-playing .radio-entry-info b{color:#0a5f7d}
   body[data-persona="daylight"] input[type=range]::-webkit-slider-runnable-track{background:#dde4ea}
   body[data-persona="daylight"] #toast{background:#ffffff;border-color:#cfd8df;color:var(--txt)}
   body[data-persona="daylight"] #osd{background:rgba(255,255,255,.93);border-color:#cfd8df}
@@ -1046,6 +1055,19 @@ function renderPlayerOffline(){
   $("pChain").classList.add("warn");
 }
 
+/* Человеческое имя станции: UUID station_id («Radio 019e214d-…» либо чистые
+ * 32 hex) именем не является — в «Сейчас играет» он не должен попадать ни
+ * в заголовок, ни в подзаголовок (дефект живого теста: raw UUID вместо
+ * названия). Заголовок — трек (ICY StreamTitle), иначе станция; подзаголовок —
+ * станция и статус. */
+function radioHumanName(raw){
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return "";
+  const bare = s.replace(/^Radio\s+/i, "").trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(bare) ||
+      /^[0-9a-f]{32}$/i.test(bare)) return "";
+  return s;
+}
 function renderPlayer(){
   const st = state;
   const muted = (muteDesired !== null && audioPendingCount > 0)
@@ -1056,11 +1078,13 @@ function renderPlayer(){
   const radioPaused = radioData && radioData.state === "paused";
   const radioStateName = radioData ? ({connecting:"подключение…", buffering:"буферизация…",
     playing:"в эфире", paused:"пауза", error:"ошибка"}[radioData.state] || radioData.state) : "";
+  const stationName = radioHumanName(radioData ? radioData.station : "") || "Интернет-радио";
+  const trackTitle = radioHumanName(radioData ? radioData.title : "");
   $("pTrack").textContent = radioPlaying
-    ? (radioData.title || radioData.station || "Подключаемся к станции…")
+    ? (trackTitle || stationName || "Подключаемся к станции…")
     : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"));
   $("pArtist").textContent = radioPlaying
-    ? (radioData.station || "Интернет-радио") + " · " + radioStateName +
+    ? stationName + " · " + radioStateName +
       (radioData.state === "error" && radioData.error ? " · " + radioData.error : "")
     : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
   /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */

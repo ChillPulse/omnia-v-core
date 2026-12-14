@@ -528,7 +528,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('s_state.bitrate_kbps', radio)
         self.assertIn('s_state.sample_rate_hz', radio)
         timeout_guard = decoder.index('>= RADIO_MP3_LOCK_TIMEOUT_US')
-        no_sync_discard = decoder.index('available >= sizeof(s_decode_window)')
+        no_sync_discard = decoder.index('available > RADIO_MP3_SYNC_RETAIN_BYTES')
         self.assertLess(timeout_guard, no_sync_discard,
                         'continuous invalid bytes must not bypass the codec-lock timeout')
 
@@ -831,6 +831,18 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_audio_pcm_filled_frames', decoder)
         self.assertIn('compressed_ring_used', decoder)
         self.assertIn('fail_stream(generation, "Буферизация зависла', decoder)
+        # После успешного старта (mp3_frame=1) watchdog ведёт в Auto-Heal
+        # (переподключение), ERROR — только если старт невозможен.
+        self.assertIn('s_watchdog_reconnect = true', decoder)
+        self.assertIn('BUFFERING watchdog → Auto-Heal', decoder)
+        self.assertIn('buffering-watchdog: переподключение', radio)
+        self.assertGreaterEqual(radio.count('s_watchdog_reconnect = false'), 2,
+                                'флаг watchdog гаснет в autoheal и queue_command')
+        # Толерантный MP3 (эталон Youradio findNextSync): мусор жжётся сразу,
+        # чужой слой/битый кадр пропускаются, эфир не обрывается.
+        self.assertIn('(size_t)info.frame_bytes >= available', decoder)
+        self.assertIn('available > RADIO_MP3_SYNC_RETAIN_BYTES', decoder)
+        self.assertNotIn('Неподдерживаемый MPEG Layer', decoder)
         # Пропуск тега не расходует лимит «MP3 lock» и сбрасывается на EOF.
         self.assertIn('id3_skip_remaining', decoder)
         self.assertIn('first_audio_us = 0;   /* пропуск тега', decoder)
@@ -844,6 +856,37 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('tests/test_station_id.c', run_sh)
         mp3_test = (ROOT / 'tests/test_mp3_stream.c').read_text()
         self.assertIn('check_id3v2', mp3_test)
+        self.assertIn('check_tolerant_stream', mp3_test)
+
+    def test_live_board_defects_units_names_daylight(self):
+        """Дефекты живого теста платы/браузера после Этапа 1: единицы счётчика
+        PCM-кольца + стресс-тест 10 М фреймов, человеческие имена станций без
+        raw UUID в «Сейчас играет», контрастная подсветка в дневной теме."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        ring_h = (ROOT / 'src/esp32/include/omnia_pcm_ring.h').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+        # 1. «Переполнение счётчика» — был разнобой единиц: кольцо хранит
+        # байты, наружу отдаём фреймы; wrap-around — в одном чистом хелпере.
+        self.assertIn('static inline size_t omnia_pcm_ring_read(', ring_h)
+        self.assertIn('omnia_pcm_ring_read(', audio)
+        self.assertIn('g_pools->pcm_filled / (2U * sizeof(int32_t))', audio)
+        self.assertIn('tests/test_pcm_ring_stress.c', run_sh)
+        stress = (ROOT / 'tests/test_pcm_ring_stress.c').read_text()
+        self.assertIn('10000000U', stress)
+        self.assertIn('wr == (rd + filled) % RING_BYTES', stress)
+        # 3. Имя станции из запроса (name/title) главнее ICY; UUID-подобные
+        # значения не считаются именем; UI чистит последние остатки.
+        self.assertIn('human_station_name(', radio)
+        self.assertIn('s_station_name_authoritative', radio)
+        self.assertIn('radioHumanName', ui)
+        self.assertIn('stationName + " · " + radioStateName', ui)
+        # 4. Дневная тема: собственные (более контрастные) правила подсветки —
+        # общее правило .net перекрывало .is-playing/.is-selected.
+        self.assertIn('body[data-persona="daylight"] .radio-entry.is-selected{', ui)
+        self.assertIn('body[data-persona="daylight"] .radio-entry.is-playing{', ui)
+        self.assertIn('box-shadow:inset 3px 0 0', ui)
 
     def test_decoder_plugin_abi_is_clean_and_host_tested(self):
         """Аудит §4.2–4.3/P3: чистый интерфейс декодера под AAC/FLAC —
