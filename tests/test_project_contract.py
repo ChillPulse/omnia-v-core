@@ -382,9 +382,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#define OMNIA_PCM_RING_BYTES            (2560U * 1024U)', pools)
         self.assertIn('omnia_pcm_prebuffer_try_start', audio)
         self.assertIn('omnia_pcm_prebuffer_note_underrun', audio)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       1500U',
+        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       6000U',
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
         self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
         self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
@@ -506,7 +506,7 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('omnia_audio_pcm_stream_reset(true)', network)
         for field in ('codec[8]', 'bitrate_kbps', 'sample_rate_hz', 'content_type'):
             self.assertIn(field, header)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       6000U', pcm_header)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U', pcm_header)
         pop = audio[audio.index('static size_t pcm_ring_pop('):
                    audio.index('size_t omnia_audio_pcm_write(')]
         self.assertIn('if (avail_frames < max_frames)', pop)
@@ -519,6 +519,51 @@ class ProjectContract(unittest.TestCase):
         no_sync_discard = decoder.index('available >= sizeof(s_decode_window)')
         self.assertLess(timeout_guard, no_sync_discard,
                         'continuous invalid bytes must not bypass the codec-lock timeout')
+
+    def test_radio_dual_slope_wifi_backpressure_and_mobile_playlist(self):
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        policy = (ROOT / 'src/esp32/web/omnia_mp3_stream.h').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        network = radio[radio.index('static void radio_task('):radio.index('esp_err_t omnia_radio_init(')]
+        self.assertIn('esp_wifi_set_ps(WIFI_PS_NONE)', network)
+        self.assertIn('esp_wifi_set_ps(WIFI_PS_MIN_MODEM)', network)
+        self.assertLess(network.index('esp_wifi_set_ps(WIFI_PS_NONE)'), network.index('run_station(&s_worker.command)'))
+        self.assertIn('RADIO_MP3_DECODE_MIN_BYTES', radio)
+        self.assertIn('omnia_mp3_no_sync_discard(available, false)', radio)
+        self.assertIn('copied == omnia_byte_ring_size(&s_compressed_ring)', radio)
+        self.assertIn('(info.hz > 0 || samples > 0)', radio)
+        self.assertIn('(4U * 1024U)', policy)
+        self.assertIn('omnia_pcm_ring_write(g_pools->pcm_ring', audio)
+        self.assertIn('offset += (int)written;', radio)
+        self.assertIn('&s_pcm_block[offset * 2]', radio)
+        self.assertIn('offset += bytes_written;', audio)
+        self.assertIn('block_bytes - offset', audio)
+        self.assertIn('RADIO_FAVORITES_VERSION 2U', store)
+        self.assertIn('get_le16(&header[8]) != 1U', store)
+        self.assertIn('favorites_checksum(out, version)', store)
+        self.assertIn('strcmp(request.action, "star")', web)
+        self.assertIn('item->starred ?', web)
+        for token in ('role="tablist"', 'role="tabpanel"', 'aria-controls="radioSearchPanel"',
+                      'aria-controls="radioPlaylistPanel"', 'radioStarredOnly', 'Только избранные ★',
+                      'text-overflow:ellipsis;white-space:nowrap', 'overscroll-behavior-y:contain',
+                      'radioNowAdd', 'is-playing', 'is-selected', 'event.stopPropagation()'):
+            self.assertIn(token, ui)
+        self.assertNotIn('play.textContent = "Играть"', ui)
+        self.assertNotIn('★ В избранном', ui)
+
+    def test_asset_generator_rejects_corrupt_utf8_and_nul(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('assets', ROOT / 'scripts/gen_web_assets.py')
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        for invalid in (b'', b'hello\x00world', b'\xff'):
+            with self.assertRaises((ValueError, UnicodeDecodeError)):
+                assets.render(invalid)
+        rendered = assets.render('Поиск эфира ★'.encode())
+        self.assertIn('Source SHA-256:', rendered)
 
     def test_radio_play_autounmutes_and_stop_returns_play_icon(self):
         """Флагманский плеер: Play снимает MUTE тракта, Stop возвращает ▶.
@@ -827,9 +872,9 @@ class ProjectContract(unittest.TestCase):
         pcm_branch = feeder[pcm_start:pcm_end]
         self.assertIn('if (silence > 0U)', pcm_branch)
         self.assertLess(pcm_branch.index('if (silence > 0U)'),
-                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES)'))
+                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation)'))
         self.assertLess(pcm_branch.index('memset(block, 0,'),
-                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES)'))
+                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation)'))
         # Канал создаётся ровно один раз — при инициализации.
         self.assertEqual(audio.count('i2s_new_channel('), 1)
 

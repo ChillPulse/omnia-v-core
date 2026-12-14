@@ -1,0 +1,118 @@
+/* Dependency-free interaction harness executing the production radio JS. */
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const html = fs.readFileSync('src/esp32/web/omnia_ui.html', 'utf8');
+for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(match[1]);
+class Element {
+  constructor(tag = 'div') {
+    this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {};
+    this.className = ''; this.value = ''; this.checked = false; this.disabled = false;
+    this.classList = {
+      contains: name => this.className.split(/\s+/).includes(name),
+      toggle: (name, on) => {
+        const names = new Set(this.className.split(/\s+/).filter(Boolean));
+        if (on) names.add(name); else names.delete(name);
+        this.className = [...names].join(' ');
+      }
+    };
+  }
+  set textContent(value) { this.text = value; this.children = []; }
+  get textContent() { return this.text || this.children.map(c => c.textContent).join(''); }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  append(...children) { for (const child of children) { this.children.push(child); child.parent = this; } }
+  appendChild(child) { this.append(child); }
+  addEventListener() {}
+  focus() { this.focused = true; }
+  querySelector(selector) { return this.children.find(c => c.classList.contains(selector.slice(1))); }
+  async click() {
+    if (this.disabled) return;
+    const event = { stopped: false, stopPropagation() { this.stopped = true; } };
+    for (let target = this; target && !event.stopped; target = target.parent)
+      if (target.onclick) await target.onclick(event);
+  }
+}
+const nodes = Object.create(null);
+const $ = id => nodes[id] ||= new Element();
+$('radioMp3Only').checked = true;
+let items = [], plays = 0, radio = {state:'stopped'};
+const context = vm.createContext({
+  assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
+  toast() {}, confirm: () => true, prompt: () => 'Renamed', sendMute() {},
+  document: {
+    createElement: tag => new Element(tag),
+    querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children]
+  },
+  async api(path, body) {
+    if (path === '/api/radio/favorites') {
+      if (body) {
+        if (body.action === 'add' && !items.some(s => s.url === body.url)) items.push({...body, starred:false});
+        if (body.action === 'star') items.find(s => s.url === body.url).starred = body.starred;
+        if (body.action === 'rename') items.find(s => s.url === body.url).name = body.name;
+        if (body.action === 'remove') items = items.filter(s => s.url !== body.url);
+        if (body.action === 'clear') items = [];
+      }
+      return {items: items.map(s => ({...s}))};
+    }
+    if (path === '/api/radio') {
+      if (body && body.action === 'play') { ++plays; radio = {...body, state:'playing'}; }
+      return {...radio};
+    }
+    throw Error('Unexpected API ' + path);
+  },
+  render() { vm.runInContext('radioUpdateSelection()', context); },
+  getPlays: () => plays
+});
+vm.runInContext('let radioData = null, radioLastSelection = null, radioFavorites = [];', context);
+const start = html.indexOf('/* ---------- Web-радио:');
+const end = html.indexOf('/* ---------- экран «DSP»', start);
+vm.runInContext(html.slice(start, end), context);
+vm.runInContext(`(async () => {
+  await radioFavoritesRefresh();
+  await $('radioPlaylistTab').click();
+  assert.equal($('radioPlaylistTab').attributes['aria-selected'], 'true');
+  assert.equal($('radioSearchPanel').hidden, true);
+  assert.equal($('radioPlaylistPanel').hidden, false);
+  $('radioPlaylistTab').onkeydown({key:'ArrowLeft', preventDefault(){}});
+  assert.equal($('radioSearchTab').attributes['aria-selected'], 'true');
+  assert.equal($('radioSearchTab').focused, true);
+  radioSearchResults = [{name:'Long station', url:'https://one.example/' + 'x'.repeat(600), details:'MP3 320 kbps', isMp3:true}];
+  radioRenderSearchResults();
+  let row = $('radioResults').children[0];
+  assert.equal(row.children[1].textContent, '+');
+  await row.children[1].click();
+  assert.equal(getPlays(), 0, '+ must not bubble to playback');
+  assert.equal(radioFavorites.length, 1);
+  assert.equal(radioFavorites[0].starred, false);
+  row = $('radioResults').children[0];
+  assert.equal(row.children[1].textContent, '✓');
+  assert.equal(row.children[1].disabled, true);
+  await row.children[0].click();
+  assert.equal(getPlays(), 1, 'station name button bubbles to row play');
+  assert.equal(row.classList.contains('is-playing'), true);
+  assert.equal($('radioNowAdd').textContent, '✓');
+  radioData.state = 'paused'; radioUpdateSelection();
+  assert.equal(row.classList.contains('is-playing'), false);
+  assert.equal(row.classList.contains('is-selected'), true);
+  let saved = $('radioFavorites').children[0];
+  await saved.children[1].click();
+  assert.equal(getPlays(), 1, 'star must not play');
+  assert.equal(radioFavorites[0].starred, true);
+  $('radioStarredOnly').checked = true; radioFavoritesRender();
+  assert.equal($('radioFavorites').children.length, 1);
+  await $('radioFavorites').children[0].children[2].click();
+  assert.equal(radioFavorites[0].name, 'Renamed');
+  assert.equal(getPlays(), 1, 'rename must not play');
+  await $('radioFavorites').children[0].children[1].click();
+  assert.equal($('radioFavorites').children.length, 0, 'unstar removes filtered row only');
+  assert.equal(radioFavorites.length, 1, 'unstar must keep playlist membership');
+  $('radioStarredOnly').checked = false; radioFavoritesRender();
+  await $('radioFavorites').children[0].children[3].click();
+  assert.equal(radioFavorites.length, 0);
+  assert.equal(getPlays(), 1, 'remove must not play');
+  assert.equal($('radioNowAdd').textContent, '+');
+  await $('radioNowAdd').click();
+  assert.equal(radioFavorites.length, 1, 'now-playing + adds current station');
+  assert.equal(getPlays(), 1);
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection');
+})()`, context).catch(error => { console.error(error); process.exitCode = 1; });

@@ -23,6 +23,7 @@ extern "C" {
 typedef struct {
     char name[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
+    bool starred; /* Playlist membership and favorite mark are independent. */
 } omnia_radio_favorite_t;
 
 typedef struct {
@@ -34,8 +35,12 @@ typedef struct {
     char action[OMNIA_RADIO_FAVORITE_ACTION_CAP];
     char name[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
+    bool starred;
     bool has_items;
 } omnia_radio_favorite_request_t;
+
+bool omnia_radio_favorites_set_star(omnia_radio_favorites_t *favorites,
+                                    const char *url, bool starred);
 
 /* Add/update by URL. Returns false for invalid data or a full list. */
 bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,

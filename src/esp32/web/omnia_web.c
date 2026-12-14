@@ -924,7 +924,8 @@ static bool radio_favorites_equal(const omnia_radio_favorites_t *a,
     if (!a || !b || a->count != b->count) return false;
     for (size_t i = 0U; i < a->count; ++i) {
         if (strcmp(a->items[i].name, b->items[i].name) != 0 ||
-            strcmp(a->items[i].url, b->items[i].url) != 0) return false;
+            strcmp(a->items[i].url, b->items[i].url) != 0 ||
+            a->items[i].starred != b->items[i].starred) return false;
     }
     return true;
 }
@@ -946,7 +947,8 @@ static esp_err_t radio_favorites_send_json(httpd_req_t *req,
             httpd_resp_sendstr_chunk(req, s_radio_favorite_name_json) != ESP_OK ||
             httpd_resp_sendstr_chunk(req, "\",\"url\":\"") != ESP_OK ||
             httpd_resp_sendstr_chunk(req, s_radio_favorite_url_json) != ESP_OK ||
-            httpd_resp_sendstr_chunk(req, "\"}") != ESP_OK) return ESP_FAIL;
+            httpd_resp_sendstr_chunk(req, item->starred ? "\",\"starred\":true}" :
+                                      "\",\"starred\":false}") != ESP_OK) return ESP_FAIL;
     }
     if (httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
     return httpd_resp_send_chunk(req, NULL, 0U);
@@ -1013,6 +1015,9 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
                                           request.name, request.url)) {
             return send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}");
         }
+    } else if (strcmp(request.action, "star") == 0) {
+        if (!omnia_radio_favorites_set_star(&s_radio_favorites_work, request.url, request.starred))
+            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
     } else if (strcmp(request.action, "remove") == 0) {
         if (!omnia_radio_favorites_remove(&s_radio_favorites_work, request.url))
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");

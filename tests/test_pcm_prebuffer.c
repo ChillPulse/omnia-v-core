@@ -1,68 +1,45 @@
 #include "omnia_pcm_prebuffer.h"
-
 #include <assert.h>
-#include <stdint.h>
 #include <stdio.h>
 
-static void test_initial_and_adaptive_threshold(void)
+static void test_dual_slope(uint32_t rate)
 {
     omnia_pcm_prebuffer_t gate;
-    omnia_pcm_prebuffer_init(&gate, 48000U);
-    assert(gate.buffering);
-    assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MIN_MS);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 72000U);
-    assert(!omnia_pcm_prebuffer_try_start(&gate, 71999U));
-    assert(gate.buffering);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 72000U));
-    assert(!gate.buffering);
-
+    omnia_pcm_prebuffer_init(&gate, rate);
+    const size_t quick = rate * 600U / 1000U;
+    const size_t recovery = rate * 2750U / 1000U;
+    assert(gate.buffering && gate.target_ms == 600U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == quick);
+    assert(!omnia_pcm_prebuffer_try_start(&gate, quick - 1U));
+    assert(omnia_pcm_prebuffer_try_start(&gate, quick));
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.buffering);
+    assert(gate.buffering && gate.underruns == 1U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == recovery);
+    assert(recovery * 8U <= 2560U * 1024U);
+    omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.underruns == 1U);
-    assert(gate.target_ms == 6000U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 288000U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) * 8U <= 2560U * 1024U);
-    assert((48000U * 8U) * 8U > 2560U * 1024U);
-    /* Repeated empty feeder iterations during rebuffering do not escalate it. */
+    assert(!omnia_pcm_prebuffer_try_start(&gate, recovery - 1U));
+    assert(omnia_pcm_prebuffer_try_start(&gate, recovery));
+    for (unsigned minute = 0; minute < 20U; ++minute)
+        omnia_pcm_prebuffer_note_success(&gate, rate * 60U);
+    assert(gate.target_ms == 2500U);
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MAX_MS);
-    assert(!omnia_pcm_prebuffer_try_start(&gate, 287999U));
-    assert(omnia_pcm_prebuffer_try_start(&gate, 288000U));
-
-    omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MAX_MS);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 288000U);
-}
-
-static void test_stability_decay_and_rate_change(void)
-{
-    omnia_pcm_prebuffer_t gate;
-    omnia_pcm_prebuffer_init(&gate, 44100U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 66150U);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 66150U));
-    omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.target_ms == 6000U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 264600U);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 264600U));
-
-    omnia_pcm_prebuffer_note_success(&gate, 44100U * 60U);
-    assert(gate.target_ms == 5750U);
-    for (unsigned minute = 0U; minute < 17U; ++minute) {
-        omnia_pcm_prebuffer_note_success(&gate, 44100U * 60U);
-    }
-    assert(gate.target_ms == OMNIA_PCM_PREBUFFER_MIN_MS);
-
-    omnia_pcm_prebuffer_set_rate(&gate, 48000U);
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == 72000U);
+    assert(gate.target_ms == 2750U);
+    /* A new station must not inherit an old station's recovery latency. */
     omnia_pcm_prebuffer_reset(&gate);
-    assert(gate.buffering);
-    assert(omnia_pcm_prebuffer_try_start(&gate, 72000U));
+    assert(gate.target_ms == 600U && gate.buffering);
+    assert(omnia_pcm_prebuffer_try_start(&gate, quick));
+    omnia_pcm_prebuffer_set_rate(&gate, rate == 44100U ? 48000U : 44100U);
+    omnia_pcm_prebuffer_reset(&gate);
+    assert(gate.target_ms == 600U && gate.stable_frames == 0U);
 }
-
 int main(void)
 {
-    test_initial_and_adaptive_threshold();
-    test_stability_decay_and_rate_change();
-    puts("[OK] PCM prebuffer start, underrun adaptation, and stability decay");
-    return 0;
+    test_dual_slope(44100U);
+    test_dual_slope(48000U);
+    omnia_pcm_prebuffer_t gate;
+    omnia_pcm_prebuffer_init(&gate, 0U);
+    assert(gate.sample_rate_hz == 48000U);
+    assert(!omnia_pcm_prebuffer_try_start(NULL, 0U));
+    puts("[OK] Dual-slope PCM: 600 ms start, 2750 ms underrun, 2500 ms stable recovery");
 }
