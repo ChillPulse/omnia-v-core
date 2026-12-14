@@ -155,6 +155,17 @@ bool omnia_audio_pcm_is_buffering(void)
     return buffering;
 }
 
+/* Диагностика для buffering-watchdog радио (аудит §7.1): сколько стерео-кадров
+ * реально лежит в PCM-кольце. Read-only, без влияния на производителей. */
+size_t omnia_audio_pcm_filled_frames(void)
+{
+    if (!g_ring_lock || !g_pools) return 0U;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    const size_t filled = g_pools->pcm_filled;
+    xSemaphoreGive(g_ring_lock);
+    return filled;
+}
+
 static void core1_i2s_feeder_task(void *arg)
 {
     (void)arg;

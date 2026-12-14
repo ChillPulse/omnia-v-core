@@ -6,6 +6,7 @@
 #include "esp_err.h"
 #include "omnia_esp32.h"
 #include "omnia_radio_parser.h"
+#include "omnia_station_id.h"
 
 typedef enum {
     OMNIA_RADIO_STOPPED = 0,
@@ -21,7 +22,14 @@ typedef struct {
     char station[OMNIA_RADIO_STATION_CAP];
     char title[OMNIA_RADIO_TITLE_CAP];
     char error[OMNIA_RADIO_STATION_CAP];
+    /* Рабочий/исходный URL потока: queue_command() сохраняет ЗАПРОШЕННЫЙ
+     * адрес, редиректы меняют только рабочий s_worker.url и сюда не пишутся. */
     char url[OMNIA_RADIO_URL_CAP];
+    /* Идентичность станции для подсветки строки (аудит §7.2): исходный
+     * запрошенный URL и стабильный station_id (FNV-1a 64 от него). Оба
+     * поля НИКОГДА не перезаписываются адресом HTTP-редиректа. */
+    char requested_url[OMNIA_RADIO_URL_CAP];
+    char station_id[OMNIA_STATION_ID_CAP];
     char codec[8];
     char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
     uint16_t bitrate_kbps;
@@ -33,6 +41,15 @@ esp_err_t omnia_radio_play(const char *url, const char *station);
 esp_err_t omnia_radio_set_paused(bool paused);
 void omnia_radio_stop(void);
 void omnia_radio_get_status(omnia_radio_status_t *out);
+/* Идентичность текущей/последней станции для /api/state: исходный URL
+ * (обрезается до cap) и station_id (OMNIA_STATION_ID_CAP). */
+void omnia_radio_get_identity(char *requested_url, size_t url_cap,
+                              char *station_id, size_t id_cap);
+/* Единый контроллер Fs (аудит §5.3): ручной SET_FS из веба синхронизирует
+ * локальную частоту радио, чтобы декодер увидел рассинхрон и прошёл полную
+ * транзакцию MUTE → drain/reset → SET_FS → UNMUTE, а не тихо играл 44.1k
+ * данными на 48k-потреблении. */
+void omnia_radio_sync_fs(uint32_t hz);
 esp_err_t omnia_radio_save_custom(const char *url, const char *station);
 void omnia_radio_get_custom(char *url, size_t url_cap, char *station, size_t station_cap);
 

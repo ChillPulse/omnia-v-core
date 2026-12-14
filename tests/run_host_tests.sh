@@ -166,6 +166,16 @@ for test in pcm_ring mp3_stream; do
   /tmp/omnia-test-${test}-san
 done
 
+echo "== Host: station_id (FNV-1a 64, общие векторы с UI-зеркалом) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_station_id.c -o /tmp/omnia-test-station-id
+/tmp/omnia-test-station-id
+
+echo "== Host: decoder plugin ABI v1 (подготовка AAC/FLAC) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_decoder_abi.c -o /tmp/omnia-test-decoder-abi
+/tmp/omnia-test-decoder-abi
+
 echo "== Host: minimp3 frame scratch stays off the radio task stack =="
 gcc -O2 -Wall -Wextra -Werror -fstack-usage -c tests/test_radio_decoder_stack.c \
   -o /tmp/omnia-radio-decoder-stack.o

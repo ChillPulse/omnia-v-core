@@ -326,7 +326,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('esp_http_client', cmake)
         self.assertIn('https://all.api.radio-browser.info/json/stations/search', ui)
         self.assertIn('&limit=250&hidebroken=true', ui)
-        self.assertIn('Radio Paradise · MP3 320k', ui)
+        # Тестовые пресеты убраны с главного экрана (приёмка Stage 1, Б4):
+        # на первом экране остаются вкладки [ Поиск эфира ] / [ Плейлист ].
+        self.assertNotIn('Radio Paradise', ui)
+        self.assertNotIn('RADIO_PRESETS', ui)
+        self.assertNotIn('radioRenderPresets', ui)
+        self.assertNotIn('id="radioPresets"', ui)
+        self.assertNotIn('Станции и треки', ui)
         favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
         favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
@@ -352,7 +358,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('radioControl("pause")', ui)
         self.assertIn('radioControl("resume")', ui)
         self.assertIn('radioControl("stop")', ui)
-        self.assertGreaterEqual(ui.count('url:"https://'), 6)
+        # Инлайн-станций с url:"https://…" в JS не осталось (пресеты убраны):
+        # каталог приходит только из Radio Browser/плейлиста.
+        self.assertEqual(ui.count('url:"https://'), 0)
 
     def test_radio_pipeline_decouples_http_decode_and_rebuffers_after_underrun(self):
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
@@ -371,8 +379,11 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('compressed_ring_write', audio_path)
         self.assertNotIn('mp3dec_decode_frame', event)
         self.assertNotIn('decode_available', event)
-        self.assertIn('xTaskCreate(radio_decoder_task', radio)
-        self.assertIn('xTaskCreate(radio_task', radio)
+        # Изоляция ядер (аудит §3.2, P1): decode → Core 1, TLS/сеть → Core 0.
+        self.assertIn('xTaskCreatePinnedToCore(radio_decoder_task', radio)
+        self.assertIn('xTaskCreatePinnedToCore(radio_task', radio)
+        self.assertIn('&s_decoder_task, 1)', radio)
+        self.assertIn('NULL, 0) != pdPASS', radio)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', radio)
         self.assertIn('pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES', radio)
         self.assertIn('pools->pcm_size < OMNIA_PCM_RING_BYTES', radio)
@@ -438,7 +449,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('OMNIA_RADIO_URL_CAP            1024U', parser_h)
         self.assertIn('char url[OMNIA_RADIO_URL_CAP], station[OMNIA_RADIO_STATION_CAP]', web)
         self.assertIn('s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP]', web)
-        self.assertIn('char body[6144]', web)
+        # Два экранированных URL (§7.2) не влезали в 6144.
+        self.assertIn('char body[8192]', web)
         self.assertRegex(platformio,
                          r'(?m)^monitor_filters\s*=\s*default,\s*esp32_exception_decoder\s*$')
 
@@ -749,6 +761,177 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('return ESP_ERR_NOT_SUPPORTED;', body)
         self.assertNotIn('OMNIA_CMD_UNMUTE', body)
         self.assertNotIn('OMNIA_CMD_SET_FS', body)
+
+    # ── Stage 1: инженерный фундамент тракта (P1/P3/P5) и эргономика ──
+
+    def test_fs_controller_forbids_manual_fs_during_radio_stream(self):
+        """Аудит §5.3/P1: единый контроллер Fs: ручной SET_FS во время эфира
+        отклоняется 409, успешный переход синхронизирует частоту радио,
+        полная транзакция MUTE→drain/reset→SET_FS→UNMUTE — в set_audio_rate."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        h_fs = web[web.index('static esp_err_t h_fs('):web.index('static esp_err_t h_source(')]
+        self.assertIn('check_csrf', h_fs)
+        self.assertIn('omnia_radio_get_status', h_fs)
+        for state in ('OMNIA_RADIO_CONNECTING', 'OMNIA_RADIO_BUFFERING',
+                      'OMNIA_RADIO_PLAYING', 'OMNIA_RADIO_PAUSED'):
+            self.assertIn(state, h_fs)
+        self.assertIn('RADIO_STREAMING', h_fs)
+        self.assertIn('send_json(req, 409', h_fs)
+        self.assertIn('omnia_radio_sync_fs(f.sample_rate_hz)', h_fs)
+        self.assertIn('omnia_at32_send_cmd_sync(OMNIA_CMD_SET_FS', h_fs)
+        # post_cmd больше не шлёт SET_FS: нужна синхронизация локальной частоты.
+        self.assertNotIn('post_cmd(req, OMNIA_CMD_SET_FS', web)
+        # Единственный контроллер транзакции — set_audio_rate() декодера.
+        self.assertIn('MUTE → drain/reset → SET_FS → UNMUTE', web)
+        self.assertIn('void omnia_radio_sync_fs(uint32_t hz)', radio)
+        # UI запрещает Fs-кнопки во время эфира (команда заведомо получит 409).
+        self.assertIn('b.disabled = !on || radioLive;', ui)
+        self.assertIn('Смена Fs недоступна во время эфира', ui)
+
+    def test_radio_autoheal_stall_budget_and_health_reset(self):
+        """Аудит §3.6/P1: короткий таймаут read(200 мс) не фатален; >8 с без
+        входных данных — обрыв сессии; 10 с здоровья обнуляют autoheal (24/7)."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        run = radio[radio.index('static void run_station('):
+                    radio.index('static void radio_task(')]
+        self.assertIn('RADIO_HTTP_STALL_TIMEOUT_US', radio)
+        self.assertIn('(8LL * 1000000LL)', radio)
+        self.assertIn('RADIO_AUTO_HEAL_HEALTHY_RESET_US', radio)
+        self.assertIn('(10LL * 1000000LL)', radio)
+        self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
+        self.assertIn('note_playback_health', run)
+        self.assertIn('playback_healthy', radio)
+        self.assertIn('compressed_ring_used', radio)
+        # EAGAIN — продолжение чтения, а не break: первый виток ветки
+        # таймаута завершается continue до проверки стоппа.
+        read_loop = run[run.index('esp_http_client_read('):
+                        run.index('esp_http_client_cleanup(client)')]
+        self.assertIn('if (n == -ESP_ERR_HTTP_EAGAIN)', read_loop)
+        self.assertLess(read_loop.index('if (n == -ESP_ERR_HTTP_EAGAIN)'),
+                        read_loop.index('note_playback_health(&healthy_since_us'))
+        self.assertIn('RADIO_HTTP_STALL_TIMEOUT_US', read_loop)
+        self.assertIn('нет входных данных дольше 8 с', run)
+        # n == 0 — реальный FIN сервера, отдельный путь от таймаута.
+        self.assertIn('n == 0: реальное закрытие сокета сервером (FIN)', run)
+
+    def test_radio_buffering_watchdog_and_id3v2_any_size_skip(self):
+        """Аудит §7.1/P1: 6 с BUFFERING без прогресса после MP3 lock →
+        диагностика этапов + понятный ERROR; ID3v2 любого размера пропускается."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        policy = (ROOT / 'src/esp32/web/omnia_mp3_stream.h').read_text()
+        decoder = radio[radio.index('static void radio_decoder_task('):
+                        radio.index('static bool audio_bytes(')]
+        self.assertIn('RADIO_BUFFERING_WATCHDOG_US', radio)
+        self.assertIn('(6LL * 1000000LL)', radio)
+        self.assertIn('buffering_stuck', decoder)
+        self.assertIn('BUFFERING watchdog (6 с)', decoder)
+        self.assertIn('omnia_audio_pcm_filled_frames', decoder)
+        self.assertIn('compressed_ring_used', decoder)
+        self.assertIn('fail_stream(generation, "Буферизация зависла', decoder)
+        # Пропуск тега не расходует лимит «MP3 lock» и сбрасывается на EOF.
+        self.assertIn('id3_skip_remaining', decoder)
+        self.assertIn('first_audio_us = 0;   /* пропуск тега', decoder)
+        self.assertIn('id3_skip_remaining = 0U;  /* тег оборван на EOF', decoder)
+        self.assertIn('omnia_mp3_id3v2_size', decoder)
+        self.assertIn('RADIO_ID3V2_HEADER_BYTES', policy)
+        self.assertIn('RADIO_ID3V2_MAX_BYTES', policy)
+        # Хостовые проверки ABI и ID3v2 подключены к единому входу тестов.
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+        self.assertIn('tests/test_decoder_abi.c', run_sh)
+        self.assertIn('tests/test_station_id.c', run_sh)
+        mp3_test = (ROOT / 'tests/test_mp3_stream.c').read_text()
+        self.assertIn('check_id3v2', mp3_test)
+
+    def test_decoder_plugin_abi_is_clean_and_host_tested(self):
+        """Аудит §4.2–4.3/P3: чистый интерфейс декодера под AAC/FLAC —
+        probe/decode_chunk/reset/get_info, нативный int32 PCM, коды
+        NEED_INPUT/NEED_OUTPUT/FORMAT_CHANGED/EOF/ERROR, без esp-зависимостей."""
+        dec_h = (ROOT / 'src/esp32/web/omnia_decoder.h').read_text()
+        for token in ('OMNIA_DECODER_ABI_VERSION', 'omnia_decoder_ops_t',
+                      'probe', 'decode_chunk', 'reset', 'get_info',
+                      'OMNIA_DECODER_NEED_INPUT', 'OMNIA_DECODER_NEED_OUTPUT',
+                      'OMNIA_DECODER_FORMAT_CHANGED', 'OMNIA_DECODER_EOF',
+                      'OMNIA_DECODER_ERROR', 'OMNIA_DECODER_PCM_S32_24',
+                      'int32_t', 'consumed', 'produced'):
+            self.assertIn(token, dec_h)
+        for esp_dep in ('esp_err.h', 'freertos', 'esp_timer', 'driver/'):
+            self.assertNotIn(esp_dep, dec_h)
+        abi_test = (ROOT / 'tests/test_decoder_abi.c').read_text()
+        self.assertIn('OMNIA_DECODER_ABI_VERSION', abi_test)
+        self.assertIn('OMNIA_DECODER_FORMAT_CHANGED', abi_test)
+        self.assertIn('OMNIA_DECODER_NEED_OUTPUT', abi_test)
+
+    def test_station_identity_survives_http_redirect(self):
+        """Аудит §7.2/P5: requested_url + station_id (FNV-1a 64 от исходного
+        URL) несутся в /api/radio и /api/state; UI подсвечивает строку по
+        station_id даже после redirect; лёгкий срез жеста громкости не тянет
+        radio-поля."""
+        radio_h = (ROOT / 'src/esp32/web/omnia_radio.h').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        station_id_h = (ROOT / 'src/esp32/web/omnia_station_id.h').read_text()
+        cq = chr(92) + '"'   # литерал \" внутри C-формат-строки
+
+        self.assertIn('char requested_url[OMNIA_RADIO_URL_CAP];', radio_h)
+        self.assertIn('char station_id[OMNIA_STATION_ID_CAP];', radio_h)
+        self.assertIn('omnia_station_id_from_url(s_submit_command.url, station_id)', radio)
+        self.assertIn('copy_text(s_state.requested_url', radio)
+        self.assertIn('void omnia_radio_get_identity', radio)
+        self.assertIn('0xcbf29ce484222325', station_id_h)
+        # /api/radio и свежая ветка /api/state несут идентичность станции.
+        radio_get = web[web.index('static esp_err_t h_radio_get('):
+                        web.index('static bool radio_favorites_equal(')]
+        self.assertIn('requested_url\\":\\"%s\\",\\"station_id\\":\\"%s', radio_get)
+        self.assertIn('station_id', radio_get)
+        self.assertIn('omnia_radio_get_identity(radio_requested_raw', web)
+        self.assertIn('radio\\":{\\"station_id\\":\\"%s\\",\\"url\\":\\"%s', web)
+        # Лёгкий срез (жест громкости) radio-поля не собирает.
+        light = web[web.index('static esp_err_t h_state_light'):
+                    web.index('static esp_err_t h_state(')]
+        self.assertNotIn('station_id', light)
+        # UI: зеркало FNV-1a и матч строки по station_id/URL.
+        self.assertIn('function stationIdFor(url){', ui)
+        self.assertIn('row.dataset.stationId = stationIdFor(url);', ui)
+        self.assertIn('row.dataset.stationId === sid', ui)
+        self.assertIn('data.requested_url || data.url', ui)
+
+    def test_main_screen_source_strip_smart_mute_and_compact_add(self):
+        """Приёмка Stage 1 (Б1–Б3): полоса 4 входов сверху, красный MUTE —
+        только пользовательский, компактная строка громкости, +/✓ справа от
+        названия трека, тестовые блоки с главного экрана убраны (Б4)."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+
+        # Б1: полоса источников — первый элемент экрана, 4 колонки.
+        self.assertLess(player.index('id="srcBtns"'), player.index('id="pTrack"'))
+        self.assertIn('.src-strip .btns{grid-template-columns:repeat(4,1fr)}', ui)
+        # Б4: мусорных тестовых блоков на главном больше нет.
+        for gone in ('id="stations"', 'id="stSrc"', 'id="stFs"', 'id="stBp"',
+                     'Аудиовход ESP32-S3 (I2S)', 'Bit-perfect</b>'):
+            self.assertNotIn(gone, player)
+
+        # Б2: smart MUTE — флаг пользовательского намерения.
+        self.assertIn('let userMute = false;', ui)
+        self.assertIn('userMute = !current;', ui)
+        self.assertIn('const redMute = userMute && effectiveMuted;', ui)
+        self.assertIn('if (!state.muted && !audioPendingCount) userMute = false;', ui)
+        self.assertIn('$("muteBtn").classList.toggle("sel", redMute);', ui)
+        # Компактная одна строка: [dB][бегунок][MUTE], без подписей −96/0.
+        self.assertIn('class="row vol-row"', player)
+        self.assertNotIn('−96 dB', player)
+
+        # Б3: +/✓ в одной строке с названием трека.
+        self.assertIn('class="track-row"', player)
+        track_row = player[player.index('class="track-row"'):
+                           player.index('class="artist"')]
+        self.assertLess(track_row.index('id="pTrack"'),
+                        track_row.index('id="radioNowAdd"'))
+        # Контракт центральной кнопки не тронут.
+        self.assertIn('const showPlay = radioLive ? radioPaused : true;', ui)
 
     def test_original_spec_snapshot_and_nfs_target_retained(self):
         original = (ROOT / 'docs/reference/ORIGINAL_MASTER_6aa2707.md').read_bytes()
@@ -1109,10 +1292,11 @@ class ProjectContract(unittest.TestCase):
         """Громкость — сразу под плеером; иконка транспорта меняется по MUTE."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
-        # Порядок важен для телефона: до громкости не надо скроллить.
+        # Порядок важен для телефона: полоса источников — самой первой под шапкой,
+        # до громкости не надо скроллить; MUTE — в той же строке, что бегунок.
+        self.assertLess(player.index('id="srcBtns"'), player.index('id="pPlay"'))
         self.assertLess(player.index('id="pPlay"'), player.index('id="vol"'))
-        self.assertLess(player.index('id="vol"'), player.index('id="srcBtns"'))
-        self.assertLess(player.index('id="muteBtn"'), player.index('id="srcBtns"'))
+        self.assertLess(player.index('id="vol"'), player.index('id="muteBtn"'))
         # Обе иконки в разметке, переключение — классом, а не генерацией SVG.
         self.assertIn('class="i-pause"', player)
         self.assertIn('class="i-play"', player)
@@ -1196,17 +1380,27 @@ class ProjectContract(unittest.TestCase):
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
         self.assertNotIn('Тон', player)
+        # Все 4 входа одной горизонтальной полосой в самом верху (приёмка Б1).
+        self.assertIn('class="card src-strip"', player)
+        self.assertLess(player.index('id="srcBtns"'), player.index('id="pTrack"'))
         # Заготовки входов объявлены данными, а не разметкой.
         self.assertIn('const SRC = [', ui)
         start = ui.index('const SRC = [')
         srcs = ui[start:ui.index('];', start)]
-        self.assertIn('{id:"esp32", name:"Network",  on:true}', srcs)
+        self.assertIn('{id:"esp32", name:"NETWORK",   on:true}', srcs)
+        # Порядок полосы: NETWORK | USB / SD | USB-DAC | BLUETOOTH.
+        self.assertLess(srcs.index('id:"esp32"'), srcs.index('id:"sd"'))
+        self.assertLess(srcs.index('id:"sd"'), srcs.index('id:"usb"'))
+        self.assertLess(srcs.index('id:"usb"'), srcs.index('id:"bt"'))
         # «Стример» как название входа больше не используется (как у Hi-Fi плееров).
         self.assertNotIn('"Стример"', (ROOT / 'src/esp32/web/omnia_ui.html').read_text())
-        for stub, label in (('usb', 'USB-DAC'), ('sd', 'MicroSD'), ('bt', 'Bluetooth')):
+        for stub, label in (('sd', 'USB / SD'), ('usb', 'USB-DAC'), ('bt', 'BLUETOOTH')):
             self.assertIn(f'{{id:"{stub}"', srcs)
             self.assertIn(f'name:"{label}"', srcs)
         self.assertNotIn('id:"tone"', srcs)
+        # Отдельной карточки «Источник» внизу больше нет — она переехала наверх.
+        self.assertNotIn('<div class="lbl">Источник</div>', player[player.index('id="pTrack"'):])
+        self.assertIn('id="srcNote"', player)
         # Отключённая заготовка не отправляет команду и помечена классом stub.
         self.assertIn('b.classList.add("stub");', ui)
         self.assertIn('"#srcBtns button:not(.stub), button[data-fs], #muteBtn, #toneBtn, #at32ToneBtn"', ui)
@@ -1441,10 +1635,11 @@ class ProjectContract(unittest.TestCase):
         for heavy in ('uxTaskGetSystemState', 'vTaskGetRunTimeStats',
                       'heap_caps_print_heap_info', 'esp_get_free_heap_size'):
             self.assertNotIn(heavy, web)
-        # Буфер состояния обязан вмещать JSON с sys-полями (иначе 409 на /api/state).
-        self.assertIn('char buf[1280];', web)
+        # Буфер состояния обязан вмещать JSON с sys-полями и radio-идентичностью
+        # (§7.2) — иначе обрезка на /api/state и в WS-пуше.
+        self.assertIn('char buf[2048];', web)
         ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
-        self.assertIn('#define OMNIA_WS_TX_MAX          1280U', ws)
+        self.assertIn('#define OMNIA_WS_TX_MAX          2048U', ws)
         # esp_driver_tsens подключается только если он есть в дереве IDF:
         # в IDF 5.3 это отдельный компонент, в старой ветке PlatformIO — часть driver.
         cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
