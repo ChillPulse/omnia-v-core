@@ -14,7 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile & Run Full Host Test Matrix (single source, tests/run_host_tests.sh)
-        run: bash tests/run_host_tests.sh
+        run: |
+          set -o pipefail
+          bash tests/run_host_tests.sh 2>&1 | tee /tmp/host_tests.log || {
+            echo "::error::tests/run_host_tests.sh failed — tail of output:"
+            tail -n 60 /tmp/host_tests.log | sed 's/^/::error::/'
+            exit 1
+          }
 
   static-analysis:
     name: Static Analysis (gcc -fanalyzer)
