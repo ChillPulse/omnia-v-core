@@ -82,7 +82,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
      * источник used/free для записи и чтения (живой тест дефекта «счётчик
      * кольца переполняется»: разбор wrap-around обязан быть одним куском). */
     const size_t got = omnia_pcm_ring_read(g_pools->pcm_ring, g_pools->pcm_size,
-                                           g_pools->pcm_rd, g_pools->pcm_filled,
+                                           &g_pools->pcm_rd, &g_pools->pcm_filled,
                                            dst_lr, to_read);
     xSemaphoreGive(g_ring_lock);
     return got;
