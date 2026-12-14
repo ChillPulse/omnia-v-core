@@ -39,6 +39,19 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
     esp32/web/omnia_radio.c
+    # Stage-2 (§5.1a): push-ABI плагины FLAC/AAC + их вендоры.
+    esp32/web/omnia_flac_decoder.cpp
+    esp32/web/omnia_aac_decoder.cpp
+    esp32/third_party/faad2/neaacdec.cpp
+    esp32/third_party/micro_flac/flac_decoder.cpp
+    esp32/third_party/micro_flac/frame_header.cpp
+    esp32/third_party/micro_flac/decorrelation.cpp
+    esp32/third_party/micro_flac/lpc.cpp
+    esp32/third_party/micro_flac/pcm_packing.cpp
+    esp32/third_party/micro_flac/crc.cpp
+    esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp
+    esp32/third_party/micro_flac/xtensa/lpc_32_xtensa.S
+    esp32/third_party/micro_flac/xtensa/lpc_64_xtensa.S
 )
 
 # Публичные заголовки компонента

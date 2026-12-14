@@ -1,0 +1,29 @@
+/*
+ * omnia_decoder_plugins.h — доступ к статическим ops-таблицам
+ * FLAC/AAC-плагинов (Stage-2, §5.1a).
+ *
+ * Плагины лежат рядом с контроллером (src/esp32/web/), но собраны как
+ * C++ (vendored micro_flac / libfaad2). Контроллер (C) получает указатели
+ * через extern "C"-доступники: один плагин на сессию, состояние живёт
+ * в плагине до reset()/смены поколения.
+ */
+#ifndef OMNIA_DECODER_PLUGINS_H
+#define OMNIA_DECODER_PLUGINS_H
+
+#include "omnia_decoder.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* FLAC: native fLaC и Ogg-FLAC, 16/24 бит (micro_flac, Apache-2.0). */
+const omnia_decoder_ops_t *omnia_flac_ops(void);
+
+/* AAC / HE-AAC ADTS (libfaad2, GPLv2): 16 бит, SBR/PS-частота из кадра. */
+const omnia_decoder_ops_t *omnia_aac_ops(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OMNIA_DECODER_PLUGINS_H */

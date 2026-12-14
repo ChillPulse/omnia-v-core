@@ -21,6 +21,9 @@
 #include "omnia_byte_ring.h"
 #include "omnia_mp3_stream.h"
 #include "omnia_radio_parser.h"
+#include "omnia_decoder_plugins.h"   /* Stage-2: FLAC/AAC ops */
+#include "omnia_resample.h"          /* Stage-2: выход44,1/48 из любой Fs */
+#include "omnia_start_watchdog.h"    /* Stage-2: кап10 с / окно 6 с */
 /* The decoder task is the exclusive minimp3 owner. Its large frame scratch is
  * static PSRAM BSS rather than a 17 KiB internal task-stack allocation. */
 #define MINIMP3_STATIC_SCRATCH
@@ -38,7 +41,11 @@ static const char *TAG = "omnia_radio";
 #define RADIO_HTTP_READ_TIMEOUT_MS     200U
 #define RADIO_HTTP_BUFFER_BYTES        16384
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
-#define RADIO_MP3_LOCK_TIMEOUT_US     10000000LL
+/* Stage-2 (§5.4): жёсткий потолок старта и окно прогресса живут в
+ * omnia_start_watchdog.h (OMNIA_START_TIMEOUT_US / OMNIA_STALL_WINDOW_US). */
+/* Верхняя граница produced плагина за один вызов: до размера блока FLAC
+ * (STREAMINFO max_block_size проверяется в плагине) и кадра HE-AAC (2048). */
+#define RADIO_PLUGIN_MAX_FRAMES      16384U
 #define RADIO_NETWORK_TASK_STACK_BYTES 24576U
 #define RADIO_DECODER_TASK_STACK_BYTES 16384U
 #define RADIO_MAX_REDIRECT_HOPS        6U
@@ -116,6 +123,26 @@ EXT_RAM_BSS_ATTR static int32_t s_pcm_block_storage[RADIO_PCM_SAMPLES_PER_FRAME 
 static int32_t *s_pcm_block = s_pcm_block_storage;
 EXT_RAM_BSS_ATTR static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
 static mp3dec_t s_mp3;
+
+/* ---- Stage-2 (§5.1a/§5.4): сессия плагинного кодека и стартовый watchdog ---- */
+typedef enum {
+    SESSION_UNKNOWN = 0,  /* сигнатура ещё не увидена */
+    SESSION_MP3,          /* minimp3-путь (без изменений) */
+    SESSION_FLAC,          /* плагин micro_flac */
+    SESSION_AAC            /* плагин libfaad2 */
+} session_codec_t;
+static session_codec_t s_session_codec;
+static const omnia_decoder_ops_t *s_plugin_ops;
+static omnia_decoder_format_t s_plugin_format;
+/* Стартовый watchdog живёт между HTTP-поколениями (overall-потолок 10 с
+ * переживает быстрые переподключения); полный init — в omnia_radio_play(). */
+static omnia_start_wd_t s_start_wd;
+/* Выход плагинов и выход ресамплера — статика в PSRAM (см. sdkconfig:
+ * CONFIG_SPIRAM_USE_MALLOC выделяет BSS в PSRAM при нехватке внутренней). */
+EXT_RAM_BSS_ATTR static int32_t s_plugin_out[RADIO_PLUGIN_MAX_FRAMES * 2U];
+EXT_RAM_BSS_ATTR static int32_t s_resample_out[RADIO_PLUGIN_MAX_FRAMES * 2U];
+static omnia_resample_t s_resample;
+static uint32_t s_resample_in_hz;
 EXT_RAM_BSS_ATTR static radio_worker_buffers_t s_worker;
 EXT_RAM_BSS_ATTR static omnia_radio_parser_t s_parser;
 /* Non-DMA workspaces live in external BSS; I2S keeps its feeder block internal. */
@@ -474,15 +501,18 @@ static bool content_type_is_unsupported(const char *content_type)
 {
     if (!content_type || !*content_type) return false;
     if (text_starts_ci(content_type, "audio/")) {
+        /* Stage-2 (§5.1a): MP3 + AAC/HE-AAC + FLAC проходят; остальное
+         * (opus, webm, прочее audio-*) отсекается до чтения тела. */
         return !text_contains_ci(content_type, "mpeg") &&
                !text_contains_ci(content_type, "mp3") &&
-               !text_contains_ci(content_type, "mpg");
+               !text_contains_ci(content_type, "mpg") &&
+               !text_contains_ci(content_type, "flac") &&
+               !text_contains_ci(content_type, "aac");
     }
     if (text_contains_ci(content_type, "video/") ||
-        text_contains_ci(content_type, "application/ogg") ||
-        text_contains_ci(content_type, "application/aac") ||
-        text_contains_ci(content_type, "application/flac") ||
         text_contains_ci(content_type, "application/opus")) return true;
+    /* application/ogg (Ogg-FLAC), application/aac, application/flac —
+     * контейнер подтверждает байтовая детекция в задаче декодера. */
     return false;
 }
 
@@ -531,57 +561,157 @@ static esp_err_t set_audio_rate(uint32_t hz)
 /* Диагностика buffering-watchdog (определена ниже, перед autoheal_wait). */
 static size_t compressed_ring_used(void);
 
+static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
+                          uint32_t generation, bool *pcm_stream_ready);
+
+/* MP3-путь (int16-адаптер minimp3) сводится к общему write_pcm_s32:
+ * нативная частота уходит ресамплеру, состояние кодека — в update_mp3_format. */
 static void write_decoded_pcm(const int16_t *pcm, int samples, int channels,
                               uint32_t hz, uint32_t bitrate_kbps,
                               uint32_t generation, bool *pcm_stream_ready)
 {
     if (!pcm || !s_pcm_block || !pcm_stream_ready || samples <= 0 || samples > 1152 ||
         (channels != 1 && channels != 2) || !stream_active(generation)) return;
-    if (hz != 44100U && hz != 48000U) {
-        fail_stream(generation, "Неподдерживаемая частота MP3: нужны 44,1/48 кГц");
-        return;
-    }
-    if (!*pcm_stream_ready || hz != s_fs_hz) {
-        const esp_err_t rate_err = set_audio_rate(hz);
-        if (rate_err != ESP_OK) {
-            fail_stream(generation, "AT32 не принял частоту MP3");
-            return;
-        }
-        if (!stream_active(generation)) return;
-        if (!*pcm_stream_ready) {
-            /* The first decoded MPEG Layer III frame establishes both format
-             * and AT32 Fs. Only now allow decoded frames into the PCM ring; its
-             * adaptive gate keeps I2S silent until the startup cushion is full. */
-            omnia_audio_pcm_stream_reset(true);
-            *pcm_stream_ready = true;
-            char station[OMNIA_RADIO_STATION_CAP];
-            char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
-            portENTER_CRITICAL(&s_state_mux);
-            copy_text(station, sizeof(station), s_state.station);
-            copy_text(content_type, sizeof(content_type), s_state.content_type);
-            portEXIT_CRITICAL(&s_state_mux);
-            ESP_LOGI(TAG, "MP3 locked: %s, type='%s', %lu kbps, %lu Hz; PCM prebuffer enabled",
-                     station[0] ? station : "Internet Radio",
-                     content_type[0] ? content_type : "unknown",
-                     (unsigned long)bitrate_kbps, (unsigned long)hz);
-        }
-    }
-    update_mp3_format(bitrate_kbps, hz);
-    if (s_paused || !stream_active(generation)) return;
     for (int i = 0; i < samples; ++i) {
         const int16_t l = pcm[i * channels];
         const int16_t r = (channels == 1) ? l : pcm[i * channels + 1];
         s_pcm_block[i * 2] = (int32_t)l * 65536;
         s_pcm_block[i * 2 + 1] = (int32_t)r * 65536;
     }
-    int offset = 0;
-    while (offset < samples && !s_paused && stream_active(generation)) {
-        const size_t written = omnia_audio_pcm_write(&s_pcm_block[offset * 2],
-                                                      (size_t)(samples - offset));
-        offset += (int)written;
-        if (offset < samples && stream_active(generation))
-            vTaskDelay(pdMS_TO_TICKS(3));
+    update_mp3_format(bitrate_kbps, hz);
+    write_pcm_s32(s_pcm_block, (size_t)samples, hz, generation, pcm_stream_ready);
+}
+
+/* Единый вход PCM в кольцо (Stage-2 §5.4): ресампл нативной частоты декодера
+ * под I2S 44,1/48 кГц + транзакция set_audio_rate → stream_reset(true).
+ * Вызывается из write_decoded_pcm (MP3) и из плагин-ветки FLAC/AAC (int32). */
+static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
+                          uint32_t generation, bool *pcm_stream_ready)
+{
+    if (!pcm || !pcm_stream_ready || frames == 0U || !stream_active(generation)) return;
+    const uint32_t hz = omnia_resample_target(native_hz);
+    if (hz != 44100U && hz != 48000U) {
+        fail_stream(generation, "Неподдерживаемая частота потока: нет цели 44,1/48 кГц");
+        return;
     }
+    if (!*pcm_stream_ready || hz != s_fs_hz) {
+        const esp_err_t rate_err = set_audio_rate(hz);
+        if (rate_err != ESP_OK) {
+            fail_stream(generation, "AT32 не принял частоту потока");
+            return;
+        }
+        if (!stream_active(generation)) return;
+        if (!*pcm_stream_ready) {
+            /* Первый декодированный кадр задаёт формат и Fs AT32; только
+             * теперь PCM пускается в кольцо — адаптивный порог prebuffer
+             * держит I2S молчающим до полной стартовой подушки. */
+            omnia_audio_pcm_stream_reset(true);
+            *pcm_stream_ready = true;
+            char station[OMNIA_RADIO_STATION_CAP];
+            char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
+            char codec[8];
+            portENTER_CRITICAL(&s_state_mux);
+            copy_text(station, sizeof(station), s_state.station);
+            copy_text(content_type, sizeof(content_type), s_state.content_type);
+            copy_text(codec, sizeof(codec), s_state.codec);
+            portEXIT_CRITICAL(&s_state_mux);
+            ESP_LOGI(TAG, "Radio locked: codec=%s station=%s type='%s' native=%lu Hz -> I2S %lu Hz; PCM prebuffer enabled",
+                     codec[0] ? codec : "?",
+                     station[0] ? station : "Internet Radio",
+                     content_type[0] ? content_type : "unknown",
+                     (unsigned long)native_hz, (unsigned long)hz);
+        }
+    }
+    if (s_paused || !stream_active(generation)) return;
+    /* Звук пошёл: гасим фазовые ошибки стартового watchdog'а (§5.4). */
+    if (!s_start_wd.start_completed)
+        omnia_start_wd_started(&s_start_wd);
+
+    if (native_hz == hz) {
+        /* Частоты совпали — ресамплер не нужен, пишем как есть. */
+        size_t offset = 0U;
+        while (offset < frames && !s_paused && stream_active(generation)) {
+            const size_t written = omnia_audio_pcm_write(&pcm[offset * 2U],
+                                                          frames - offset);
+            offset += written;
+            if (offset < frames && stream_active(generation))
+                vTaskDelay(pdMS_TO_TICKS(3));
+        }
+        return;
+    }
+
+    if (s_resample_in_hz != native_hz) {
+        omnia_resample_init(&s_resample, native_hz, hz);
+        s_resample_in_hz = native_hz;
+    }
+    /* Порция входа режется так, чтобы фазовый остаток гарантированно
+     * влезал в s_resample_out (см. контракт omnia_resample_process). */
+    const size_t out_cap = RADIO_PLUGIN_MAX_FRAMES;
+    size_t in_off = 0U;
+    while (in_off < frames && !s_paused && stream_active(generation)) {
+        size_t chunk = frames - in_off;
+        const size_t max_chunk = (out_cap - 2U) * native_hz / hz;
+        if (chunk > max_chunk) chunk = max_chunk;
+        const size_t produced = omnia_resample_process(
+            &s_resample, &pcm[in_off * 2U], chunk, s_resample_out, out_cap);
+        size_t woff = 0U;
+        while (woff < produced && !s_paused && stream_active(generation)) {
+            const size_t written = omnia_audio_pcm_write(&s_resample_out[woff * 2U],
+                                                          produced - woff);
+            woff += written;
+            if (woff < produced && stream_active(generation))
+                vTaskDelay(pdMS_TO_TICKS(3));
+        }
+        in_off += chunk;
+    }
+}
+
+/* Детекция кодека сессии (Stage-2 §5.1a): байтовые сигнатуры главнее
+ * Content-Type — MIME помогает только пока в окне меньше4 байт. Решение
+ * принимается один раз на первом окне сессии. */
+static session_codec_t detect_session_codec(const char *content_type,
+                                            const uint8_t *b, size_t n)
+{
+    if (n >= 4U) {
+        if (b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C')
+            return SESSION_FLAC;
+        if (b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S') {
+            /* Ogg-FLAC: 'fLaC' внутри первых512 байт (BOS-пакет маппинга).
+             * Прочий Ogg (Vorbis/Opus) не распознаётся — поток уйдёт в
+             * стартовый лимит с внятной причиной. */
+            const size_t lim = (n < 512U) ? n : 512U;
+            for (size_t i = 0; i + 4U <= lim; ++i) {
+                if (b[i] == 'f' && b[i + 1] == 'L' && b[i + 2] == 'a' &&
+                    b[i + 3] == 'C')
+                    return SESSION_FLAC;
+            }
+            return SESSION_UNKNOWN;
+        }
+        if (b[0] == 0xFFU && (b[1] & 0xE0U) == 0xE0U) {
+            /* ADTS: sync 11111111 11111xxx + layer == 00 (AAC). Слой
+             * 01/10/11 — MPEG audio (Layer III/II/I) -> minimp3. */
+            if ((b[1] & 0x06U) == 0U) return SESSION_AAC;
+            return SESSION_MP3;
+        }
+        if (b[0] == 'I' && b[1] == 'D' && b[2] == '3' && b[3] == 0x04U + 0x03U) {
+            /* ID3v2: по умолчанию MP3; FLAC/AAC с префиксным тегом —
+             * редкость, откат на MIME (см. ниже). */
+            if (content_type &&
+                (text_contains_ci(content_type, "flac") ||
+                 text_contains_ci(content_type, "aac")))
+                return SESSION_UNKNOWN;
+            return SESSION_MP3;
+        }
+        return SESSION_UNKNOWN;
+    }
+    if (content_type) {
+        if (text_contains_ci(content_type, "flac")) return SESSION_FLAC;
+        if (text_contains_ci(content_type, "aac")) return SESSION_AAC;
+        if (text_contains_ci(content_type, "mpeg") ||
+            text_contains_ci(content_type, "mp3"))
+            return SESSION_MP3;
+    }
+    return SESSION_UNKNOWN;
 }
 
 static void radio_decoder_task(void *arg)
@@ -590,11 +720,15 @@ static void radio_decoder_task(void *arg)
     uint32_t generation = 0U;
     bool pcm_stream_ready = false;
     bool mp3_frame_seen = false;
-    int64_t first_audio_us = 0;
     /* Остаток ID3v2-тега, который ещё надо выплюнуть из кольца (аудит §7.1). */
     uint32_t id3_skip_remaining = 0U;
     /* Дедлайн buffering-watchdog: 0 = не взведён (аудит §7.1). */
     int64_t buffer_fill_deadline_us = 0;
+    /* Stage-2 §5.3/§5.4: пауза пропуска ID3 (не ест потолок 10 с) и база
+     * «без роста» — окно 6 с сбрасывается только от растущих PCM/сжатого. */
+    int64_t id3_pause_from_us = 0;
+    size_t pcm_frames_prev = 0;
+    size_t compressed_prev_used = 0;
     mp3dec_init(&s_mp3);
 
     for (;;) {
@@ -603,9 +737,17 @@ static void radio_decoder_task(void *arg)
             generation = requested_generation;
             pcm_stream_ready = false;
             mp3_frame_seen = false;
-            first_audio_us = 0;
             id3_skip_remaining = 0U;
             buffer_fill_deadline_us = 0;
+            id3_pause_from_us = 0;
+            pcm_frames_prev = 0;
+            compressed_prev_used = 0;
+            s_resample_in_hz = 0U;
+            s_plugin_ops = NULL;
+            s_session_codec = SESSION_UNKNOWN;
+            memset(&s_plugin_format, 0, sizeof(s_plugin_format));
+            /* Быстрое переподключение (Auto-Heal) не сбрасывает общий кап10 с. */
+            omnia_start_wd_restart_after_success(&s_start_wd);
             mp3dec_init(&s_mp3);
             /* Queue submission disabled PCM writes. We are now the sole decoder
              * and have left any old write loop, so this epoch is safe to flush. */
@@ -622,17 +764,47 @@ static void radio_decoder_task(void *arg)
         const size_t available = compressed_ring_peek(
             s_decode_window, sizeof(s_decode_window), generation, &eof);
         if (current_stream_generation() != generation) continue;
-        /* Пропуск ID3v2 не считается ожиданием кодека: пока идёт тег, лимит
-         * «MP3 lock» не взводится (см. сброс first_audio_us ниже). */
-        if (available > 0U && first_audio_us == 0 && id3_skip_remaining == 0U)
-            first_audio_us = esp_timer_get_time();
-        /* Check on every pass, including the full-window no-sync path below:
-         * a continuous stream of non-MP3 bytes must not postpone the codec
-         * error just because the compressed ring never becomes empty. */
-        if (!mp3_frame_seen && first_audio_us != 0 &&
-            esp_timer_get_time() - first_audio_us >= RADIO_MP3_LOCK_TIMEOUT_US) {
-            fail_stream(generation, "Неподдерживаемый кодек: радиопоток должен быть MP3 Layer III");
-            continue;
+        /* Stage-2 §5.4: общий стартовый потолок 10 с от первого байта
+         * (не зависит от количества переподключений: кап переживает быстрые
+         * reconnect'и). Пропуск ID3-тега окно паузирует (shift ниже). */
+        const int64_t now_wd = esp_timer_get_time();
+        if (available > 0U && id3_skip_remaining == 0U)
+            omnia_start_wd_arm(&s_start_wd, now_wd);
+        if (id3_skip_remaining == 0U) {
+            omnia_start_wd_progress(&s_start_wd, omnia_audio_pcm_filled_frames(),
+                                    compressed_ring_used(), now_wd);
+            switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
+            case OMNIA_WD_EXPIRED:
+                if (s_session_codec == SESSION_UNKNOWN) {
+                    fail_stream(generation,
+                        "Неподдерживаемый кодек: радиопоток не распознан (MP3/AAC/FLAC)");
+                } else {
+                    char fail_msg[128];
+                    snprintf(fail_msg, sizeof(fail_msg),
+                             "Старт эфира не удался: звук не пошёл за 10 с (кодек %s не вышел на порог)",
+                             s_session_codec == SESSION_MP3 ? "MP3" :
+                             (s_session_codec == SESSION_FLAC ? "FLAC" : "AAC"));
+                    fail_stream(generation, fail_msg);
+                }
+                continue;
+            case OMNIA_WD_STALL:
+                if (omnia_start_wd_take_fast_reconnect(&s_start_wd)) {
+                    /* Ровно одно быстрое переподключение на старт: кап10 с
+                     * НЕ сбрасывается (reconnect не двигает session_start_us),
+                     * окно прогресса начинается заново — дальше либо звук,
+                     * либо EXPIRED/повторный STALL -> ERROR. */
+                    s_watchdog_reconnect = true;
+                    omnia_start_wd_reconnect(&s_start_wd);
+                    ESP_LOGW(TAG, "Старт завис (окно 6 с) — быстрое переподключение (1 из 1)");
+                } else {
+                    fail_stream(generation,
+                        "Старт завис: звук не идёт, быстрое переподключение исчерпано");
+                }
+                continue;
+            case OMNIA_WD_OK:
+            default:
+                break;
+            }
         }
 
         /* Аудит §7.1 (P1): «MP3 locked», но порог старта PCM не набирается —
@@ -643,7 +815,16 @@ static void radio_decoder_task(void *arg)
             id3_skip_remaining == 0U && omnia_audio_pcm_is_buffering();
         if (buffering_stuck) {
             const int64_t now = esp_timer_get_time();
-            if (buffer_fill_deadline_us == 0) {
+            /* §5.3: окно 6 с продлевается только пока PCM-фреймы или сжатый
+             * буфер РАСТУТ — статичное «наличие байтов» прогрессом не считаем
+             * (зависший AU-сервер не живёт вечно). */
+            const size_t pcm_now = omnia_audio_pcm_filled_frames();
+            const size_t ring_now = compressed_ring_used();
+            const bool grew = (pcm_now != pcm_frames_prev) ||
+                              (ring_now != compressed_prev_used);
+            pcm_frames_prev = pcm_now;
+            compressed_prev_used = ring_now;
+            if (buffer_fill_deadline_us == 0 || grew) {
                 buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
             } else if (now >= buffer_fill_deadline_us) {
                 ESP_LOGW(TAG, "BUFFERING watchdog (6 с): PCM-порог не набран — "
@@ -653,11 +834,12 @@ static void radio_decoder_task(void *arg)
                          (unsigned)omnia_audio_pcm_filled_frames(),
                          s_worker.http_status, mp3_frame_seen ? 1 : 0,
                          (unsigned)generation);
-                if (mp3_frame_seen) {
-                    /* Аудит §7.1/P1: эфир УЖЕ шёл (mp3_frame=1) — виноват
-                     * сетевой сбой/недобор кольца, а не кодек. Уводим сессию
-                     * в Auto-Heal (переподключение), ERROR — только если
-                     * стартовать с нуля не удалось или ретраи исчерпаны. */
+                if (mp3_frame_seen || s_plugin_ops != NULL) {
+                    /* Аудит §7.1/P1: эфир УЖЕ шёл (mp3_frame=1 или сессия
+                     * FLAC/AAC) — виноват сетевой сбой/недобор кольца, а не
+                     * кодек. Уводим сессию в Auto-Heal (переподключение),
+                     * ERROR — только если стартовать с нуля не удалось или
+                     * ретраи исчерпаны. */
                     ESP_LOGW(TAG, "BUFFERING watchdog → Auto-Heal: "
                              "переподключение вместо ERROR");
                     s_watchdog_reconnect = true;
@@ -672,6 +854,8 @@ static void radio_decoder_task(void *arg)
             }
         } else {
             buffer_fill_deadline_us = 0;  /* прогресс/пауза/пропуск — снимаем */
+            pcm_frames_prev = omnia_audio_pcm_filled_frames();
+            compressed_prev_used = compressed_ring_used();
         }
 
         if (available == 0U) {
@@ -685,6 +869,76 @@ static void radio_decoder_task(void *arg)
             continue;
         }
 
+        /* Stage-2 §5.1a: байтовая детекция кодека на первом окне сессии;
+         * MP3 уходит в прежний minimp3-путь ниже (без изменений). */
+        if (s_session_codec == SESSION_UNKNOWN && available > 0U) {
+            s_session_codec = detect_session_codec(s_parser.content_type,
+                                                   s_decode_window, available);
+            if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
+                s_plugin_ops = (s_session_codec == SESSION_FLAC)
+                    ? omnia_flac_ops() : omnia_aac_ops();
+                s_plugin_ops->reset(NULL);
+                memset(&s_plugin_format, 0, sizeof(s_plugin_format));
+                ESP_LOGI(TAG, "Кодек сессии: %s (Content-Type '%s')",
+                         s_plugin_ops->name,
+                         s_parser.content_type[0] ? s_parser.content_type : "?");
+            } else if (s_session_codec == SESSION_MP3) {
+                ESP_LOGI(TAG, "Кодек сессии: MP3 (minimp3)");
+            }
+        }
+
+        if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
+            size_t consumed = 0;
+            size_t produced = 0;
+            const omnia_decoder_result_t res = s_plugin_ops->decode_chunk(
+                NULL, s_decode_window, available, &consumed, s_plugin_out,
+                RADIO_PLUGIN_MAX_FRAMES, &produced, &s_plugin_format);
+            if (current_stream_generation() != generation) continue;
+            if (consumed > 0U && !compressed_ring_consume(consumed, generation))
+                continue;
+            if (res == OMNIA_DECODER_FORMAT_CHANGED) {
+                ESP_LOGI(TAG, "Формат %s: %lu Гц, %u бит, %u ch",
+                         s_plugin_ops->name,
+                         (unsigned long)s_plugin_format.sample_rate_hz,
+                         (unsigned)s_plugin_format.valid_bits,
+                         (unsigned)s_plugin_format.channels);
+                portENTER_CRITICAL(&s_state_mux);
+                /* §5.6: полная нативная частота декодера — в статус/UI. */
+                s_state.sample_rate_hz = s_plugin_format.sample_rate_hz;
+                s_state.bitrate_kbps = 0U;
+                copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
+                portEXIT_CRITICAL(&s_state_mux);
+            }
+            if (produced > 0U) {
+                write_pcm_s32(s_plugin_out, produced,
+                              s_plugin_format.sample_rate_hz, generation,
+                              &pcm_stream_ready);
+                if (!stream_active(generation)) continue;
+            }
+            switch (res) {
+            case OMNIA_DECODER_ERROR:
+                fail_stream(generation, (s_session_codec == SESSION_FLAC)
+                    ? "FLAC-поток повреждён или не декодируется"
+                    : "AAC-поток повреждён или не декодируется");
+                continue;
+            case OMNIA_DECODER_EOF:
+                continue;  /* конец потока: ждём закрытия/Auto-Heal */
+            default:
+                break;
+            }
+            if (consumed == 0U) {
+                /* Нет съеденного и нет нового PCM: либо жжём мусор до
+                 * sync-байта, либо ждём подачи. */
+                if (available > RADIO_MP3_SYNC_RETAIN_BYTES) {
+                    (void)compressed_ring_consume(
+                        omnia_mp3_no_sync_discard(available, false), generation);
+                } else if (produced == 0U) {
+                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+                }
+            }
+            continue;
+        }
+
         /* Аудит §7.1 (P1): ID3v2 любого размера — в начале потока и между
          * кадрами — пропускается точно по размеру тега. Иначе большой
          * APIC-файл съедает лимит «MP3 lock» либо крутится в no-sync discard,
@@ -692,7 +946,7 @@ static void radio_decoder_task(void *arg)
         if (id3_skip_remaining == 0U && available >= RADIO_ID3V2_HEADER_BYTES) {
             const uint32_t tag_size = omnia_mp3_id3v2_size(s_decode_window, available);
             if (tag_size > 0U) {
-                first_audio_us = 0;   /* пропуск тега — не ожидание кодека */
+                id3_pause_from_us = now_wd;   /* пропуск тега паузирует кап10 с */
                 id3_skip_remaining = tag_size;
                 ESP_LOGI(TAG, "ID3v2: тег %u Б — пропускаем перед MP3 sync",
                          (unsigned)tag_size);
@@ -703,8 +957,18 @@ static void radio_decoder_task(void *arg)
                 ? available : (size_t)id3_skip_remaining;
             if (!compressed_ring_consume(take, generation)) continue;
             id3_skip_remaining -= (uint32_t)take;
-            if (id3_skip_remaining == 0U)
+            if (id3_skip_remaining == 0U) {
                 ESP_LOGI(TAG, "ID3v2: тег пропущен, ищем MP3 sync");
+                if (id3_pause_from_us > 0) {
+                    /* Окно 10 с двигается на длительность тега (раньше это
+                     * делал сброс first_audio_us) + свежие 6 с прогресса. */
+                    s_start_wd.session_start_us += now_wd - id3_pause_from_us;
+                    if (s_start_wd.stall_deadline_us > 0)
+                        s_start_wd.stall_deadline_us =
+                            now_wd + OMNIA_STALL_WINDOW_US;
+                    id3_pause_from_us = 0;
+                }
+            }
             continue;
         }
 
@@ -739,9 +1003,6 @@ static void radio_decoder_task(void *arg)
                 write_decoded_pcm(s_decoded, samples, info.channels,
                                   (uint32_t)info.hz, (uint32_t)info.bitrate_kbps,
                                   generation, &pcm_stream_ready);
-            } else if (!mp3_frame_seen && first_audio_us != 0 &&
-                       esp_timer_get_time() - first_audio_us >= RADIO_MP3_LOCK_TIMEOUT_US) {
-                fail_stream(generation, "Неподдерживаемый кодек: радиопоток должен быть MP3 Layer III");
             }
             continue;
         }
@@ -1445,6 +1706,10 @@ task_create_failed:
 
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
+    /* Stage-2 §5.4: новый запуск — новый стартовый кап10 с и свежий
+     * токен единственного быстрого reconnect'а (Auto-Heal их не трогает). */
+    omnia_start_wd_init(&s_start_wd);
+
     if (!s_queue || !s_compressed_lock || !s_decoder_task || !s_pcm_block)
         return ESP_ERR_INVALID_STATE;
     if (!url) return ESP_ERR_INVALID_ARG;

@@ -503,6 +503,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
         self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
         self.assertIn('if (content_type_is_unsupported(s_parser.content_type))', radio)
+        # Stage-2 §5.1a: gate пропускает FLAC/AAC, по-прежнему режет opus/video.
+        self.assertIn('text_contains_ci(content_type, "flac")', radio)
+        self.assertIn('text_contains_ci(content_type, "aac")', radio)
+        self.assertIn('text_contains_ci(content_type, "application/opus")', radio)
         self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
         self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
         self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
@@ -511,6 +515,10 @@ class ProjectContract(unittest.TestCase):
                           radio.index('static void radio_decoder_task(')]
         self.assertIn('set_audio_rate(hz)', pcm_writer)
         self.assertIn('(samples > 0 && !frame_header_seen)', decoder)
+        # Stage-2 §5.1a: FLAC/AAC идут через push-ABI плагин, MP3 — minimp3.
+        self.assertIn('s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC', decoder)
+        self.assertIn('s_plugin_ops->decode_chunk(', decoder)
+        self.assertIn('write_pcm_s32(', decoder)
         self.assertLess(pcm_writer.index('set_audio_rate(hz)'),
                         pcm_writer.index('omnia_audio_pcm_stream_reset(true)'))
         network = radio[radio.index('static void radio_task('):
@@ -527,10 +535,14 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;', pcm_gate)
         self.assertIn('s_state.bitrate_kbps', radio)
         self.assertIn('s_state.sample_rate_hz', radio)
-        timeout_guard = decoder.index('>= RADIO_MP3_LOCK_TIMEOUT_US')
+        # Stage-2: стартовый watchdog (кап10 с/окно 6 с) проверяется на каждой
+        # итерации ДОжога мусора — сплошной поток битых байтов не обходит лимит.
+        timeout_guard = decoder.index('omnia_start_wd_tick')
         no_sync_discard = decoder.index('available > RADIO_MP3_SYNC_RETAIN_BYTES')
         self.assertLess(timeout_guard, no_sync_discard,
-                        'continuous invalid bytes must not bypass the codec-lock timeout')
+                        'continuous invalid bytes must not bypass the start watchdog')
+        self.assertIn('omnia_start_wd_arm', decoder)
+        self.assertIn('omnia_start_wd_take_fast_reconnect', decoder)
 
     def test_radio_dual_slope_wifi_backpressure_and_mobile_playlist(self):
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
@@ -558,8 +570,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('(info.hz > 0 || samples > 0)', radio)
         self.assertIn('(4U * 1024U)', policy)
         self.assertIn('omnia_pcm_ring_write(g_pools->pcm_ring', audio)
-        self.assertIn('offset += (int)written;', radio)
-        self.assertIn('&s_pcm_block[offset * 2]', radio)
+        # Stage-2: write-циклы size_t; MP3-блок уходит в общий write_pcm_s32.
+        self.assertIn('offset += written;', radio)
+        self.assertIn('write_pcm_s32(s_pcm_block,', radio)
         self.assertIn('offset += bytes_written;', audio)
         self.assertIn('block_bytes - offset', audio)
         self.assertIn('RADIO_FAVORITES_VERSION 2U', store)
@@ -845,7 +858,8 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('Неподдерживаемый MPEG Layer', decoder)
         # Пропуск тега не расходует лимит «MP3 lock» и сбрасывается на EOF.
         self.assertIn('id3_skip_remaining', decoder)
-        self.assertIn('first_audio_us = 0;   /* пропуск тега', decoder)
+        # Stage-2: пропуск тега паузирует общий кап 10 с (вместо first_audio_us).
+        self.assertIn('id3_pause_from_us = now_wd;   /* пропуск тега', decoder)
         self.assertIn('id3_skip_remaining = 0U;  /* тег оборван на EOF', decoder)
         self.assertIn('omnia_mp3_id3v2_size', decoder)
         self.assertIn('RADIO_ID3V2_HEADER_BYTES', policy)

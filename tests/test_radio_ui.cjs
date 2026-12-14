@@ -35,7 +35,7 @@ class Element {
 }
 const nodes = Object.create(null);
 const $ = id => nodes[id] ||= new Element();
-$('radioMp3Only').checked = true;
+$('radioFormat').value = 'all';
 let items = [], plays = 0, radio = {state:'stopped'};
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
@@ -82,7 +82,7 @@ vm.runInContext(`(async () => {
   $('radioPlaylistTab').onkeydown({key:'ArrowLeft', preventDefault(){}});
   assert.equal($('radioSearchTab').attributes['aria-selected'], 'true');
   assert.equal($('radioSearchTab').focused, true);
-  radioSearchResults = [{name:'Long station', url:'https://one.example/' + 'x'.repeat(600), details:'MP3 320 kbps', isMp3:true}];
+  radioSearchResults = [{name:'Long station', url:'https://one.example/' + 'x'.repeat(600), details:'MP3 320 kbps', format:'mp3'}];
   radioRenderSearchResults();
   let row = $('radioResults').children[0];
   assert.equal(row.children[1].textContent, '+');
@@ -138,8 +138,8 @@ vm.runInContext(`(async () => {
   assert.equal(playedRow.classList.contains('is-playing'), true, 'redirect must keep the row playing');
   /* Строка с другим (похожим) URL не подсвечивается ошибочно. */
   radioSearchResults = [
-    {name:'Alpha', url:'https://one.example/alpha', details:'MP3 128 kbps', isMp3:true},
-    {name:'Beta', url:'https://one.example/beta', details:'MP3 128 kbps', isMp3:true}
+    {name:'Alpha', url:'https://one.example/alpha', details:'MP3 128 kbps', format:'mp3'},
+    {name:'Beta', url:'https://one.example/beta', details:'MP3 128 kbps', format:'mp3'}
   ];
   radioRenderSearchResults();
   radioData = {state:'playing', url:'https://one.example/beta',
