@@ -145,7 +145,7 @@ int8_t can_decode_ot(const uint8_t object_type) {
 void* faad_malloc(size_t size) {
     /* OMNIA-PATCH: ESP-IDF prefers PSRAM (falls back to internal), host: malloc */
 #if defined(ESP_PLATFORM)
-    void* p = heap_cafaad_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if(p == NULL){ p = malloc(size); }
     return p;
 #else
