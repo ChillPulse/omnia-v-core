@@ -331,9 +331,36 @@ bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,
     }
     if (favorites->count >= OMNIA_RADIO_FAVORITES_MAX) return false;
     omnia_radio_favorite_t *item = &favorites->items[favorites->count++];
+    item->starred = false;
     omnia_radio_copy_text(item->name, sizeof(item->name), normalized_name);
     omnia_radio_copy_text(item->url, sizeof(item->url), url);
     return true;
+}
+
+bool omnia_radio_favorites_set_star(omnia_radio_favorites_t *favorites,
+                                    const char *url, bool starred)
+{
+    if (!favorites || !url || favorites->count > OMNIA_RADIO_FAVORITES_MAX) return false;
+    for (size_t i = 0; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) == 0) {
+            favorites->items[i].starred = starred;
+            return true;
+        }
+    }
+    return false; /* Never add an absent station implicitly. */
+}
+
+static bool parse_bool(json_cursor_t *json, bool *value)
+{
+    skip_space(json);
+    size_t left = (size_t)(json->end - json->cursor);
+    if (left >= 4U && memcmp(json->cursor, "true", 4U) == 0) {
+        *value = true; json->cursor += 4; return true;
+    }
+    if (left >= 5U && memcmp(json->cursor, "false", 5U) == 0) {
+        *value = false; json->cursor += 5; return true;
+    }
+    return false;
 }
 
 bool omnia_radio_favorites_remove(omnia_radio_favorites_t *favorites,
@@ -398,12 +425,14 @@ bool omnia_radio_favorites_replace(omnia_radio_favorites_t *dst,
 
 static bool parse_favorite_item(json_cursor_t *json,
                                 char *name, size_t name_cap,
-                                char *url, size_t url_cap)
+                                char *url, size_t url_cap, bool *starred)
 {
     if (!json || !name || !url || name_cap == 0U || url_cap == 0U ||
         !take_char(json, '{')) return false;
     name[0] = '\0';
     url[0] = '\0';
+    *starred = false;
+    bool star_seen = false;
     /* Алиасы ключей — те же, что принимает импортёр браузера:
      * name|station|title и url|url_resolved (url_resolved приоритетнее). */
     bool alias_seen[5] = {false, false, false, false, false};
@@ -440,6 +469,9 @@ static bool parse_favorite_item(json_cursor_t *json,
             } else if (!parse_json_string(json, NULL, 0U)) {
                 return false;   /* url после url_resolved: берём resolved */
             }
+        } else if (strcmp(key, "starred") == 0) {
+            if (star_seen || !parse_bool(json, starred)) return false;
+            star_seen = true;
         } else if (!skip_value(json, 1U)) {
             return false;
         }
@@ -469,9 +501,11 @@ static bool parse_items(json_cursor_t *json, omnia_radio_favorites_t *favorites)
     for (;;) {
         char name[OMNIA_RADIO_STATION_CAP];
         char url[OMNIA_RADIO_URL_CAP];
-        if (!parse_favorite_item(json, name, sizeof(name), url, sizeof(url)) ||
+        bool starred = false;
+        if (!parse_favorite_item(json, name, sizeof(name), url, sizeof(url), &starred) ||
             !name[0] || !url[0] ||
             !omnia_radio_favorites_upsert(favorites, name, url)) return false;
+        (void)omnia_radio_favorites_set_star(favorites, url, starred);
         skip_space(json);
         if (json->cursor >= json->end) return false;
         if (*json->cursor == ']') {
@@ -496,6 +530,7 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     bool name_seen = false;
     bool url_seen = false;
     bool items_seen = false;
+    bool star_seen = false;
     skip_space(&json);
     if (json.cursor < json.end && *json.cursor == '}') return false;
     for (;;) {
@@ -513,6 +548,9 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
             if (url_seen || !parse_json_string(&json, request->url,
                                                sizeof(request->url))) return false;
             url_seen = true;
+        } else if (strcmp(key, "starred") == 0) {
+            if (star_seen || !parse_bool(&json, &request->starred)) return false;
+            star_seen = true;
         } else if (strcmp(key, "items") == 0) {
             if (items_seen || !items || !parse_items(&json, items)) return false;
             items_seen = true;
@@ -531,6 +569,11 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     skip_space(&json);
     if (json.cursor != json.end || !action_seen) return false;
     request->has_items = items_seen;
+    if (strcmp(request->action, "star") == 0) {
+        return star_seen && !items_seen && !name_seen && url_seen &&
+               omnia_radio_url_is_http((const uint8_t *)request->url, strlen(request->url));
+    }
+    if (star_seen) return false;
 
     if (strcmp(request->action, "add") == 0) {
         char normalized[OMNIA_RADIO_STATION_CAP];
@@ -584,8 +627,10 @@ static bool playlist_append_json_items(json_cursor_t *json,
     for (;;) {
         char name[OMNIA_RADIO_STATION_CAP];
         char url[OMNIA_RADIO_URL_CAP];
-        if (!parse_favorite_item(json, name, sizeof(name), url, sizeof(url))) return false;
+        bool starred = false;
+        if (!parse_favorite_item(json, name, sizeof(name), url, sizeof(url), &starred)) return false;
         if (url[0] && !playlist_add_entry(items, name, url, too_many)) return false;
+        (void)omnia_radio_favorites_set_star(items, url, starred);
         skip_space(json);
         if (json->cursor >= json->end) return false;
         if (*json->cursor == ']') {

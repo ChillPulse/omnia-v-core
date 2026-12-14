@@ -14,6 +14,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "omnia_pcm_prebuffer.h"
+#include "omnia_pcm_ring.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -29,6 +30,7 @@ static SemaphoreHandle_t     g_ring_lock      = NULL;
 static SemaphoreHandle_t     g_i2s_lock       = NULL;
 static omnia_pcm_prebuffer_t g_pcm_prebuffer;
 static bool                  g_pcm_write_enabled;
+static uint32_t              g_pcm_generation; /* protected by g_ring_lock */
 
 #define I2S_FS_SETTLE_MS   100U   /* тишина в I2S, пока AT32 перестраивает частоту */
 #define I2S_TONE_LEAD_MS    60U   /* тишина перед синусом: прогрев DMA и XSMT */
@@ -43,9 +45,9 @@ static float                 g_tone_amp      = 0.125f;
  * Живёт в генераторе, поэтому старт тона не ждёт железо и не блокирует HTTP. */
 static uint32_t              g_silence_frames = 0U;
 
-static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
+static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generation)
 {
-    if (!dst_lr || max_frames == 0U || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
+    if (!dst_lr || !generation || max_frames == 0U || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
         g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
     }
@@ -59,6 +61,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames)
         ESP_LOGE(TAG, "PCM ring state invalid; refusing read");
         return 0U;
     }
+    *generation = g_pcm_generation;
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
     if (!omnia_pcm_prebuffer_try_start(&g_pcm_prebuffer, avail_frames)) {
         xSemaphoreGive(g_ring_lock);
@@ -99,7 +102,6 @@ size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames
         g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
     }
-    const size_t frame_bytes = sizeof(int32_t) * 2U;
 
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
     if (!g_pcm_write_enabled) {
@@ -113,22 +115,10 @@ size_t omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_frames
         ESP_LOGE(TAG, "PCM ring state invalid; refusing write");
         return 0U;
     }
-    const size_t free_frames = (g_pools->pcm_size - g_pools->pcm_filled) / frame_bytes;
-    const size_t to_write = (stereo_frames < free_frames) ? stereo_frames : free_frames;
-    size_t bytes_rem = to_write * frame_bytes;
-    const uint8_t *in_p = (const uint8_t *)interleaved_lr;
-
-    while (bytes_rem > 0U) {
-        size_t chunk = g_pools->pcm_size - g_pools->pcm_wr;
-        if (chunk > bytes_rem) {
-            chunk = bytes_rem;
-        }
-        memcpy(&g_pools->pcm_ring[g_pools->pcm_wr], in_p, chunk);
-        g_pools->pcm_wr = (g_pools->pcm_wr + chunk) % g_pools->pcm_size;
-        g_pools->pcm_filled += chunk;
-        in_p      += chunk;
-        bytes_rem -= chunk;
-    }
+    /* Partial acceptance is explicit backpressure, never overwrite old PCM.
+     * The decoder retains and retries every unaccepted stereo frame. */
+    const size_t to_write = omnia_pcm_ring_write(g_pools->pcm_ring, g_pools->pcm_size,
+        &g_pools->pcm_wr, &g_pools->pcm_filled, interleaved_lr, stereo_frames);
     xSemaphoreGive(g_ring_lock);
     return to_write;
 }
@@ -139,6 +129,7 @@ void omnia_audio_pcm_clear(void)
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
     g_pools->pcm_rd = g_pools->pcm_wr = 0U;
     g_pools->pcm_filled = 0U;
+    ++g_pcm_generation;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
 }
@@ -149,6 +140,7 @@ void omnia_audio_pcm_stream_reset(bool accept_writes)
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
     g_pools->pcm_rd = g_pools->pcm_wr = 0U;
     g_pools->pcm_filled = 0U;
+    ++g_pcm_generation;
     g_pcm_write_enabled = accept_writes;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
@@ -186,13 +178,16 @@ static void core1_i2s_feeder_task(void *arg)
         float          tone_phase = g_tone_phase;
         portEXIT_CRITICAL(&g_tone_lock);
 
+        xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+        uint32_t block_generation = g_pcm_generation;
+        xSemaphoreGive(g_ring_lock);
         if (!tone_en) {
             if (silence > 0U) {
                 /* Keep the entire feeder block silent during Fs settling; do
                  * not consume or splice new-rate PCM into the tail of this block. */
                 memset(block, 0, I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t));
             } else {
-                const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES);
+                const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation);
                 if (got < I2S_FEED_CHUNK_FRAMES) {
                     memset(&block[got * 2U], 0,
                            (I2S_FEED_CHUNK_FRAMES - got) * 2U * sizeof(int32_t));
@@ -227,23 +222,26 @@ static void core1_i2s_feeder_task(void *arg)
         }
         portEXIT_CRITICAL(&g_tone_lock);
 
-        size_t bytes_written = 0U;
-        if (!g_i2s_lock || !g_tx_chan) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-        xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
-        if (g_tx_chan) {
-            (void)i2s_channel_write(g_tx_chan,
-                                    block,
-                                    I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t),
-                                    &bytes_written,
+        /* A timeout may accept only part of a block. Retry that suffix before
+         * popping more PCM; dropping it would advance the stream's tempo. */
+        size_t offset = 0U;
+        const size_t block_bytes = I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t);
+        while (offset < block_bytes) {
+            portENTER_CRITICAL(&g_tone_lock);
+            const bool rate_changed = fs_hz != g_fs_hz;
+            portEXIT_CRITICAL(&g_tone_lock);
+            xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+            const bool stream_changed = block_generation != g_pcm_generation;
+            xSemaphoreGive(g_ring_lock);
+            if (rate_changed || stream_changed) break; /* STOP/Fs/station switch invalidates pending PCM. */
+            size_t bytes_written = 0U;
+            xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
+            (void)i2s_channel_write(g_tx_chan, (const uint8_t *)block + offset,
+                                    block_bytes - offset, &bytes_written,
                                     pdMS_TO_TICKS(100));
-        }
-        xSemaphoreGive(g_i2s_lock);
-
-        if (bytes_written == 0U) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            xSemaphoreGive(g_i2s_lock);
+            offset += bytes_written;
+            if (bytes_written == 0U) vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
@@ -332,6 +330,7 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
             xSemaphoreTake(g_ring_lock, portMAX_DELAY);
             g_pools->pcm_rd = g_pools->pcm_wr = 0U;
             g_pools->pcm_filled = 0U;
+            ++g_pcm_generation;
             omnia_pcm_prebuffer_set_rate(&g_pcm_prebuffer, fs_hz);
             omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
             xSemaphoreGive(g_ring_lock);

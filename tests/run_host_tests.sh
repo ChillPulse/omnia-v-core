@@ -130,6 +130,12 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-favorites-san
 /tmp/omnia-test-radio-favorites-san
 
+echo "== Host: favorites binary storage migration and integrity =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Itests/stubs/radio_store -Isrc/esp32/web \
+  tests/test_radio_favorites_store.c src/esp32/web/omnia_radio_favorites.c \
+  src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-store
+/tmp/omnia-test-radio-store
+
 echo "== Host: compressed audio byte ring =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_byte_ring.c src/esp32/web/omnia_byte_ring.c -o /tmp/omnia-test-byte-ring
@@ -147,6 +153,18 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -Isrc/esp32/include tests/test_pcm_prebuffer.c src/esp32/omnia_pcm_prebuffer.c \
   -o /tmp/omnia-test-pcm-prebuffer-san
 /tmp/omnia-test-pcm-prebuffer-san
+
+echo "== Host: PCM backpressure and chunked MP3 regression =="
+for test in pcm_ring mp3_stream; do
+  extra=()
+  if [ "$test" = mp3_stream ]; then extra+=(src/esp32/web/omnia_byte_ring.c); fi
+  gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include -Isrc/esp32/web \
+    tests/test_${test}.c "${extra[@]}" -lm -o /tmp/omnia-test-${test}
+  /tmp/omnia-test-${test}
+  gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+    -Isrc/esp32/include -Isrc/esp32/web tests/test_${test}.c "${extra[@]}" -lm -o /tmp/omnia-test-${test}-san
+  /tmp/omnia-test-${test}-san
+done
 
 echo "== Host: minimp3 frame scratch stays off the radio task stack =="
 gcc -O2 -Wall -Wextra -Werror -fstack-usage -c tests/test_radio_decoder_stack.c \
@@ -166,6 +184,9 @@ echo "== Host: storage disabled =="
 gcc -O2 -Wall -Wextra -Werror -Itests/stubs -Ishared \
   tests/test_storage_disabled.c src/at32/spi_flash_sfdp.c -o /tmp/omnia-test-storage
 /tmp/omnia-test-storage
+
+echo "== Node: production radio UI interactions =="
+node tests/test_radio_ui.cjs
 
 echo "== Python: bench / project contract / SDK lock =="
 python -m unittest discover -s tests -p test_bench.py -v

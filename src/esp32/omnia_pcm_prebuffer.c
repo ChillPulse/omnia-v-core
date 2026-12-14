@@ -25,6 +25,7 @@ void omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_r
 void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate)
 {
     if (!gate) return;
+    gate->target_ms = OMNIA_PCM_PREBUFFER_MIN_MS;
     gate->stable_frames = 0U;
     gate->buffering = true;
 }
@@ -53,13 +54,13 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
     ++gate->underruns;
     /* After one starvation event, prefer a full cushion over repeated short
      * play/rebuffer cycles on bursty long-distance streams. Stable playback
-     * still decays this target gradually back toward the 1.5 s minimum. */
+     * decays this target toward the 2.5 s recovery floor, never quick-start. */
     gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;
 }
 
 void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames)
 {
-    if (!gate || gate->buffering || gate->target_ms <= OMNIA_PCM_PREBUFFER_MIN_MS ||
+    if (!gate || gate->buffering || gate->target_ms <= OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS ||
         !valid_rate(gate->sample_rate_hz)) {
         return;
     }
@@ -68,10 +69,10 @@ void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames
         ((uint64_t)gate->sample_rate_hz * OMNIA_PCM_PREBUFFER_STABLE_MS) / 1000U;
     if (gate->stable_frames >= decay_frames) {
         gate->stable_frames -= decay_frames;
-        if (gate->target_ms > OMNIA_PCM_PREBUFFER_MIN_MS + OMNIA_PCM_PREBUFFER_STEP_MS) {
+        if (gate->target_ms > OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS + OMNIA_PCM_PREBUFFER_STEP_MS) {
             gate->target_ms = (uint16_t)(gate->target_ms - OMNIA_PCM_PREBUFFER_STEP_MS);
         } else {
-            gate->target_ms = OMNIA_PCM_PREBUFFER_MIN_MS;
+            gate->target_ms = OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS;
             gate->stable_frames = 0U;
         }
     }

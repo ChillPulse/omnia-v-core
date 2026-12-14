@@ -103,12 +103,26 @@
   .favorite-import{display:inline-flex;align-items:center;padding:8px 11px;border:1px solid var(--line);
     border-radius:9px;background:var(--card2);font-size:13px;cursor:pointer}
   .favorite-import input{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
-  .radio-entry{cursor:default}
-  .radio-entry-info{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px}
-  .radio-entry-info b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .radio-entry-info small{white-space:normal;line-height:1.3}
-  .radio-entry button{width:auto;min-width:34px;padding:6px 8px;font-size:12px;white-space:nowrap}
-  .radio-entry button.favorite-star{min-width:94px}
+  .radio-tabs{display:flex;gap:6px;margin-top:12px}
+  .radio-tabs button{flex:1}
+  .radio-tabs [aria-selected="true"]{border-color:var(--acc);color:var(--acc)}
+  .radio-panel[hidden]{display:none}
+  .radio-scroll{height:clamp(320px,55vh,540px);overflow-y:auto;overflow-x:hidden;
+    overscroll-behavior-y:contain;scroll-behavior:smooth;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+  .radio-scroll:empty{display:block}
+  .radio-entry{cursor:pointer;min-width:0;gap:4px;padding:6px}
+  .radio-entry.is-selected{border-color:var(--warn);background:var(--card2)}
+  .radio-entry.is-playing{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,var(--card2))}
+  .radio-entry button{flex:0 0 36px;width:36px;min-width:36px;height:40px;padding:4px;font-size:18px}
+  .radio-entry button.radio-entry-info{display:flex;flex:1 1 0;min-width:0;width:0;height:auto;
+    flex-direction:column;gap:2px;text-align:left;border:0;background:transparent;color:inherit;font-size:14px;padding:6px}
+  .radio-entry-info b,.radio-entry-info small{display:block;max-width:100%;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
+  .radio-entry-info small{font-size:11px;color:var(--dim)}
+  .radio-entry button[aria-pressed="true"]{color:var(--acc)}
+  #radioNowAdd{min-width:40px;font-size:22px;margin-top:8px}
+  @media(prefers-reduced-motion:reduce){.radio-scroll{scroll-behavior:auto}}
+
 
   /* ---------- 4 темы Personas (§8.2) ----------
    * Переключение — только CSS-переменные на <body data-persona>: ни одного
@@ -308,6 +322,7 @@
     <div class="art">OMNIA · NOW PLAYING</div>
     <div class="track" id="pTrack">—</div>
     <div class="artist" id="pArtist">источник: —</div>
+    <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
     <div class="pmeta">
       <span class="badge" id="pFs">—</span>
       <span class="badge" id="pCodec">PCM 24-bit</span>
@@ -353,13 +368,22 @@
     </div>
     <div class="lbl" style="margin-top:14px">Интернет-радио · MP3</div>
     <div class="btns" id="radioPresets"></div>
+    <div class="radio-tabs" role="tablist" aria-label="Радиостанции">
+      <button id="radioSearchTab" role="tab" aria-selected="true" aria-controls="radioSearchPanel">Поиск эфира</button>
+      <button id="radioPlaylistTab" role="tab" aria-selected="false" aria-controls="radioPlaylistPanel" tabindex="-1">Плейлист</button>
+    </div>
+    <div id="radioSearchPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioSearchTab">
     <div class="row" style="margin-top:10px">
       <input id="radioSearch" type="search" placeholder="Поиск станции по каталогу" autocomplete="off">
       <button id="radioSearchBtn">Найти</button>
     </div>
     <label class="radio-filter"><input id="radioMp3Only" type="checkbox" checked> Только MP3</label>
-    <div id="radioResults" class="netlist"></div>
-    <div class="lbl" style="margin-top:14px">Избранное · до 512 станций</div>
+    <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
+    </div>
+    <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
+    <label class="radio-filter"><input id="radioStarredOnly" type="checkbox"> Только избранные ★</label>
+    <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
+    <div class="note">Плейлист · до 512 станций. Нажмите строку для запуска эфира.</div>
     <div class="favorite-actions">
       <button id="radioExportJson">Экспорт JSON</button>
       <button id="radioExportM3u">Экспорт M3U</button>
@@ -368,7 +392,7 @@
       </label>
       <button id="radioClearFavorites" class="danger">Очистить</button>
     </div>
-    <div id="radioFavorites" class="netlist"></div>
+    </div>
     <div class="lbl" style="margin-top:14px">Своя станция</div>
     <input id="radioName" type="text" placeholder="Название станции" autocomplete="off">
     <input id="radioUrl" type="url" placeholder="https://… или http://…" autocomplete="url" style="margin-top:8px">
@@ -1050,6 +1074,7 @@ function renderPlayer(){
   $("stSrc").textContent = srcName;
   $("stFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
   $("stBp").textContent = st.bit_perfect ? "вкл" : "выкл";
+  radioUpdateSelection();
 }
 
 /* ---------- Web-радио: UI получает каталог напрямую из браузера ---------- */
@@ -1074,11 +1099,47 @@ function radioIsHttpUrl(value){
   try { const u = new URL(value); return u.protocol === "http:" || u.protocol === "https:"; }
   catch(e){ return false; }
 }
-function radioMakeEntry(name, detail){
+function radioIcon(text, label, action){
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = text;
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.onclick = event => { event.stopPropagation(); return action(); };
+  return button;
+}
+function radioAddButton(name, url){
+  const saved = radioFavorites.some(item => item.url === url);
+  const button = radioIcon(saved ? "✓" : "+", saved ? "Уже в плейлисте" : "Добавить в плейлист",
+    () => radioFavoriteAdd(name, url));
+  button.disabled = saved;
+  return button;
+}
+function radioUpdateSelection(){
+  const url = (radioData && radioData.url) || (radioLastSelection && radioLastSelection.url);
+  for (const row of document.querySelectorAll(".radio-entry")){
+    const selected = row.dataset.url === url;
+    const playing = selected && radioData && radioData.state === "playing";
+    row.classList.toggle("is-playing", !!playing);
+    row.classList.toggle("is-selected", selected && !playing);
+    row.querySelector(".radio-entry-info").setAttribute("aria-current", selected ? "true" : "false");
+  }
+  const now = $("radioNowAdd");
+  const saved = radioFavorites.some(item => item.url === url);
+  now.textContent = saved ? "✓" : "+";
+  now.disabled = !radioIsHttpUrl(url) || saved;
+  now.title = saved ? "Уже в плейлисте" : "Добавить в плейлист";
+  now.setAttribute("aria-label", now.title);
+}
+function radioMakeEntry(name, detail, url){
   const row = document.createElement("div");
   row.className = "net radio-entry";
-  const info = document.createElement("div");
+  row.dataset.url = url;
+  row.onclick = () => radioPlay(url, name, false);
+  const info = document.createElement("button");
+  info.type = "button";
   info.className = "radio-entry-info";
+  info.setAttribute("aria-label", "Слушать " + name);
   const title = document.createElement("b");
   title.textContent = name || "Интернет-радио";
   const meta = document.createElement("small");
@@ -1124,7 +1185,9 @@ async function radioFavoritesRefresh(){
     const result = await api("/api/radio/favorites");
     radioFavorites = Array.isArray(result.items) ? result.items : [];
     radioFavoritesRender();
-  } catch(e){ $("radioFavorites").textContent = "Избранное пока недоступно: " + e.message; }
+    if (radioSearchResults.length) radioRenderSearchResults();
+    radioUpdateSelection();
+  } catch(e){ $("radioFavorites").textContent = "Плейлист пока недоступен: " + e.message; }
 }
 function radioFavoritesRender(){
   const box = $("radioFavorites");
@@ -1134,15 +1197,21 @@ function radioFavoritesRender(){
     return;
   }
   for (const station of radioFavorites){
-    const row = radioMakeEntry(station.name, station.url);
-    const play = document.createElement("button");
-    play.textContent = "▶";
-    play.title = "Играть " + station.name;
-    play.setAttribute("aria-label", play.title);
-    play.onclick = () => radioPlay(station.url, station.name, false);
+    if ($("radioStarredOnly").checked && !station.starred) continue;
+    const row = radioMakeEntry(station.name, station.url, station.url);
+    const star = radioIcon(station.starred ? "★" : "☆", "Избранное: " + station.name, async () => {
+      try {
+        await api("/api/radio/favorites", {action:"star", url:station.url, starred:!station.starred});
+        await radioFavoritesRefresh();
+      } catch(e){ toast(e.message, "bad"); }
+    });
+    star.setAttribute("aria-pressed", String(!!station.starred));
     const rename = document.createElement("button");
-    rename.textContent = "Переименовать";
-    rename.onclick = async () => {
+    rename.textContent = "✎";
+    rename.title = "Переименовать";
+    rename.setAttribute("aria-label", rename.title);
+    rename.onclick = async event => {
+      event.stopPropagation();
       const nextName = prompt("Название станции", station.name);
       if (nextName === null || !nextName.trim()) return;
       try {
@@ -1151,25 +1220,30 @@ function radioFavoritesRender(){
       } catch(e){ toast(e.message, "bad"); }
     };
     const remove = document.createElement("button");
-    remove.textContent = "Удалить";
-    remove.title = "Удалить из избранного";
-    remove.onclick = async () => {
+    remove.textContent = "✕";
+    remove.title = "Удалить из плейлиста";
+    remove.setAttribute("aria-label", remove.title);
+    remove.onclick = async event => {
+      event.stopPropagation();
       try {
         await api("/api/radio/favorites", {action:"remove", url:station.url});
         await radioFavoritesRefresh();
       } catch(e){ toast(e.message, "bad"); }
     };
-    row.append(play, rename, remove);
+    row.append(star, rename, remove);
     box.appendChild(row);
   }
+  if (!box.children.length) box.textContent = "Нет избранных станций. Отметьте их звёздочкой в плейлисте.";
+  radioUpdateSelection();
 }
 async function radioFavoriteAdd(name, url){
   if (!radioIsHttpUrl(url)){ toast("У станции нет рабочего HTTP(S) URL", "bad"); return; }
   try {
     await api("/api/radio/favorites", {action:"add", name:name || "Интернет-радио", url:url});
     await radioFavoritesRefresh();
-    toast("Станция добавлена в избранное", "good");
-  } catch(e){ toast(e.message, "bad"); }
+    toast("Станция добавлена в плейлист", "good");
+    return true;
+  } catch(e){ toast(e.message, "bad"); return false; }
 }
 /* Каталог Radio Browser: полная выдача (limit=250) без искусственного
  * обрезания, а уточняющая фильтрация — мгновенно в браузере по мере ввода. */
@@ -1192,19 +1266,11 @@ function radioRenderSearchResults(){
     return;
   }
   for (const entry of visible){
-    const row = radioMakeEntry(entry.name, entry.details);
-    const play = document.createElement("button");
-    play.textContent = "Играть";
-    play.onclick = () => radioPlay(entry.url, entry.name, false);
-    const favorite = document.createElement("button");
-    const isSaved = radioFavorites.some(item => item.url === entry.url);
-    favorite.className = "favorite-star";
-    favorite.textContent = isSaved ? "★ В избранном" : "☆ В избранное";
-    favorite.disabled = isSaved;
-    favorite.onclick = () => radioFavoriteAdd(entry.name, entry.url);
-    row.append(play, favorite);
+    const row = radioMakeEntry(entry.name, entry.details, entry.url);
+    row.appendChild(radioAddButton(entry.name, entry.url));
     box.appendChild(row);
   }
+  radioUpdateSelection();
 }
 async function radioSearch(){
   const query = $("radioSearch").value.trim();
@@ -1247,6 +1313,30 @@ async function radioImportFile(file){
   await radioFavoritesRefresh();
   toast("Импортировано станций: " + (result && result.count != null ? result.count : 0), "good");
 }
+function radioSelectTab(playlist){
+  for (const [id, active] of [["radioSearch", !playlist], ["radioPlaylist", playlist]]){
+    $(id + "Tab").setAttribute("aria-selected", String(active));
+    $(id + "Tab").tabIndex = active ? 0 : -1;
+    $(id + "Panel").hidden = !active;
+  }
+}
+$("radioSearchTab").onclick = () => radioSelectTab(false);
+$("radioPlaylistTab").onclick = () => radioSelectTab(true);
+for (const id of ["radioSearchTab", "radioPlaylistTab"]){
+  $(id).onkeydown = event => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const playlist = event.key === "End" || (event.key !== "Home" && id === "radioSearchTab");
+    radioSelectTab(playlist);
+    $(playlist ? "radioPlaylistTab" : "radioSearchTab").focus();
+  };
+}
+$("radioStarredOnly").onchange = radioFavoritesRender;
+$("radioNowAdd").onclick = () => {
+  const station = radioData && radioIsHttpUrl(radioData.url)
+    ? {name:radioData.station, url:radioData.url} : radioLastSelection;
+  if (station) return radioFavoriteAdd(station.name, station.url);
+};
 $("radioSearchBtn").onclick = radioSearch;
 $("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radioSearch(); });
 /* Уточнение поиска — мгновенно, по уже загруженной выдаче, без запросов. */
@@ -1257,7 +1347,10 @@ $("radioMp3Only").addEventListener("change", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
 });
 $("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);
-$("radioSavePlay").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Моя станция", true);
+$("radioSavePlay").onclick = async () => {
+  const url = $("radioUrl").value.trim(), name = $("radioName").value.trim() || "Моя станция";
+  if (await radioFavoriteAdd(name, url)) await radioPlay(url, name, true);
+};
 $("radioExportJson").onclick = () => radioExport("json");
 $("radioExportM3u").onclick = () => radioExport("m3u");
 $("radioImportFile").onchange = async event => {

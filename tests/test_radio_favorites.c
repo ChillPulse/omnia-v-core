@@ -196,6 +196,40 @@ static void test_playlist_json_batch_import(void)
     puts("[OK] Playlist JSON batch import: aliases, fallbacks, capacity guard");
 }
 
+static void test_playlist_star_levels(void)
+{
+    memset(&favorites, 0, sizeof(favorites));
+    assert(omnia_radio_favorites_upsert(&favorites, "One", "https://one.example"));
+    assert(!favorites.items[0].starred);
+    assert(!omnia_radio_favorites_set_star(&favorites, "https://absent.example", true));
+    assert(favorites.count == 1);
+    assert(omnia_radio_favorites_set_star(&favorites, "https://one.example", true));
+    assert(omnia_radio_favorites_upsert(&favorites, "Renamed", "https://one.example"));
+    assert(favorites.items[0].starred); /* + must not clear a star. */
+    assert(omnia_radio_favorites_rename(&favorites, "https://one.example", "Again"));
+    assert(favorites.items[0].starred);
+    const char request[] = "{\"action\":\"star\",\"url\":\"https://one.example\",\"starred\":false}";
+    omnia_radio_favorite_request_t parsed;
+    assert(omnia_radio_favorites_parse_request(request, strlen(request), &parsed, &imported));
+    assert(!parsed.starred);
+    const char invalid[] = "{\"action\":\"star\",\"url\":\"https://one.example\"}";
+    assert(!omnia_radio_favorites_parse_request(invalid, strlen(invalid), &parsed, &imported));
+    const char bad_type[] = "{\"action\":\"star\",\"url\":\"https://one.example\",\"starred\":1}";
+    assert(!omnia_radio_favorites_parse_request(bad_type, strlen(bad_type), &parsed, &imported));
+    const char duplicate[] = "{\"action\":\"star\",\"url\":\"https://one.example\",\"starred\":true,\"starred\":false}";
+    assert(!omnia_radio_favorites_parse_request(duplicate, strlen(duplicate), &parsed, &imported));
+    const char exported[] = "{\"items\":[{\"name\":\"One\",\"url\":\"https://one.example\",\"starred\":true},"
+                            "{\"name\":\"Two\",\"url\":\"https://two.example\",\"starred\":false}]}";
+    bool too_many = false;
+    assert(omnia_radio_favorites_parse_playlist(exported, strlen(exported), &imported, &too_many));
+    assert(imported.count == 2 && imported.items[0].starred && !imported.items[1].starred);
+    assert(omnia_radio_favorites_remove(&imported, "https://one.example"));
+    assert(!imported.items[0].starred);
+    assert(omnia_radio_favorites_upsert(&imported, "Three", "https://three.example"));
+    assert(!imported.items[1].starred); /* Reused slot never inherits a star. */
+    puts("[OK] Playlist membership vs persisted stars, strict booleans, JSON round trip");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -203,5 +237,6 @@ int main(void)
     test_capacity_limit_and_clear();
     test_playlist_m3u_batch_import();
     test_playlist_json_batch_import();
+    test_playlist_star_levels();
     return 0;
 }

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 from pathlib import Path
 
@@ -41,8 +42,13 @@ BANNER = """/* АВТОГЕНЕРАЦИЯ — НЕ РЕДАКТИРОВАТЬ Р
 
 
 def render(html: bytes) -> str:
+    # Reject corrupt source early rather than embedding a truncated/invalid UI.
+    html.decode("utf-8", errors="strict")
+    if not html or b"\0" in html:
+        raise ValueError("Web UI must be non-empty UTF-8 without embedded NUL")
     lines = [
         BANNER,
+        f'/* Source SHA-256: {hashlib.sha256(html).hexdigest()} */',
         '#include <stdint.h>',
         '',
         '/* Страница Web-UI. Длина без завершающего нуля: httpd_resp_send()',

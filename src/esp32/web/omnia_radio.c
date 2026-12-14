@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "omnia_protocol.h"
 #include "omnia_byte_ring.h"
+#include "omnia_mp3_stream.h"
 #include "omnia_radio_parser.h"
 /* The decoder task is the exclusive minimp3 owner. Its large frame scratch is
  * static PSRAM BSS rather than a 17 KiB internal task-stack allocation. */
@@ -28,7 +29,6 @@
 #include "../third_party/minimp3.h"
 
 static const char *TAG = "omnia_radio";
-#define RADIO_DECODE_WINDOW_BYTES      (16U * 1024U)
 #define RADIO_HTTP_CHUNK_BYTES         2048U
 #define RADIO_HTTP_TIMEOUT_MS          12000U
 /* Poll slice of the non-blocking open/fetch/read loop in run_station(): every
@@ -227,7 +227,7 @@ static size_t compressed_ring_peek(uint8_t *dst, size_t cap,
     size_t copied = 0U;
     if (s_compressed_generation == generation) {
         copied = omnia_byte_ring_peek(&s_compressed_ring, dst, cap);
-        if (eof) *eof = s_compressed_eof;
+        if (eof) *eof = s_compressed_eof && copied == omnia_byte_ring_size(&s_compressed_ring);
     }
     xSemaphoreGive(s_compressed_lock);
     return copied;
@@ -566,12 +566,16 @@ static void radio_decoder_task(void *arg)
             continue;
         }
 
+        if (!eof && available < RADIO_MP3_DECODE_MIN_BYTES) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
         mp3dec_frame_info_t info = {0};
         const int samples = mp3dec_decode_frame(&s_mp3, s_decode_window,
                                                  (int)available, s_decoded, &info);
         if (current_stream_generation() != generation) continue;
 
-        if (info.frame_bytes > 0) {
+        if (info.frame_bytes > 0 && (info.hz > 0 || samples > 0)) {
             const size_t consumed = (size_t)info.frame_bytes;
             if (consumed > available) {
                 fail_stream(generation, "Повреждённый MP3-фрейм");
@@ -599,12 +603,13 @@ static void radio_decoder_task(void *arg)
 
         if (eof) {
             /* Do not carry a truncated tail into a later HTTP response. */
-            (void)compressed_ring_consume(available, generation);
+            (void)compressed_ring_consume(omnia_mp3_no_sync_discard(available, true), generation);
             mp3dec_init(&s_mp3);
         } else if (available >= sizeof(s_decode_window)) {
-            /* The decoder could not find sync in a full window. Discard all but
-             * a short suffix that may contain a split MPEG header. */
-            (void)compressed_ring_consume(available - 4U, generation);
+            /* minimp3 reports ALL input as frame_bytes on failed sync, even
+             * when it ends in a valid incomplete frame. Keep a whole frame
+             * plus sync lookahead, not merely a four-byte MPEG header. */
+            (void)compressed_ring_consume(omnia_mp3_no_sync_discard(available, false), generation);
         } else {
             /* Incomplete frame: wait briefly so unknown codecs can time out. */
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
@@ -918,7 +923,7 @@ static void run_station(const radio_cmd_t *cmd)
                 .buffer_size = RADIO_HTTP_BUFFER_BYTES,
                 .buffer_size_tx = 512,
                 .crt_bundle_attach = esp_crt_bundle_attach,
-                .user_agent = "OMNIA-Streamer/2.0",
+                .user_agent = "VLC/3.0.21 LibVLC/3.0.21",
                 .disable_auto_redirect = true,
             };
             esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -930,6 +935,7 @@ static void run_station(const radio_cmd_t *cmd)
             }
             (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
             (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
+            (void)esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0");
             (void)esp_http_client_set_header(client, "Accept",
                                              "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
 
@@ -1093,6 +1099,7 @@ static void radio_task(void *arg)
         s_stop_requested = false;
         xSemaphoreGive(s_submit_lock);
         run_station(&s_worker.command);
+
     }
 }
 

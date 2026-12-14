@@ -9,10 +9,13 @@
 #include "esp_partition.h"
 #include "esp_spiffs.h"
 
-#define RADIO_FAVORITES_SLOT0 "/spiffs/radio-favorites-0.bin"
-#define RADIO_FAVORITES_SLOT1 "/spiffs/radio-favorites-1.bin"
+#ifndef OMNIA_RADIO_STORAGE_PATH
+#define OMNIA_RADIO_STORAGE_PATH "/spiffs"
+#endif
+#define RADIO_FAVORITES_SLOT0 OMNIA_RADIO_STORAGE_PATH "/radio-favorites-0.bin"
+#define RADIO_FAVORITES_SLOT1 OMNIA_RADIO_STORAGE_PATH "/radio-favorites-1.bin"
 #define RADIO_FAVORITES_HEADER_SIZE 20U
-#define RADIO_FAVORITES_VERSION 1U
+#define RADIO_FAVORITES_VERSION 2U
 
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
@@ -53,13 +56,14 @@ static uint32_t hash_byte(uint32_t hash, uint8_t value)
     return (hash ^ value) * 16777619U;
 }
 
-static uint32_t favorites_checksum(const omnia_radio_favorites_t *favorites)
+static uint32_t favorites_checksum(const omnia_radio_favorites_t *favorites, uint16_t version)
 {
     uint32_t hash = 2166136261U;
     hash = hash_byte(hash, (uint8_t)favorites->count);
     hash = hash_byte(hash, (uint8_t)(favorites->count >> 8U));
     for (size_t i = 0U; i < favorites->count; ++i) {
         const omnia_radio_favorite_t *item = &favorites->items[i];
+        if (version >= 2U) hash = hash_byte(hash, item->starred ? 1U : 0U);
         const size_t name_len = strlen(item->name);
         const size_t url_len = strlen(item->url);
         hash = hash_byte(hash, (uint8_t)name_len);
@@ -91,14 +95,18 @@ static bool load_slot(const char *path, omnia_radio_favorites_t *out,
     memset(out, 0, sizeof(*out));
     if (!read_exact(file, header, sizeof(header)) ||
         memcmp(header, s_magic, sizeof(s_magic)) != 0 ||
-        get_le16(&header[8]) != RADIO_FAVORITES_VERSION) goto done;
+        (get_le16(&header[8]) != 1U &&
+         get_le16(&header[8]) != RADIO_FAVORITES_VERSION)) goto done;
 
+    const uint16_t version = get_le16(&header[8]);
     const uint16_t count = get_le16(&header[10]);
     const uint32_t file_generation = get_le32(&header[12]);
     const uint32_t expected_checksum = get_le32(&header[16]);
     if (count > OMNIA_RADIO_FAVORITES_MAX) goto done;
 
     for (uint16_t i = 0U; i < count; ++i) {
+        uint8_t star = version == 1U ? 1U : 0U;
+        if (version >= 2U && (!read_exact(file, &star, 1U) || star > 1U)) goto done;
         uint8_t lengths[4];
         if (!read_exact(file, lengths, sizeof(lengths))) goto done;
         const uint16_t name_len = get_le16(lengths);
@@ -116,10 +124,11 @@ static bool load_slot(const char *path, omnia_radio_favorites_t *out,
         url[url_len] = '\0';
         if (!omnia_radio_favorites_upsert(out, name, url) ||
             out->count != (size_t)i + 1U) goto done;
+        out->items[i].starred = star != 0U; /* Preserve the old favorites on migration. */
     }
 
     if (fgetc(file) != EOF || ferror(file) ||
-        favorites_checksum(out) != expected_checksum) goto done;
+        favorites_checksum(out, version) != expected_checksum) goto done;
     *generation = file_generation;
     valid = true;
 
@@ -236,7 +245,7 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
     put_le16(&header[8], RADIO_FAVORITES_VERSION);
     put_le16(&header[10], (uint16_t)favorites->count);
     put_le32(&header[12], next_generation);
-    put_le32(&header[16], favorites_checksum(favorites));
+    put_le32(&header[16], favorites_checksum(favorites, RADIO_FAVORITES_VERSION));
 
     FILE *file = fopen(path, "wb");
     if (!file) {
@@ -251,7 +260,9 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         uint8_t lengths[4];
         put_le16(lengths, (uint16_t)name_len);
         put_le16(&lengths[2], (uint16_t)url_len);
-        ok = fwrite(lengths, 1U, sizeof(lengths), file) == sizeof(lengths) &&
+        const uint8_t star = item->starred ? 1U : 0U;
+        ok = fwrite(&star, 1U, 1U, file) == 1U &&
+             fwrite(lengths, 1U, sizeof(lengths), file) == sizeof(lengths) &&
              fwrite(item->name, 1U, name_len, file) == name_len &&
              fwrite(item->url, 1U, url_len, file) == url_len;
     }
