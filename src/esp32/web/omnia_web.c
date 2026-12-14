@@ -88,6 +88,9 @@ EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_radio_favorites_work;
 EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_name_json[OMNIA_RADIO_STATION_CAP * 2U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_url_json[OMNIA_RADIO_URL_CAP * 2U];
+/* Строка CSV-экспорта (Этап 2.1): экранирование удваивает кавычки — ×2. */
+EXT_RAM_BSS_ATTR static char s_radio_favorites_csv_line[
+    (OMNIA_RADIO_STATION_CAP + OMNIA_RADIO_URL_CAP) * 2U + 32U];
 EXT_RAM_BSS_ATTR static omnia_wifi_ap_t s_wifi_scan_aps[OMNIA_WIFI_SCAN_MAX];
 EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072];
 
@@ -204,6 +207,83 @@ bool omnia_web_backlight_applied(void)
 {
     return omnia_lcd_backlight_ready() &&
            omnia_lcd_get_backlight() == omnia_web_backlight_target();
+}
+
+/* ==========================================================================
+ *  Автозапуск при включении (Этап 2.1, NVS omnia_cfg)
+ * ==========================================================================
+ *
+ *  «Автозапуск при включении» (autoplay, по умолчанию ВКЛ) + последний
+ *  активный источник (last_src: ESP32_I2S/BT/USB-DAC) — при подаче питания
+ *  прошивка сама возвращает тракт и (для интернет-радио) возобновляет
+ *  последнюю станцию. Значения читаются лениво, как и яркость: NVS-ключ
+ *  может отсутствовать (первый запуск) — тогда дефолт ON / источник ESP32.
+ */
+#define OMNIA_WEB_AUTOPLAY_KEY  "autoplay"
+#define OMNIA_WEB_LAST_SRC_KEY  "last_src"
+
+static bool s_autoplay_loaded;
+static bool s_autoplay_on = true;    /* дефолт: автозапуск включён */
+static bool s_last_src_loaded;
+static uint8_t s_last_src = (uint8_t)OMNIA_SRC_ESP32_I2S;
+
+static void autoplay_load_once(void)
+{
+    if (s_autoplay_loaded && s_last_src_loaded) return;
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READONLY, &h) != ESP_OK) {
+        s_autoplay_loaded = true;
+        s_last_src_loaded = true;
+        return;
+    }
+    if (!s_autoplay_loaded) {
+        uint8_t on = 1U;
+        if (nvs_get_u8(h, OMNIA_WEB_AUTOPLAY_KEY, &on) == ESP_OK)
+            s_autoplay_on = (on != 0U);
+        s_autoplay_loaded = true;   /* ключа нет → остаётся дефолт ON */
+    }
+    if (!s_last_src_loaded) {
+        uint8_t src = (uint8_t)OMNIA_SRC_ESP32_I2S;
+        if (nvs_get_u8(h, OMNIA_WEB_LAST_SRC_KEY, &src) == ESP_OK)
+            s_last_src = src;
+        s_last_src_loaded = true;
+    }
+    nvs_close(h);
+}
+
+bool omnia_web_autoplay_enabled(void)
+{
+    autoplay_load_once();
+    return s_autoplay_on;
+}
+
+void omnia_web_set_autoplay(bool on)
+{
+    autoplay_load_once();
+    s_autoplay_on = on;
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, OMNIA_WEB_AUTOPLAY_KEY, on ? 1U : 0U) == ESP_OK)
+        (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+uint8_t omnia_web_last_source(void)
+{
+    autoplay_load_once();
+    return s_last_src;
+}
+
+void omnia_web_save_last_source(uint8_t src)
+{
+    autoplay_load_once();
+    if (src == s_last_src) return;
+    s_last_src = src;
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, OMNIA_WEB_LAST_SRC_KEY, src) == ESP_OK)
+        (void)nvs_commit(h);
+    nvs_close(h);
 }
 
 /* ==========================================================================
@@ -351,6 +431,10 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
     json_escape(radio_requested_raw, radio_requested_json,
                 sizeof(radio_requested_json));
 
+    /* Этап 2.1: битность/битрейт активного эфира для «Сейчас играет»
+     * и бейджа в полном статусе (малый срез light их не несёт). */
+    omnia_radio_status_t radio_status;
+    omnia_radio_get_status(&radio_status);
     const char *wifi_state = wifi_state_name(wifi.state);
     int n;
     if (fresh) {
@@ -367,7 +451,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
-            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\"},"
+            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
@@ -400,6 +484,8 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
             radio_station_id, radio_requested_json,
+            (unsigned)radio_status.bits_per_sample,
+            (unsigned)radio_status.bitrate_kbps,
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
             (unsigned)wifi.last_disconnect_reason, reason_json);
@@ -515,7 +601,7 @@ static esp_err_t h_state(httpd_req_t *req)
             return h_state_light(req);
         }
     }
-    char buf[2048];   /* sys-метрики OSD + wifi-детали + radio-идентичность (§7.2) */
+    char buf[2304];   /* sys-метрики OSD + wifi-детали + radio-идентичность (§7.2) */
     if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
@@ -636,7 +722,41 @@ static esp_err_t h_source(httpd_req_t *req)
         (s.source == (uint8_t)OMNIA_SRC_USB_DAC_UAC1 && !OMNIA_UI_ENABLE_USB_DAC)) {
         return send_err(req, OMNIA_WEB_ERR_UNSUPPORTED);
     }
-    return post_cmd(req, OMNIA_CMD_SET_I2S_SOURCE, &s, sizeof(s));
+    const esp_err_t err = post_cmd(req, OMNIA_CMD_SET_I2S_SOURCE, &s, sizeof(s));
+    /* Этап 2.1 (автозапуск): запоминаем последний РЕАЛЬНЫЙ источник —
+     * служебные «тишина» и «встроенный тон» возобновлять при включении
+     * не нужно (в тон OMNIA не должна стартовать сама). */
+    if (err == ESP_OK &&
+        s.source != (uint8_t)OMNIA_SRC_NONE_SILENCE &&
+        s.source != (uint8_t)OMNIA_SRC_INTERNAL_TONE) {
+        omnia_web_save_last_source(s.source);
+    }
+    return err;
+}
+
+/* GET/POST /api/autoplay (Этап 2.1): переключатель «Автозапуск при
+ * включении». POST — CSRF-защищён, тело {"on":true|false}. */
+static esp_err_t h_autoplay(httpd_req_t *req)
+{
+    char buf[64];
+    if (req->method == HTTP_GET) {
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"autoplay\":%s}",
+                 omnia_web_autoplay_enabled() ? "true" : "false");
+        return send_json(req, 200, buf);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on;
+    if (n < 0 || !omnia_web_json_bool(body, (size_t)n, "on", &on)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    omnia_web_set_autoplay(on);
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"autoplay\":%s}",
+             on ? "true" : "false");
+    return send_json(req, 200, buf);
 }
 
 /* POST /api/tone — стендовый тон. Старт больше НЕ ждёт подтверждения UNMUTE,
@@ -959,11 +1079,13 @@ static esp_err_t h_radio_get(httpd_req_t *req)
         "{\"ok\":true,\"state\":\"%s\",\"station\":\"%s\","
         "\"title\":\"%s\",\"error\":\"%s\",\"url\":\"%s\","
         "\"requested_url\":\"%s\",\"station_id\":\"%s\","
-        "\"codec\":\"%s\",\"bitrate_kbps\":%u,\"sample_rate_hz\":%lu,"
+        "\"codec\":\"%s\",\"bitrate_kbps\":%u,\"bits_per_sample\":%u,"
+        "\"sample_rate_hz\":%lu,"
         "\"content_type\":\"%s\",\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
         radio_state_name(w->status.state), w->station, w->title, w->error,
         w->url, w->requested_url, w->status.station_id, w->codec,
         (unsigned)w->status.bitrate_kbps,
+        (unsigned)w->status.bits_per_sample,
         (unsigned long)w->status.sample_rate_hz, w->content_type,
         w->custom_url_json, w->custom_name_json);
     return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)
@@ -1025,6 +1147,73 @@ static esp_err_t radio_favorites_send_m3u(httpd_req_t *req,
     return httpd_resp_send_chunk(req, NULL, 0U);
 }
 
+/* Экспорт CSV (Этап 2.1, ё-радио / Youradio_Omnia_ESP32S3): строки
+ * «Название;URL», UTF-8, без BOM; поле в кавычках, если содержит ; " CR LF,
+ * внутренняя кавычка удваивается (RFC 4180). Потоковый вывод чанками. */
+static bool radio_favorites_csv_needs_quote(const char *s)
+{
+    for (; s && *s; ++s)
+        if (*s == ';' || *s == '"' || *s == '\r' || *s == '\n') return true;
+    return false;
+}
+
+static int radio_favorites_csv_line(char *out, size_t cap,
+                                    const char *name, const char *url)
+{
+    if (!out || cap < 4U) return -1;
+    size_t pos = 0U;
+    const char *fields[2] = { name ? name : "", url ? url : "" };
+    for (unsigned f = 0U; f < 2U; ++f) {
+        if (f) {
+            if (pos + 1U >= cap) return -1;
+            out[pos++] = ';';
+        }
+        const bool quote = radio_favorites_csv_needs_quote(fields[f]);
+        if (quote) {
+            if (pos + 1U >= cap) return -1;
+            out[pos++] = '"';
+        }
+        for (const char *p = fields[f]; *p; ++p) {
+            if (quote && *p == '"') {
+                if (pos + 2U >= cap) return -1;
+                out[pos++] = '"';
+                out[pos++] = '"';
+            } else {
+                if (pos + 1U >= cap) return -1;
+                out[pos++] = *p;
+            }
+        }
+        if (quote) {
+            if (pos + 1U >= cap) return -1;
+            out[pos++] = '"';
+        }
+    }
+    if (pos + 2U >= cap) return -1;
+    out[pos++] = '\r';
+    out[pos++] = '\n';
+    out[pos] = '\0';
+    return (int)pos;
+}
+
+static esp_err_t radio_favorites_send_csv(httpd_req_t *req,
+                                          const omnia_radio_favorites_t *favorites)
+{
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=omnia-radio-favorites.csv");
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        const omnia_radio_favorite_t *item = &favorites->items[i];
+        const int n = radio_favorites_csv_line(s_radio_favorites_csv_line,
+                                               sizeof(s_radio_favorites_csv_line),
+                                               item->name, item->url);
+        if (n < 0 || httpd_resp_send_chunk(req, s_radio_favorites_csv_line,
+                                           n) != ESP_OK)
+            return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0U);
+}
+
 static esp_err_t h_radio_favorites_get(httpd_req_t *req)
 {
     const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
@@ -1035,6 +1224,7 @@ static esp_err_t h_radio_favorites_get(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK)
         (void)httpd_query_key_value(query, "format", format, sizeof(format));
     if (strcmp(format, "m3u") == 0) return radio_favorites_send_m3u(req, favorites);
+    if (strcmp(format, "csv") == 0) return radio_favorites_send_csv(req, favorites);
     if (strcmp(format, "json") == 0)
         httpd_resp_set_hdr(req, "Content-Disposition",
                            "attachment; filename=omnia-radio-favorites.json");
@@ -1250,6 +1440,8 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/mute",     .method = HTTP_POST, .handler = h_mute,       .user_ctx = NULL },
         { .uri = "/api/fs",       .method = HTTP_POST, .handler = h_fs,         .user_ctx = NULL },
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
+        { .uri = "/api/autoplay", .method = HTTP_GET,  .handler = h_autoplay,   .user_ctx = NULL },
+        { .uri = "/api/autoplay", .method = HTTP_POST, .handler = h_autoplay,   .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_GET,  .handler = h_radio_get, .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_POST, .handler = h_radio_post,.user_ctx = NULL },

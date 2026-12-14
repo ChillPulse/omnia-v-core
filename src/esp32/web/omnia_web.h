@@ -39,6 +39,14 @@ esp_err_t omnia_web_build_state(char *out, size_t cap);
 uint8_t omnia_web_backlight_target(void);
 bool omnia_web_backlight_applied(void);
 
+/* Автозапуск при включении (Этап 2.1): переключатель «Автозапуск» (NVS
+ * omnia_cfg/autoplay, дефолт ON) и последний активный источник (last_src).
+ * main.c при подаче питания возвращает тракт и возобновляет эфир. */
+bool omnia_web_autoplay_enabled(void);
+void omnia_web_set_autoplay(bool on);
+uint8_t omnia_web_last_source(void);
+void omnia_web_save_last_source(uint8_t src);
+
 /* Разрешён ли Origin для WebSocket: свой адрес (IP, omnia.local, mDNS-имя)
  * либо localhost. Чужие origin отбиваются — это CSRF-защита WS-канала. */
 bool omnia_web_origin_allowed(const char *origin);

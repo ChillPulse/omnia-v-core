@@ -22,6 +22,51 @@ static const char *TAG = "omnia_main";
 
 static omnia_static_pools_t g_static_pools;
 
+/* Этап 2.1 (автозапуск): возобновление последнего эфира после подачи питания.
+ * Отдельная задача — строка URL до 1024 Б не должна жить в стеке app_main.
+ * Условия: переключатель «Автозапуск» включён, последний источник — ESP32
+ * (радио играет именно через него; Bluetooth/USB-DAC восстанавливает источник,
+ * но не эфир), станция сохранена. Ждём STA-коннект Wi-Fi до ~60 с, затем Play;
+ * в AP-режиме (нет STA) молча выходим — «эфир в никуда» не включаем. */
+static void autoplay_task(void *arg)
+{
+    (void)arg;
+    if (!omnia_web_autoplay_enabled()) {
+        vTaskDelete(NULL);
+        return;
+    }
+    if (omnia_web_last_source() != (uint8_t)OMNIA_SRC_ESP32_I2S) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    char url[OMNIA_RADIO_URL_CAP];
+    char name[OMNIA_RADIO_STATION_CAP];
+    omnia_radio_get_last(url, sizeof(url), name, sizeof(name));
+    if (url[0] == '\0') {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    for (int i = 0; i < 120; ++i) {          /* до ~60 с на STA/DHCP */
+        omnia_wifi_status_t wifi;
+        omnia_wifi_get_status(&wifi);
+        if (wifi.sta_connected) break;
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    omnia_wifi_status_t wifi;
+    omnia_wifi_get_status(&wifi);
+    if (!wifi.sta_connected) {
+        ESP_LOGW(TAG, "Автозапуск: Wi-Fi (STA) не подключился — эфир не возобновляем");
+        vTaskDelete(NULL);
+        return;
+    }
+    if (omnia_radio_play(url, name) == ESP_OK)
+        ESP_LOGI(TAG, "Автозапуск: возобновляем эфир «%s»", name);
+    vTaskDelete(NULL);
+    return;
+}
+
 static void on_usb_vbus_hotplug(bool vbus_present, uint8_t active_usb_port)
 {
     if (vbus_present && active_usb_port == 1U) {
@@ -121,6 +166,26 @@ void app_main(void)
         (void)omnia_at32_load_default_studio_profile();
         (void)omnia_at32_set_volume(-24.0f, 0.0f, 0.0f, 40U);
         /* До явной стендовой команды DAC_XSMT остаётся в mute. */
+
+        /* Этап 2.1 (автозапуск): возвращаем последний активный источник — OMNIA
+         * стартует в том же тракте, что была выключена (ESP32 / Bluetooth /
+         * USB-DAC). Служебные «тишина» и «тон» не восстанавливаем. */
+        const uint8_t autoplay_src = omnia_web_last_source();
+        if (omnia_web_autoplay_enabled() &&
+            (autoplay_src == (uint8_t)OMNIA_SRC_ESP32_I2S ||
+             autoplay_src == (uint8_t)OMNIA_SRC_BT_I2S3_ASRC ||
+             autoplay_src == (uint8_t)OMNIA_SRC_USB_DAC_UAC1)) {
+            const omnia_cmd_source_t src_cmd = {
+                .source = autoplay_src,
+                .tone_freq_hz = 1000.0f,
+                .tone_level_dbfs = -12.0f,
+            };
+            if (omnia_at32_send_cmd_sync(OMNIA_CMD_SET_I2S_SOURCE, &src_cmd,
+                                         (uint16_t)sizeof(src_cmd), 400U) == ESP_OK) {
+                ESP_LOGI(TAG, "Автозапуск: источник #%u восстановлен из NVS",
+                         (unsigned)autoplay_src);
+            }
+        }
     } else {
         ESP_LOGW(TAG, "Ожидание подключения платы AT32F403 по UART1 (GPIO7/GPIO8)...");
     }
@@ -136,6 +201,11 @@ void app_main(void)
     if (ret == ESP_OK) {
         ret = omnia_web_start();
         if (ret != ESP_OK) ESP_LOGW(TAG, "Web-UI не запущен: %s", esp_err_to_name(ret));
+        /* Этап 2.1: возобновление последней станции при автозапуске (задача
+         * сама выходит, если автозапуск выключен или станции нет). */
+        if (xTaskCreate(autoplay_task, "omnia_autoplay", 4096, NULL, 2, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "Задача автозапуска не создана");
+        }
     } else {
         ESP_LOGW(TAG, "Wi-Fi не запущен: %s", esp_err_to_name(ret));
     }

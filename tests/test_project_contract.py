@@ -1692,11 +1692,12 @@ class ProjectContract(unittest.TestCase):
         for heavy in ('uxTaskGetSystemState', 'vTaskGetRunTimeStats',
                       'heap_caps_print_heap_info', 'esp_get_free_heap_size'):
             self.assertNotIn(heavy, web)
-        # Буфер состояния обязан вмещать JSON с sys-полями и radio-идентичностью
-        # (§7.2) — иначе обрезка на /api/state и в WS-пуше.
-        self.assertIn('char buf[2048];', web)
+        # Буфер состояния обязан вмещать JSON с sys-полями, radio-идентичностью
+        # (§7.2) и полями битности/битрейта (Этап 2.1) — иначе обрезка на
+        # /api/state и в WS-пуше.
+        self.assertIn('char buf[2304];', web)
         ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
-        self.assertIn('#define OMNIA_WS_TX_MAX          2048U', ws)
+        self.assertIn('#define OMNIA_WS_TX_MAX          2304U', ws)
         # esp_driver_tsens подключается только если он есть в дереве IDF:
         # в IDF 5.3 это отдельный компонент, в старой ветке PlatformIO — часть driver.
         cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
@@ -1713,6 +1714,101 @@ class ProjectContract(unittest.TestCase):
         storage = (ROOT / 'src/at32/spi_flash_sfdp.c').read_text()
         self.assertIn('#if 0', storage)
         self.assertIn('quarantined legacy implementation', storage)
+
+    def test_stage2_1_unified_start_flagship_and_playlist(self):
+        """Этап 2.1: единый стартовый watchdog (10 с, без 35-с циклов
+        Auto-Heal), yield от task_wdt, пакетное чтение 16 КиБ, флагманские
+        бейджи битности/битрейта, FLAC-фильтр по тегам, CSV ё-радио и
+        автозапуск последней станции/источника при подаче питания."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        radio_h = (ROOT / 'src/esp32/web/omnia_radio.h').read_text()
+        wd_h = (ROOT / 'src/esp32/web/omnia_start_watchdog.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        web_h = (ROOT / 'src/esp32/web/omnia_web.h').read_text()
+        parser = (ROOT / 'src/esp32/web/omnia_radio_parser.c').read_text()
+        fav = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        main_c = (ROOT / 'src/esp32/main.c').read_text()
+
+        # --- 1) Единый стартовый watchdog: снятие капа только после
+        # устойчивого PLAYING (гейт prebuffer-буфера), не по первому кадру.
+        write_block = radio[radio.index('static void write_pcm_s32('):
+                            radio.index('static session_codec_t detect_session_codec(')]
+        self.assertNotIn('omnia_start_wd_started', write_block,
+                         'кап снимается только в radio_decoder_task')
+        self.assertIn(
+            'stream_active(generation) && !omnia_audio_pcm_is_buffering()) {',
+            radio)
+        self.assertIn('const bool buffering_stuck = s_start_wd.start_completed',
+                      radio,
+                      'BUFFERING-watchdog на старте выключен (не хватает старт)')
+        ah = radio[radio.index('static bool autoheal_wait('):
+                   radio.index('static void run_station(')]
+        self.assertIn('if (!s_start_wd.start_completed)', ah,
+                      'до устойчивого PLAYING — не цикл 5×700мс, а стартовые правила')
+        self.assertIn('omnia_start_wd_take_fast_reconnect', ah)
+        self.assertIn('Старт эфира не удался: %s — поток остановлен', ah)
+        self.assertIn('пока start_completed == false', wd_h)
+        # Кап/окно 10 с и 1 быстрый реконнект остаются в чистом watchdog.
+        self.assertIn('OMNIA_START_TIMEOUT_US', wd_h)
+        self.assertIn('if (!autoheal_wait(cmd->generation, &reconnect_retries',
+                      radio[radio.index('static void run_station('):])
+
+        # --- 2) task_wdt на Core 1: уступка каждые ≥10 мс активной работы.
+        self.assertRegex(radio, r'#define RADIO_DECODER_YIELD_INTERVAL_US')
+        self.assertIn('yield_now_us - last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US',
+                      radio)
+        self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
+
+        # --- 3) Пакетное чтение TLS 16 КиБ без искусственных пауз.
+        self.assertRegex(radio, r'#define RADIO_HTTP_READ_BYTES\s+16384U')
+        self.assertIn('sizeof(s_worker.http_read_scratch)', radio)
+
+        # --- 4) Флагманские бейджи: bits_per_sample + bitrate_kbps везде.
+        self.assertIn('uint8_t  bits_per_sample;', radio_h)
+        self.assertIn('s_plugin_format.valid_bits', radio)
+        self.assertIn('s_state.bits_per_sample = 16U', radio)      # MP3
+        self.assertIn('radio_status.bits_per_sample', web)         # /api/state
+        self.assertIn('\\"bits_per_sample\\":%u', web)             # /api/radio
+        self.assertIn('icy-br', parser)
+        self.assertIn('bits_per_sample', ui)
+        self.assertIn('FLAC|ALAC|WAV|AIFF|APE', ui)
+        for token in ('-BIT', ' KBPS', ' КГЦ'):
+            self.assertIn(token, ui)
+
+        # --- 5) FLAC-фильтр по codec + названию + тегам.
+        self.assertIn('station.tags', ui)
+        self.assertIn('entry.flac', ui)
+        self.assertIn('format === "flac"', ui)
+
+        # --- 6) CSV ё-радио: импорт в парсере плейлистов + экспорт из API.
+        self.assertIn('csv_detect_delim', fav)
+        self.assertIn('csv_split_line', fav)
+        self.assertIn('playlist_append_csv', fav)
+        self.assertIn('strcmp(format, "csv")', web)
+        self.assertIn('radio_favorites_send_csv', web)
+        self.assertIn('radioExport("csv")', ui)
+        self.assertIn('.csv', ui)   # input accept
+
+        # --- 7) Автозапуск: NVS-ключи, API, задача возобновления.
+        self.assertIn('#define OMNIA_WEB_AUTOPLAY_KEY', web)
+        self.assertEqual(web.count('"/api/autoplay"'), 2, 'GET + POST')
+        h_auto = web[web.index('static esp_err_t h_autoplay('):
+                     web.index('/* POST /api/tone')]
+        self.assertIn('check_csrf', h_auto)
+        self.assertIn('omnia_web_autoplay_enabled', web_h)
+        self.assertIn('omnia_web_save_last_source', web_h)
+        self.assertIn('radio_save_last_station', radio)
+        self.assertIn('void omnia_radio_get_last(', radio_h)
+        self.assertIn('static void autoplay_task(', main_c)
+        self.assertIn('xTaskCreate(autoplay_task', main_c)
+        self.assertIn('omnia_radio_get_last(url', main_c)
+        self.assertIn('id="autoplaySw"', ui)
+        self.assertIn('api("/api/autoplay"', ui)
+        # h_source запоминает последний источник (после успешной команды).
+        h_src = web[web.index('static esp_err_t h_source('):
+                    web.index('static esp_err_t h_autoplay(')]
+        self.assertIn('omnia_web_save_last_source(s.source)', h_src)
 
 
 if __name__ == '__main__':

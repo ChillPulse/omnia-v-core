@@ -65,9 +65,12 @@ bool omnia_radio_favorites_parse_request(const char *json, size_t len,
                                          omnia_radio_favorites_t *items);
 
 /* Пакетный импорт всего плейлиста одним телом запроса (batch import):
- * M3U/M3U8 (#EXTINF + URL-строки) либо JSON (массив станций или объект
+ * M3U/M3U8 (#EXTINF + URL-строки), JSON (массив станций или объект
  * {"items"|"favorites"|"stations":[…]}, ключи name/station/title и
- * url/url_resolved). Пишет полный список в `items` (дедупликация по URL);
+ * url/url_resolved) либо CSV ё-радио / Youradio (Этап 2.1):
+ * «Название;URL» / «Название;URL;Жанр», UTF-8, разделитель ; или ,
+ * автоопределяется, кавычки экранируются по RFC 4180 ("" внутри "...").
+ * Пишет полный список в `items` (дедупликация по URL);
  * вызыватель сохраняет его на Flash одной записью. Возвращает false для
  * нераспознанного/пустого тела; при переполнении ёмкости возвращает false
  * и, если передан `too_many`, выставляет его в true. */

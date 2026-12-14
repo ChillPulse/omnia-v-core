@@ -33,6 +33,10 @@ typedef struct {
     uint32_t icy_audio_left;
     uint32_t icy_meta_left;
     bool icy_length_next;
+    /* Этап 2.1: icy-br / icy-bitrate — заявленный станцией битрейт, кбит/с
+     * (0 = заголовок не приходил). Подсказка для /api/radio, пока поток не
+     * измерен скользящим окном по входным байтам. */
+    uint16_t bitrate_kbps;
     char icy_metadata[OMNIA_RADIO_ICY_METADATA_CAP];
     size_t icy_metadata_len;
     char title[OMNIA_RADIO_TITLE_CAP];

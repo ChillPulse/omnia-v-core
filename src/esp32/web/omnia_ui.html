@@ -419,8 +419,9 @@
     <div class="favorite-actions">
       <button id="radioExportJson">Экспорт JSON</button>
       <button id="radioExportM3u">Экспорт M3U</button>
-      <label class="favorite-import">Импорт JSON/M3U
-        <input id="radioImportFile" type="file" accept=".json,.m3u,.m3u8,.txt,application/json,audio/x-mpegurl">
+      <button id="radioExportCsv">Экспорт CSV</button>
+      <label class="favorite-import">Импорт JSON/M3U/CSV
+        <input id="radioImportFile" type="file" accept=".json,.m3u,.m3u8,.txt,.csv,application/json,audio/x-mpegurl,text/csv">
       </label>
       <button id="radioClearFavorites" class="danger">Очистить</button>
     </div>
@@ -578,6 +579,13 @@
 
   <section class="card">
     <div class="lbl">Автоматика и пульт</div>
+    <div class="mclk-row">
+      <div>
+        <div>Автозапуск при включении</div>
+        <div class="note">После подачи питания OMNIA сама возвращает источник и возобновляет последний эфир.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="autoplaySw"><span></span></label>
+    </div>
     <div class="mclk-row">
       <div>
         <div>Авто-триггер USB-DAC</div>
@@ -1058,6 +1066,7 @@ function renderPlayerOffline(){
   $("pBar").style.width = "0%";
   $("pPos").textContent = "—:—";
   $("pFs").textContent = "—";
+  $("pFs").classList.toggle("hide", false);   /* вне эфира Fs-бейдж снова виден */
   $("pChain").textContent = "нет связи";
   $("pChain").classList.add("warn");
 }
@@ -1110,13 +1119,31 @@ function renderPlayer(){
   $("pPlay").title = radioLive ? (radioPaused ? "Продолжить радио" : "Пауза радио")
     : (radioLastSelection ? "Играть последнюю станцию"
                           : (muted ? "Играть (снять MUTE)" : "Пауза (MUTE тракта)"));
-  const radioFormat = radioData && radioData.codec
-    ? radioData.codec + (radioData.bitrate_kbps ? " · " + radioData.bitrate_kbps + " kbps" : "")
-    : (radioData && radioData.state === "error" ? "ошибка кодека" : "MP3 · ожидание фрейма");
+  /* Этап 2.1 (Hi-End бейдж «Сейчас играет»): lossless — «FLAC • 24-BIT •
+   * 96.0 КГЦ» (битность bits_per_sample из заголовка формата), сжатые —
+   * «AAC • 320 KBPS • 48.0 КГЦ» (битрейт из icy-br/скользящего окна). */
+  let radioFormat;
+  if (radioData && radioData.codec) {
+    const codec = String(radioData.codec).toUpperCase();
+    const streamHz = Number(radioData.sample_rate_hz || 0);
+    const rate = streamHz ? (streamHz / 1000).toFixed(1) + " КГЦ" : "";
+    const lossless = /^(FLAC|ALAC|WAV|AIFF|APE)$/i.test(String(radioData.codec));
+    if (lossless) {
+      const bits = Number(radioData.bits_per_sample || 0);
+      radioFormat = [codec, bits ? bits + "-BIT" : "", rate].filter(Boolean).join(" • ");
+    } else {
+      const kbps = Number(radioData.bitrate_kbps || 0);
+      radioFormat = [codec, kbps ? kbps + " KBPS" : "", rate].filter(Boolean).join(" • ");
+    }
+  } else {
+    radioFormat = radioData && radioData.state === "error" ? "ошибка кодека" : "MP3 · ожидание фрейма";
+  }
   $("pCodec").textContent = radioPlaying ? radioFormat : "PCM 24-bit";
   /* For radio, show the frequency from the decoded MP3 frame, not an estimate. */
   const streamFs = radioPlaying ? Number(radioData.sample_rate_hz || 0) : Number(st.fs_hz || 0);
   $("pFs").textContent = streamFs ? (streamFs / 1000).toFixed(1) + " кГц" : "Fs —";
+  /* В эфире частота уже внутри бейджа pCodec — дубль pFs скрываем. */
+  $("pFs").classList.toggle("hide", !!radioPlaying);
   $("pChain").textContent = st.bit_perfect
     ? "BIT-PERFECT DIRECT"
     : "PCM → DSP → 24-bit";
@@ -1228,7 +1255,8 @@ async function radioPlay(url, name, save){
   if (!radioIsHttpUrl(url)){ toast("Нужен URL HTTP или HTTPS", "bad"); return; }
   radioLastSelection = {url, name};
   radioData = {state:"connecting", station:name, title:"", url:url,
-    codec:"", bitrate_kbps:0, sample_rate_hz:0, content_type:"", error:""};
+    codec:"", bitrate_kbps:0, bits_per_sample:0, sample_rate_hz:0,
+    content_type:"", error:""};
   render();
   /* Флагманский Play: звук начинается сразу — если тракт замьючен, снимаем
    * MUTE параллельно со стартом (прошивка сделает это и на своей стороне). */
@@ -1332,7 +1360,11 @@ function radioRenderSearchResults(){
    * MP3» — полезные потоки с иными кодеками не отсеиваются одной фразой. */
   const format = $("radioFormat").value || "all";
   const visible = radioSearchResults.filter(entry => {
-    if (format !== "all" && entry.format !== format) return false;
+    if (format === "flac") {
+      /* Этап 2.1: FLAC-фильтр шире codec === "flac" — тег/название со
+       * словом flac тоже считаются lossless-станцией. */
+      if (!(entry.flac || entry.format === "flac")) return false;
+    } else if (format !== "all" && entry.format !== format) return false;
     if (query && !entry.name.toLowerCase().includes(query) &&
         !entry.details.toLowerCase().includes(query)) return false;
     return true;
@@ -1364,14 +1396,21 @@ async function radioSearch(){
     radioSearchResults = (Array.isArray(stations) ? stations : []).map(station => {
       const codec = String(station.codec || "").toLowerCase();
       const urlValue = station.url_resolved || station.url || "";
+      const tags = String(station.tags || "");
       return {
         name: station.name || urlValue || "Станция",
         url: urlValue,
-        details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "", station.country]
-          .filter(Boolean).join(" · "),
+        tags: tags,
+        details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "",
+                  station.country, tags].filter(Boolean).join(" · "),
         format: codec.includes("mp3") || codec.includes("mpeg") ? "mp3"
           : (codec.includes("aac") ? "aac"
-          : (codec.includes("flac") ? "flac" : "other"))
+          : (codec.includes("flac") ? "flac" : "other")),
+        /* Этап 2.1: lossless-фильтр по codec + названию + тегам — так в выдачу
+         * попадают JB Radio-2, Mother Earth Radio, Naim, SuperStereo и др.,
+         * у которых codec ≠ "FLAC", а FLAC заявлен в имени/тегах. */
+        flac: (codec + " " + String(station.name || "") + " " + tags)
+          .toLowerCase().includes("flac")
       };
     }).filter(entry => radioIsHttpUrl(entry.url));
     if (!radioSearchResults.length){ box.textContent = "Ничего не найдено."; return; }
@@ -1381,7 +1420,7 @@ async function radioSearch(){
 function radioExport(format){
   window.location.href = "/api/radio/favorites?format=" + encodeURIComponent(format);
 }
-/* Пакетный импорт: файл (.json/.m3u) уходит на устройство одним запросом
+/* Пакетный импорт: файл (.json/.m3u/.csv — CSV в формате ё-радио) уходит на устройство одним запросом
  * (POST /api/radio/favorites/import), разбирается там целиком и сохраняется
  * одной записью на Flash. Никаких циклов «по станции за запрос» с их
  * таймаутами и искусственных потолков в 50 станций. */
@@ -1433,6 +1472,9 @@ $("radioSavePlay").onclick = async () => {
 };
 $("radioExportJson").onclick = () => radioExport("json");
 $("radioExportM3u").onclick = () => radioExport("m3u");
+/* Этап 2.1: CSV ё-радио / Youradio — экспорт и импорт теми же кнопками,
+ * что JSON/M3U (импорт уходит на POST /favorites/import целиком). */
+$("radioExportCsv").onclick = () => radioExport("csv");
 $("radioImportFile").onchange = async event => {
   const file = event.target.files && event.target.files[0];
   event.target.value = "";
@@ -1869,6 +1911,24 @@ $("mclkSw").onchange = async e => {
   try { await api("/api/mclk", {on:want}); toast("MCLK " + (want?"включён":"выключен"), "good"); }
   catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
   finally { e.target.disabled = false; await tick(); }
+};
+
+/* Этап 2.1: «Автозапуск при включении» — состояние живёт в NVS прошивки,
+ * поэтому грузим его с устройства при старте UI (не из localStorage). */
+(async () => {
+  try {
+    const r = await api("/api/autoplay");
+    $("autoplaySw").checked = !!(r && r.autoplay);
+  } catch(e){ /* устройство недоступно — переключатель останется выключенным */ }
+})();
+$("autoplaySw").onchange = async e => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    await api("/api/autoplay", {on:want});
+    toast("Автозапуск " + (want ? "включён" : "выключен"), "good");
+  } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
+  finally { e.target.disabled = false; }
 };
 
 /* Внутренний тон AT32 — это просто переключение входа на OMNIA_SRC_INTERNAL_TONE:
