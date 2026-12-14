@@ -27,7 +27,8 @@ static const char *TAG = "omnia_ws";
 #define OMNIA_WS_MAX_RATE_MS     40U
 /* Входящий кадр: UI шлёт только короткие служебные сообщения. */
 #define OMNIA_WS_RX_MAX          256U
-#define OMNIA_WS_TX_MAX          1280U   /* тот же JSON состояния, что у GET /api/state */
+#define OMNIA_WS_TX_MAX          2048U   /* тот же JSON состояния, что у GET /api/state
+                                          * (с запасом на radio-идентичность §7.2) */
 
 static httpd_handle_t    s_server;
 static char              s_ws_session_marker;

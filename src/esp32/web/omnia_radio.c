@@ -48,6 +48,16 @@ static const char *TAG = "omnia_radio";
 #define RADIO_NVS_URL                  "user_url"
 #define RADIO_NVS_NAME                 "user_name"
 #define RADIO_PCM_SAMPLES_PER_FRAME    1152U
+/* Аудит §3.6 (P1): отсутствие входных данных дольше 8 с подряд при живом
+ * сокете — реальный обрыв сессии. Короткий таймаут esp_http_client_read()
+ * (200 мс при паузе сервера или полном PSRAM-кольце) фатальным НЕ считается. */
+#define RADIO_HTTP_STALL_TIMEOUT_US    (8LL * 1000000LL)
+/* Аудит §3.6 (P1): 10 с непрерывно здорового воспроизведения сбрасывают
+ * счётчик переподключений — autoheal лечит сессию «бесконечно» (24/7). */
+#define RADIO_AUTO_HEAL_HEALTHY_RESET_US (10LL * 1000000LL)
+/* Аудит §7.1 (P1): BUFFERING без прогресса дольше 6 с после MP3 lock —
+ * watchdog с диагностикой этапов вместо вечного BUFFERING. */
+#define RADIO_BUFFERING_WATCHDOG_US   (6LL * 1000000LL)
 
 typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
 typedef struct {
@@ -337,6 +347,12 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     omnia_audio_pcm_stream_reset(false);
     compressed_ring_reset(s_submit_generation);
 
+    /* Аудит §7.2: идентичность станции — детерминированная от ИСХОДНОГО
+     * запрошенного URL (FNV-1a 64). Редиректы меняют только рабочий
+     * s_worker.url; эти поля не перезаписываются никогда. */
+    char station_id[OMNIA_STATION_ID_CAP];
+    omnia_station_id_from_url(s_submit_command.url, station_id);
+
     portENTER_CRITICAL(&s_state_mux);
     s_state.state = (kind == RADIO_CMD_PLAY) ? OMNIA_RADIO_CONNECTING : OMNIA_RADIO_STOPPED;
     s_state.error[0] = '\0';
@@ -348,6 +364,9 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     if (kind == RADIO_CMD_PLAY) {
         copy_text(s_state.url, sizeof(s_state.url), s_submit_command.url);
         copy_text(s_state.station, sizeof(s_state.station), s_submit_command.station);
+        copy_text(s_state.requested_url, sizeof(s_state.requested_url),
+                  s_submit_command.url);
+        copy_text(s_state.station_id, sizeof(s_state.station_id), station_id);
     }
     portEXIT_CRITICAL(&s_state_mux);
 
@@ -426,6 +445,10 @@ static bool content_type_is_unsupported(const char *content_type)
     return false;
 }
 
+/* ЕДИНСТВЕННЫЙ контроллер частоты радио (аудит §5.3, P1): полная транзакция
+ * MUTE → drain/reset (omnia_audio_set_sample_rate чистит PCM-ring) → SET_FS →
+ * UNMUTE. Ручной SET_FS из веба во время эфира запрещён (h_fs → 409), а вне
+ * эфира omnia_radio_sync_fs() синхронизирует s_fs_hz до первого кадра. */
 static esp_err_t set_audio_rate(uint32_t hz)
 {
     if (hz != 44100U && hz != 48000U) return ESP_ERR_NOT_SUPPORTED;
@@ -463,6 +486,9 @@ static esp_err_t set_audio_rate(uint32_t hz)
     }
     return err;
 }
+
+/* Диагностика buffering-watchdog (определена ниже, перед autoheal_wait). */
+static size_t compressed_ring_used(void);
 
 static void write_decoded_pcm(const int16_t *pcm, int samples, int channels,
                               uint32_t hz, uint32_t bitrate_kbps,
@@ -524,6 +550,10 @@ static void radio_decoder_task(void *arg)
     bool pcm_stream_ready = false;
     bool mp3_frame_seen = false;
     int64_t first_audio_us = 0;
+    /* Остаток ID3v2-тега, который ещё надо выплюнуть из кольца (аудит §7.1). */
+    uint32_t id3_skip_remaining = 0U;
+    /* Дедлайн buffering-watchdog: 0 = не взведён (аудит §7.1). */
+    int64_t buffer_fill_deadline_us = 0;
     mp3dec_init(&s_mp3);
 
     for (;;) {
@@ -533,6 +563,8 @@ static void radio_decoder_task(void *arg)
             pcm_stream_ready = false;
             mp3_frame_seen = false;
             first_audio_us = 0;
+            id3_skip_remaining = 0U;
+            buffer_fill_deadline_us = 0;
             mp3dec_init(&s_mp3);
             /* Queue submission disabled PCM writes. We are now the sole decoder
              * and have left any old write loop, so this epoch is safe to flush. */
@@ -549,7 +581,10 @@ static void radio_decoder_task(void *arg)
         const size_t available = compressed_ring_peek(
             s_decode_window, sizeof(s_decode_window), generation, &eof);
         if (current_stream_generation() != generation) continue;
-        if (available > 0U && first_audio_us == 0) first_audio_us = esp_timer_get_time();
+        /* Пропуск ID3v2 не считается ожиданием кодека: пока идёт тег, лимит
+         * «MP3 lock» не взводится (см. сброс first_audio_us ниже). */
+        if (available > 0U && first_audio_us == 0 && id3_skip_remaining == 0U)
+            first_audio_us = esp_timer_get_time();
         /* Check on every pass, including the full-window no-sync path below:
          * a continuous stream of non-MP3 bytes must not postpone the codec
          * error just because the compressed ring never becomes empty. */
@@ -558,11 +593,63 @@ static void radio_decoder_task(void *arg)
             fail_stream(generation, "Неподдерживаемый кодек: радиопоток должен быть MP3 Layer III");
             continue;
         }
+
+        /* Аудит §7.1 (P1): «MP3 locked», но порог старта PCM не набирается —
+         * 6 с без прогресса → диагностика этапов и понятный ERROR вместо
+         * вечного BUFFERING (залипание). Пауза и идущий ID3-пропуск — не
+         * зависание: дедлайн заново взводится после них. */
+        const bool buffering_stuck = pcm_stream_ready && !s_paused &&
+            id3_skip_remaining == 0U && omnia_audio_pcm_is_buffering();
+        if (buffering_stuck) {
+            const int64_t now = esp_timer_get_time();
+            if (buffer_fill_deadline_us == 0) {
+                buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
+            } else if (now >= buffer_fill_deadline_us) {
+                ESP_LOGW(TAG, "BUFFERING watchdog (6 с): PCM-порог не набран — "
+                         "compressed=%u Б, pcm=%u фр., http=%d, mp3_frame=%d, "
+                         "поколение=%u",
+                         (unsigned)compressed_ring_used(),
+                         (unsigned)omnia_audio_pcm_filled_frames(),
+                         s_worker.http_status, mp3_frame_seen ? 1 : 0,
+                         (unsigned)generation);
+                fail_stream(generation, "Буферизация зависла: PCM-порог не набран за 6 с — поток остановлен");
+                continue;
+            }
+        } else {
+            buffer_fill_deadline_us = 0;  /* прогресс/пауза/пропуск — снимаем */
+        }
+
         if (available == 0U) {
             /* Reset decoder reservoir state at a clean stream boundary, even
              * when EOF followed an exact frame boundary with no tail bytes. */
-            if (eof) mp3dec_init(&s_mp3);
+            if (eof) {
+                mp3dec_init(&s_mp3);
+                id3_skip_remaining = 0U;  /* тег оборван на EOF — не тащим дальше */
+            }
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+            continue;
+        }
+
+        /* Аудит §7.1 (P1): ID3v2 любого размера — в начале потока и между
+         * кадрами — пропускается точно по размеру тега. Иначе большой
+         * APIC-файл съедает лимит «MP3 lock» либо крутится в no-sync discard,
+         * и сессия умирает в BUFFERING/ERROR на валидном MP3-потоке. */
+        if (id3_skip_remaining == 0U && available >= RADIO_ID3V2_HEADER_BYTES) {
+            const uint32_t tag_size = omnia_mp3_id3v2_size(s_decode_window, available);
+            if (tag_size > 0U) {
+                first_audio_us = 0;   /* пропуск тега — не ожидание кодека */
+                id3_skip_remaining = tag_size;
+                ESP_LOGI(TAG, "ID3v2: тег %u Б — пропускаем перед MP3 sync",
+                         (unsigned)tag_size);
+            }
+        }
+        if (id3_skip_remaining > 0U) {
+            const size_t take = (available < (size_t)id3_skip_remaining)
+                ? available : (size_t)id3_skip_remaining;
+            if (!compressed_ring_consume(take, generation)) continue;
+            id3_skip_remaining -= (uint32_t)take;
+            if (id3_skip_remaining == 0U)
+                ESP_LOGI(TAG, "ID3v2: тег пропущен, ищем MP3 sync");
             continue;
         }
 
@@ -860,6 +947,48 @@ static void store_error(uint32_t generation, const char *message)
     (void)record_stream_error(generation, message);
 }
 
+/* Диагностика buffering-watchdog: занято сжатых байт в PSRAM-кольце. */
+static size_t compressed_ring_used(void)
+{
+    if (!s_compressed_lock) return 0U;
+    if (xSemaphoreTake(s_compressed_lock, pdMS_TO_TICKS(50)) != pdTRUE) return 0U;
+    const size_t used = omnia_byte_ring_size(&s_compressed_ring);
+    xSemaphoreGive(s_compressed_lock);
+    return used;
+}
+
+/* Аудит §3.6 (P1): здоровое воспроизведение = сессия активна, не на паузе и
+ * PCM прошёл порог старта (prebuffer вышел из buffering). */
+static bool playback_healthy(void)
+{
+    return radio_active() && !s_paused && !omnia_audio_pcm_is_buffering();
+}
+
+/* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US сбрасывает
+ * счётчик autoheal: лимит 5 попыток действует только на подряд идущие ошибки,
+ * а сессия с разовыми обрывами лечится бесконечно (autoheal 24/7). */
+static void note_playback_health(int64_t *healthy_since_us, unsigned *retries)
+{
+    const int64_t now = esp_timer_get_time();
+    if (!playback_healthy()) {
+        *healthy_since_us = 0;
+        return;
+    }
+    if (*healthy_since_us == 0) {
+        *healthy_since_us = now;
+        return;
+    }
+    if (now - *healthy_since_us >= RADIO_AUTO_HEAL_HEALTHY_RESET_US) {
+        if (*retries != 0U) {
+            ESP_LOGI(TAG, "Radio Auto-Heal: %ld с здорового воспроизведения — "
+                     "счётчик переподключений сброшен",
+                     (long)((now - *healthy_since_us) / 1000000LL));
+        }
+        *retries = 0U;
+        *healthy_since_us = now;
+    }
+}
+
 static bool autoheal_wait(uint32_t generation, unsigned *retries,
                           const char *reason)
 {
@@ -950,7 +1079,8 @@ static void run_station(const radio_cmd_t *cmd)
              * tlsf_free: block already marked as free. */
             esp_err_t err = ESP_ERR_TIMEOUT;
             bool headers_done = false;
-            int body_result = 0;  /* 0: поток завершился, < 0: разрыв TCP */
+            int body_result = 0;  /* 0: поток завершился (FIN), < 0: разрыв TCP;
+                                   * -ESP_ERR_HTTP_EAGAIN: молчание сервера > 8 с */
             if (stream_active(cmd->generation)) {
                 err = esp_http_client_open(client, 0);
                 if (err == ESP_OK) {
@@ -975,16 +1105,36 @@ static void run_station(const radio_cmd_t *cmd)
             }
             int status = esp_http_client_get_status_code(client);
             if (headers_done) {
+                int64_t last_data_us = esp_timer_get_time();
+                int64_t healthy_since_us = 0;
                 for (;;) {
                     if (!stream_active(cmd->generation)) break;
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
                         (int)sizeof(s_worker.http_read_scratch));
-                    if (n == -ESP_ERR_HTTP_EAGAIN) continue;
-                    if (n <= 0) {
-                        if (n < 0) body_result = n;
-                        break;
+                    if (n == -ESP_ERR_HTTP_EAGAIN) {
+                        /* Аудит §3.6 (P1): короткий таймаут 200 мс (пауза
+                         * сервера или полное PSRAM-кольцо) — рабочее состояние
+                         * чтения, НЕ сетевая ошибка. Фатально только молчание
+                         * дольше 8 с подряд; в это окно считается здоровье. */
+                        note_playback_health(&healthy_since_us, &reconnect_retries);
+                        if (esp_timer_get_time() - last_data_us >=
+                            RADIO_HTTP_STALL_TIMEOUT_US) {
+                            body_result = -ESP_ERR_HTTP_EAGAIN;
+                            ESP_LOGW(TAG, "Radio: нет входных данных дольше 8 с — "
+                                     "обрыв сессии (autoheal)");
+                            break;
+                        }
+                        continue;
                     }
+                    note_playback_health(&healthy_since_us, &reconnect_retries);
+                    if (n > 0) {
+                        last_data_us = esp_timer_get_time();
+                        continue;
+                    }
+                    /* n == 0: реальное закрытие сокета сервером (FIN). */
+                    if (n < 0) body_result = n;
+                    break;
                 }
             }
             /* A redirect is followed only after this handle (including TLS
@@ -1051,8 +1201,11 @@ static void run_station(const radio_cmd_t *cmd)
             /* A live response ending (cleanly or via TCP error) is a stream
              * interruption. Keep the PCM PSRAM ring running and reconnect in
              * the background instead of changing the station to ERROR. */
+            const char *end_reason = body_result == -ESP_ERR_HTTP_EAGAIN
+                ? "нет входных данных дольше 8 с"
+                : (body_result == 0 ? "поток завершился" : "разрыв TCP");
             if (!autoheal_wait(cmd->generation, &reconnect_retries,
-                               body_result == 0 ? "поток завершился" : "разрыв TCP")) return;
+                               end_reason)) return;
         }
 
         if (!stream_active(cmd->generation)) return;
@@ -1154,16 +1307,19 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
 
-    if (xTaskCreate(radio_decoder_task, "omnia_decode",
+    /* Аудит §3.2 (P1): жёсткая изоляция ядер — decode (minimp3 + PSRAM-окно)
+     * на Core 1 рядом с I2S-feeder'ом (prio 22 перехватывает декодер только
+     * на границе DMA-набора), TLS/сеть — на Core 0, вдали от аудио-пути. */
+    if (xTaskCreatePinnedToCore(radio_decoder_task, "omnia_decode",
                     RADIO_DECODER_TASK_STACK_BYTES, NULL, 7U,
-                    &s_decoder_task) != pdPASS) {
+                    &s_decoder_task, 1) != pdPASS) {
         goto task_create_failed;
     }
     /* TLS remains isolated on the larger network task; MP3 decode can now
      * drain compressed bytes concurrently and backpressure only on full rings. */
-    if (xTaskCreate(radio_task, "omnia_radio",
+    if (xTaskCreatePinnedToCore(radio_task, "omnia_radio",
                     RADIO_NETWORK_TASK_STACK_BYTES, NULL, 6U,
-                    NULL) != pdPASS) {
+                    NULL, 0) != pdPASS) {
         vTaskDelete(s_decoder_task);
         s_decoder_task = NULL;
         goto task_create_failed;
@@ -1256,6 +1412,33 @@ void omnia_radio_get_status(omnia_radio_status_t *out)
         out->state = omnia_audio_pcm_is_buffering()
             ? OMNIA_RADIO_BUFFERING : OMNIA_RADIO_PLAYING;
     }
+}
+
+void omnia_radio_get_identity(char *requested_url, size_t url_cap,
+                              char *station_id, size_t id_cap)
+{
+    if (requested_url && url_cap) requested_url[0] = '\0';
+    if (station_id && id_cap) station_id[0] = '\0';
+    /* Копируемые поля только под мьютексом состояния; буферы вызывающего
+     * (static в веб-слое) не растут стек httpd в размер структуры. */
+    portENTER_CRITICAL(&s_state_mux);
+    if (requested_url && url_cap)
+        copy_text(requested_url, url_cap, s_state.requested_url);
+    if (station_id && id_cap)
+        copy_text(station_id, id_cap, s_state.station_id);
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+void omnia_radio_sync_fs(uint32_t hz)
+{
+    if (hz != 44100U && hz != 48000U) return;
+    /* Аудит §5.3 (P1): единый контроллер частоты — set_audio_rate() в декодере
+     * остаётся ЕДИНСТВЕННЫМ писателем Fs-транзакции. Здесь только синхронизируем
+     * локальное знание радио о ручном SET_FS из веба: если Play успел стартовать
+     * между проверкой h_fs() и командой, декодер увидит рассинхрон и пройдёт
+     * полную транзакцию MUTE → drain/reset → SET_FS → UNMUTE, а не будет тихо
+     * писать 44,1k-кадры в 48k-тракт. */
+    s_fs_hz = hz;
 }
 
 esp_err_t omnia_radio_save_custom(const char *url, const char *station)

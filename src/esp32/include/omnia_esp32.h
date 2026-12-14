@@ -92,6 +92,8 @@ void      omnia_audio_pcm_clear(void);
 /* Flush the PCM ring and atomically enable/disable producer writes for a radio epoch. */
 void      omnia_audio_pcm_stream_reset(bool accept_writes);
 bool      omnia_audio_pcm_is_buffering(void);
+/* Текущее заполнение PCM-кольца в стерео-кадрах (диагностика buffering-стадий). */
+size_t    omnia_audio_pcm_filled_frames(void);
 
 /* ── Адресная подсветка 12x WS2812 и кардиоритм Standby «lub-dub» (RMT TX) ── */
 typedef enum {

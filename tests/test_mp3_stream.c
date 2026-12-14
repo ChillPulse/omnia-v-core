@@ -51,6 +51,45 @@ static unsigned decode_chunks(unsigned bitrate_index, unsigned rate_index, size_
     assert(decoded == total_frames);
     return decoded;
 }
+/* ID3v2-теги любого размера пропускаются точно по заголовку (аудит §7.1):
+ * большой APIC-файл не должен съедать лимит «MP3 lock» или крутиться в
+ * no-sync discard на валидном MP3-потоке. */
+static void check_id3v2(void)
+{
+    uint8_t hdr[RADIO_ID3V2_HEADER_BYTES];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'I'; hdr[1] = 'D'; hdr[2] = '3';
+
+    /* Не ID3v2 / мусор / битый syncsafe-размер → 0 (обычный no-sync путь). */
+    hdr[3] = 3; hdr[4] = 0; hdr[5] = 0;
+    hdr[6] = hdr[7] = hdr[8] = hdr[9] = 0x80;   /* старший бит запрещён */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);
+    hdr[6] = 0x7F; hdr[7] = 0x7F; hdr[8] = 0x7F; hdr[9] = 0x7F; /* 28-бит максимум */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);        /* > 4 МиБ */
+    hdr[0] = 'X';
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);
+    hdr[0] = 'I';
+    hdr[3] = 5;                                     /* ID3v2.5 не существует */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);
+    hdr[3] = 4;
+    hdr[5] = 0x0F;                                  /* зарезервированные биты */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);
+
+    /* Валидный ID3v2.3: payload 0 → ровно заголовок 10 Б. */
+    hdr[3] = 3; hdr[5] = 0;
+    hdr[6] = hdr[7] = hdr[8] = hdr[9] = 0;
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == RADIO_ID3V2_HEADER_BYTES);
+
+    /* ID3v2.4 c footer (бит 0x10): payload 1000 Б + заголовок + footer. */
+    hdr[3] = 4; hdr[5] = 0x10;
+    hdr[6] = 0; hdr[7] = 0; hdr[8] = 7; hdr[9] = 104;   /* 7*128+104 = 1000 */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 1000U + 10U + 10U);
+
+    /* Недостаточно байт заголовка → 0 (вызывающий ждёт накопления). */
+    assert(omnia_mp3_id3v2_size(hdr, 9) == 0);
+    assert(omnia_mp3_id3v2_size(NULL, sizeof(hdr)) == 0);
+}
+
 int main(void)
 {
     const unsigned indices[] = {9, 11, 12, 13, 14}; /* 128,192,224,256,320 kbps */
@@ -61,5 +100,7 @@ int main(void)
                 decode_chunks(indices[b], (unsigned)r, chunks[c]);
     assert(omnia_mp3_no_sync_discard(123, false) == 0);
     assert(omnia_mp3_no_sync_discard(123, true) == 123);
+    check_id3v2();
     puts("[OK] MP3 128–320 kbps / 44.1 & 48 kHz: split frames, wrapped FIFO, no lost frames");
+    puts("[OK] ID3v2: заголовок/размер/footer валидируются, теги любого размера считаются");
 }

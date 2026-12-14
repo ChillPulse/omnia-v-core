@@ -120,7 +120,20 @@
     text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
   .radio-entry-info small{font-size:11px;color:var(--dim)}
   .radio-entry button[aria-pressed="true"]{color:var(--acc)}
-  #radioNowAdd{min-width:40px;font-size:22px;margin-top:8px}
+  /* Компактный +/✓ справа от названия трека/станции (Apple Music/WiiM). */
+  #radioNowAdd{min-width:40px;font-size:22px;flex:0 0 auto}
+  .track-row{display:flex;align-items:center;justify-content:center;gap:10px;
+    margin-bottom:2px}
+  .track-row .track{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap;margin-bottom:0}
+  /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
+  .src-strip .btns{grid-template-columns:repeat(4,1fr)}
+  .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:12px 4px}
+  /* Компактная одна строка громкости: [dB] [бегунок] [MUTE]. */
+  .vol-row{display:flex;align-items:center;gap:12px}
+  .vol-row input[type=range]{flex:1;min-width:0;margin:0}
+  .vol-row .vol{font-size:26px;flex:0 0 auto}
+  .vol-row #muteBtn{flex:0 0 auto;min-width:92px;padding:13px 8px;font-size:15px}
   @media(prefers-reduced-motion:reduce){.radio-scroll{scroll-behavior:auto}}
 
 
@@ -318,11 +331,22 @@
 <!-- ============ Экран 1: Плеер (главная) ============ -->
 <main class="screens">
 <section class="screen active" id="screen-player">
+  <!-- Все 4 входа — одной горизонтальной полосой в самом верху под шапкой;
+       синхронизируется с /api/state (см. renderSrc/render). -->
+  <section class="card src-strip">
+    <div class="lbl">Источник</div>
+    <div class="btns" id="srcBtns"></div>
+    <div class="note" id="srcNote">Активен вход <b>Network</b> — сеть, Web-радио и
+      DLNA. USB / SD, USB-DAC и Bluetooth — заготовки: кнопки отключены и не
+      отправляют команд.</div>
+  </section>
   <div class="player">
     <div class="art">OMNIA · NOW PLAYING</div>
-    <div class="track" id="pTrack">—</div>
+    <div class="track-row">
+      <div class="track" id="pTrack">—</div>
+      <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
+    </div>
     <div class="artist" id="pArtist">источник: —</div>
-    <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
     <div class="pmeta">
       <span class="badge" id="pFs">—</span>
       <span class="badge" id="pCodec">PCM 24-bit</span>
@@ -351,23 +375,15 @@
   </div>
 
   <section class="card">
-    <div class="row">
+    <div class="row vol-row">
       <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
-      <button id="muteBtn" class="danger big" style="min-width:104px">MUTE</button>
+      <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
+      <button id="muteBtn" class="danger" style="min-width:92px">MUTE</button>
     </div>
-    <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
-    <div class="row"><span class="note">−96 dB</span><span class="note">0 dB</span></div>
   </section>
 
   <section class="card" style="margin-top:12px">
-    <div class="lbl">Станции и треки</div>
-    <div class="playlist" id="stations">
-      <div class="station"><b>Источник устройства</b><span class="badge" id="stSrc">—</span></div>
-      <div class="station"><b>Аудиовход ESP32-S3 (I2S)</b><span class="badge" id="stFs">—</span></div>
-      <div class="station"><b>Bit-perfect</b><span class="badge" id="stBp">—</span></div>
-    </div>
-    <div class="lbl" style="margin-top:14px">Интернет-радио · MP3</div>
-    <div class="btns" id="radioPresets"></div>
+    <div class="lbl">Интернет-радио · MP3</div>
     <div class="radio-tabs" role="tablist" aria-label="Радиостанции">
       <button id="radioSearchTab" role="tab" aria-selected="true" aria-controls="radioSearchPanel">Поиск эфира</button>
       <button id="radioPlaylistTab" role="tab" aria-selected="false" aria-controls="radioPlaylistPanel" tabindex="-1">Плейлист</button>
@@ -401,14 +417,6 @@
       <button id="radioPlayUrl">Играть URL</button>
     </div>
     <div class="note" id="radioNote">MP3 HTTP/HTTPS, M3U/PLS и ICY. Каталог Radio Browser ищется браузером; прямое подключение зависит от доступности внешней сети.</div>
-  </section>
-
-  <section class="card">
-    <div class="lbl">Источник</div>
-    <div class="btns" id="srcBtns"></div>
-    <div class="note" id="srcNote">Активен вход <b>Network</b> — сеть, Web-радио и
-      DLNA. USB-DAC, MicroSD и Bluetooth — заготовки: они появятся вместе с
-      драйверами, поэтому кнопки отключены и не отправляют команд.</div>
   </section>
 
 </section>
@@ -699,6 +707,9 @@ let wifiSelectedSsid = "", wifiSelectedBssid = "";
 let radioData = null, radioLastSelection = null, radioFavorites = [];
 const SCAN_QUIET_MS = 3000;
 let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
+/* Smart MUTE: красный — только по решению пользователя. Системный protective
+ * mute (стоп/пауза/смена Fs) ставит state.muted, но userMute не трогает. */
+let userMute = false;
 
 /* WebSocket состояния: мгновенный пуш вместо ежесекундного HTTP-поллинга.
  * HTTP-фолбэк остаётся рабочим — если WS не поднялся или отвалился, страница
@@ -832,15 +843,15 @@ document.querySelectorAll("#ringBtns button").forEach(b => {
 });
 
 /* ---------- отрисовка ---------- */
-/* Входы пользователя. «Тон» с главного экрана убран намеренно: стендовый тон
- * живёт только в сервисном меню, иначе его легко включить случайно.
- * USB-DAC, MicroSD и Bluetooth показываются, но отключены — драйверов ещё нет,
- * поэтому и команду они не отправляют (никаких «кнопок-обманок»). */
+/* Все 4 входа одной полосой в верху главного экрана (приёмка Stage 1).
+ * «Тон» с главного экрана убран намеренно: стендовый тон живёт только в
+ * сервисном меню. USB / SD, USB-DAC и Bluetooth — заготовки без драйверов:
+ * кнопки отключены и команды не отправляют (никаких «кнопок-обманок»). */
 const SRC = [
-  {id:"esp32", name:"Network",  on:true},
-  {id:"usb",   name:"USB-DAC",  on:false},
-  {id:"sd",    name:"MicroSD",  on:false},
-  {id:"bt",    name:"Bluetooth",on:false}
+  {id:"esp32", name:"NETWORK",   on:true},
+  {id:"sd",    name:"USB / SD",  on:false},
+  {id:"usb",   name:"USB-DAC",   on:false},
+  {id:"bt",    name:"BLUETOOTH", on:false}
 ];
 
 function renderSrc(){
@@ -934,11 +945,6 @@ function render(){
    * Раньше условие было только про activeElement, но на телефоне фокус уходит
    * с range сразу после touchend — и опрос каждую секунду возвращал бегунок
    * к старому vol_db. */
-  /* Желаемое состояние MUTE: пока команда в полёте, показываем намерение
-   * пользователя, а не устаревший статус. Используется и в плеере. */
-  const shownMuted = (muteDesired !== null && audioPendingCount > 0)
-    ? muteDesired : !!state.muted;
-
   /* EVT_STATUS несёт current_vol_db (рампа) и target_vol_db (подтверждённая цель).
    * Локальное значение остаётся владельцем бегунка до ACK + статуса с этой целью. */
   const volumeStatusConfirms = volTargetDb !== null &&
@@ -961,16 +967,32 @@ function render(){
   if (!volDragging && !volAckPending && volLocal === null) {
     $("vol").value = volShow;
   }
-  $("muteBtn").textContent = shownMuted ? "СНЯТЬ MUTE" : "MUTE";
-  $("muteBtn").classList.toggle("sel", shownMuted);
+  /* Smart MUTE (приёмка Stage 1): текст — по фактическому состоянию тракта,
+   * красный (sel) — только когда mute инициировал пользователь (userMute).
+   * Системный protective-mute на стопе/паузе/смене Fs красным не горит. */
+  const effectiveMuted = (muteDesired !== null && audioPendingCount > 0)
+    ? muteDesired : !!state.muted;
+  if (!state.muted && !audioPendingCount) userMute = false;  /* система сняла mute */
+  const redMute = userMute && effectiveMuted;
+  $("muteBtn").textContent = effectiveMuted ? "СНЯТЬ MUTE" : "MUTE";
+  $("muteBtn").classList.toggle("sel", redMute);
 
   document.querySelectorAll("#srcBtns button").forEach(b => {
     if (b.disabled) return;                 /* заготовки не бывают активными */
     b.classList.toggle("sel", b.dataset.src === state.source);
   });
+  /* Аудит §5.3: во время эфира прошивка отвечает на /api/fs 409 — кнопки Fs
+   * блокируем заранее, чтобы не показывать заведомо отклонённую команду. */
+  const radioLive = !!(radioData && (radioData.state === "connecting" ||
+    radioData.state === "buffering" || radioData.state === "playing" ||
+    radioData.state === "paused"));
   document.querySelectorAll("button[data-fs]").forEach(b => {
+    b.disabled = !on || radioLive;
     b.classList.toggle("sel", parseInt(b.dataset.fs,10) === state.fs_hz);
   });
+  $("fsNote").textContent = radioLive
+    ? "Смена Fs недоступна во время эфира — остановите радио."
+    : "Смена Fs перестраивает тактовый мастер; тракт на время перестройки глушится.";
 
   const m = state.mclk || {};
   const sw = $("mclkSw");
@@ -1019,9 +1041,6 @@ function renderPlayerOffline(){
   $("pArtist").textContent = "источник: —";
   $("pBar").style.width = "0%";
   $("pPos").textContent = "—:—";
-  $("stSrc").textContent = "—";
-  $("stFs").textContent = "—";
-  $("stBp").textContent = "—";
   $("pFs").textContent = "—";
   $("pChain").textContent = "нет связи";
   $("pChain").classList.add("warn");
@@ -1031,8 +1050,8 @@ function renderPlayer(){
   const st = state;
   const muted = (muteDesired !== null && audioPendingCount > 0)
     ? muteDesired : !!st.muted;
-  const srcName = {esp32:"Network", usb:"USB-DAC", bt:"Bluetooth",
-                   sd:"MicroSD", tone:"Тон AT32"}[st.source] || st.source || "—";
+  const srcName = {esp32:"NETWORK", usb:"USB-DAC", bt:"BLUETOOTH",
+                   sd:"USB / SD", tone:"Тон AT32"}[st.source] || st.source || "—";
   const radioPlaying = radioData && radioData.state !== "stopped";
   const radioPaused = radioData && radioData.state === "paused";
   const radioStateName = radioData ? ({connecting:"подключение…", buffering:"буферизация…",
@@ -1071,30 +1090,10 @@ function renderPlayer(){
     ? "BIT-PERFECT DIRECT"
     : "PCM → DSP → 24-bit";
   $("pChain").classList.toggle("warn", !st.bit_perfect);
-  $("stSrc").textContent = srcName;
-  $("stFs").textContent = st.fs_hz ? (st.fs_hz / 1000).toFixed(1) + " кГц" : "—";
-  $("stBp").textContent = st.bit_perfect ? "вкл" : "выкл";
   radioUpdateSelection();
 }
 
 /* ---------- Web-радио: UI получает каталог напрямую из браузера ---------- */
-const RADIO_PRESETS = [
-  {name:"Radio Paradise · MP3 320k", url:"https://stream.radioparadise.com/mp3-320"},
-  {name:"SomaFM · Groove Salad", url:"https://ice2.somafm.com/groovesalad-128-mp3"},
-  {name:"SomaFM · Drone Zone", url:"https://ice2.somafm.com/dronezone-128-mp3"},
-  {name:"SomaFM · Secret Agent", url:"https://ice2.somafm.com/secretagent-128-mp3"},
-  {name:"SomaFM · DEF CON", url:"https://ice1.somafm.com/defcon-128-mp3"},
-  {name:"FIP · Radio France", url:"https://icecast.radiofrance.fr/fip-midfi.mp3"}
-];
-function radioRenderPresets(){
-  const box = $("radioPresets");
-  for (const station of RADIO_PRESETS){
-    const b = document.createElement("button");
-    b.textContent = station.name;
-    b.onclick = () => radioPlay(station.url, station.name, false);
-    box.appendChild(b);
-  }
-}
 function radioIsHttpUrl(value){
   try { const u = new URL(value); return u.protocol === "http:" || u.protocol === "https:"; }
   catch(e){ return false; }
@@ -1115,10 +1114,55 @@ function radioAddButton(name, url){
   button.disabled = saved;
   return button;
 }
+/* Стабильный ID станции (аудит §7.2): FNV-1a 64-bit по UTF-8 байтам URL —
+ * ТОТ ЖЕ алгоритм, что omnia_station_id_hash() в прошивке (host-тесты
+ * tests/test_station_id.c и tests/test_radio_ui.cjs держат общие векторы).
+ * Редирект меняет рабочий URL потока, но не исходный — по нему и считается ID. */
+function stationIdFor(url){
+  const bytes = [];
+  const s = String(url || "");
+  for (let i = 0; i < s.length; i++){
+    let cp = s.charCodeAt(i);
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length){
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF){
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) bytes.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+    else if (cp < 0x10000) bytes.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F),
+                                      0x80 | (cp & 0x3F));
+    else bytes.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F),
+                    0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+  }
+  let hi = 0xCBF29CE4, lo = 0x84222325;
+  for (let k = 0; k < bytes.length; k++){
+    lo = (lo ^ bytes[k]) >>> 0;
+    const m = lo;
+    const t = m * 0x1B3;                    /* точен в double (< 2^45) */
+    const tLo = t % 4294967296;
+    const tHi = Math.floor(t / 4294967296);
+    lo = tLo >>> 0;
+    hi = (tHi + ((m * 256) % 4294967296) + ((hi * 0x1B3) % 4294967296)) % 4294967296;
+  }
+  return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
+}
 function radioUpdateSelection(){
-  const url = (radioData && radioData.url) || (radioLastSelection && radioLastSelection.url);
+  /* Идентичность строки — station_id исходного URL (fallback: сам URL).
+   * Поле url в /api/radio может отличаться от кликнутого только на
+   * редиректе — по нему подсветка и терялась (аудит §7.2). */
+  const data = radioData || {};
+  const url = data.requested_url || data.url ||
+    (state && state.radio && state.radio.url) ||
+    (radioLastSelection && radioLastSelection.url) || "";
+  const sid = data.station_id ||
+    (state && state.radio && state.radio.station_id) ||
+    stationIdFor(url);
   for (const row of document.querySelectorAll(".radio-entry")){
-    const selected = row.dataset.url === url;
+    const selected = !!url &&
+      (row.dataset.stationId === sid || row.dataset.url === url);
     const playing = selected && radioData && radioData.state === "playing";
     row.classList.toggle("is-playing", !!playing);
     row.classList.toggle("is-selected", selected && !playing);
@@ -1135,6 +1179,7 @@ function radioMakeEntry(name, detail, url){
   const row = document.createElement("div");
   row.className = "net radio-entry";
   row.dataset.url = url;
+  row.dataset.stationId = stationIdFor(url);
   row.onclick = () => radioPlay(url, name, false);
   const info = document.createElement("button");
   info.type = "button";
@@ -1367,7 +1412,6 @@ $("radioClearFavorites").onclick = async () => {
     await radioFavoritesRefresh();
   } catch(e){ toast(e.message, "bad"); }
 };
-radioRenderPresets();
 radioFavoritesRefresh();
 setInterval(radioRefresh, 2000);
 
@@ -1748,6 +1792,8 @@ function sendMute(desired){
 function toggleMute(hard){
   if (!state) return;
   const current = (muteDesired !== null && audioPendingCount > 0) ? muteDesired : !!state.muted;
+  /* Красный MUTE — только по решению пользователя (см. userMute в render()). */
+  userMute = !current;
   sendMute(!current);
 }
 
@@ -1763,9 +1809,14 @@ $("pPlay").onclick = () => {
 };
 $("pStop").onclick = () => radioControl("stop");
 function radioMove(delta){
-  const current = radioLastSelection ? RADIO_PRESETS.findIndex(s => s.url === radioLastSelection.url) : -1;
-  const next = (current + delta + RADIO_PRESETS.length) % RADIO_PRESETS.length;
-  radioPlay(RADIO_PRESETS[next].url, RADIO_PRESETS[next].name, false);
+  /* Превью/следующая — по пользовательскому плейлисту, а не по тестовым
+   * пресетам (их убрали вместе с мусором на главном экране). */
+  if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
+  const current = radioLastSelection
+    ? radioFavorites.findIndex(s => s.url === radioLastSelection.url) : -1;
+  const next = current < 0 ? (delta > 0 ? 0 : radioFavorites.length - 1)
+    : (current + delta + radioFavorites.length) % radioFavorites.length;
+  radioPlay(radioFavorites[next].url, radioFavorites[next].name, false);
 }
 $("pPrev").onclick = () => radioMove(-1);
 $("pNext").onclick = () => radioMove(1);

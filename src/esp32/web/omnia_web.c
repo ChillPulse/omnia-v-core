@@ -69,13 +69,15 @@ typedef struct {
     char title[OMNIA_RADIO_TITLE_CAP * 2U];
     char error[OMNIA_RADIO_STATION_CAP * 2U];
     char url[OMNIA_RADIO_URL_CAP * 2U];
+    char requested_url[OMNIA_RADIO_URL_CAP * 2U];
     char codec[16];
     char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP * 2U];
     char custom_url[OMNIA_RADIO_URL_CAP];
     char custom_name[OMNIA_RADIO_STATION_CAP];
     char custom_url_json[OMNIA_RADIO_URL_CAP * 2U];
     char custom_name_json[OMNIA_RADIO_STATION_CAP * 6U];
-    char body[6144];
+    /* Два экранированных URL по 2048 + прочие поля не влезали в 6144. */
+    char body[8192];
 } radio_get_workspace_t;
 
 #define OMNIA_WEB_RADIO_POST_BODY_CAP \
@@ -335,6 +337,20 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
     omnia_wifi_reason_text(wifi.last_disconnect_reason, reason_text, sizeof(reason_text));
     json_escape(reason_text, reason_json, sizeof(reason_json));
 
+    /* Аудит §7.2: идентичность активной станции для /api/state (свежая ветка
+     * только — офлайн-срез её не тянет). Статические буферы: httpd-стек не
+     * должен нести копию 1.4 КБ структуры состояния. URL для state намеренно
+     * обрезан до 320 Б (полная копия — в /api/radio): это fallback подсветки,
+     * а авторитетный ключ — station_id (16 hex). Worst-case JSON state ≈1.7 КБ
+     * < 2048 (иначе snprintf вернёт обрезку и state уйдёт в 503). */
+    static char radio_requested_raw[320];
+    static char radio_requested_json[640];
+    static char radio_station_id[OMNIA_STATION_ID_CAP];
+    omnia_radio_get_identity(radio_requested_raw, sizeof(radio_requested_raw),
+                             radio_station_id, sizeof(radio_station_id));
+    json_escape(radio_requested_raw, radio_requested_json,
+                sizeof(radio_requested_json));
+
     const char *wifi_state = wifi_state_name(wifi.state);
     int n;
     if (fresh) {
@@ -351,6 +367,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
+            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\"},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
@@ -382,6 +399,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
+            radio_station_id, radio_requested_json,
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
             (unsigned)wifi.last_disconnect_reason, reason_json);
@@ -497,7 +515,7 @@ static esp_err_t h_state(httpd_req_t *req)
             return h_state_light(req);
         }
     }
-    char buf[1280];   /* sys-метрики OSD + wifi-детали */
+    char buf[2048];   /* sys-метрики OSD + wifi-детали + radio-идентичность (§7.2) */
     if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
@@ -572,7 +590,36 @@ static esp_err_t h_fs(httpd_req_t *req)
     if (n < 0 || !omnia_web_parse_fs(body, (size_t)n, &f)) {
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
-    return post_cmd(req, OMNIA_CMD_SET_FS, &f, sizeof(f));
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    /* Аудит §5.3 (P1): ручной SET_FS во время эфира молча рассинхронизировал
+     * бы локальную частоту радио с реальным Fs AT32 — декодер продолжал бы
+     * писать кадры старой частоты в перестроенный тракт. Единый контроллер
+     * частоты: пока радио держит сессию (включая паузу) — отклоняем. */
+    omnia_radio_status_t radio;
+    omnia_radio_get_status(&radio);
+    switch (radio.state) {
+    case OMNIA_RADIO_CONNECTING:
+    case OMNIA_RADIO_BUFFERING:
+    case OMNIA_RADIO_PLAYING:
+    case OMNIA_RADIO_PAUSED:
+        return send_json(req, 409, "{\"ok\":false,\"error\":\"RADIO_STREAMING\"}");
+    default:
+        break;
+    }
+    const esp_err_t err = omnia_at32_send_cmd_sync(OMNIA_CMD_SET_FS, &f,
+                                                   (uint16_t)sizeof(f),
+                                                   OMNIA_WEB_CMD_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    /* Синхронизируем локальную частоту радио на случай гонки «Stop → Fs →
+     * Play»: декодер увидит рассинхрон и пройдёт полную транзакцию
+     * MUTE → drain/reset → SET_FS → UNMUTE (см. set_audio_rate). */
+    omnia_radio_sync_fs(f.sample_rate_hz);
+    omnia_ws_notify();
+    return send_json(req, 200, "{\"ok\":true}");
 }
 
 static esp_err_t h_source(httpd_req_t *req)
@@ -899,19 +946,24 @@ static esp_err_t h_radio_get(httpd_req_t *req)
     json_escape(w->status.title, w->title, sizeof(w->title));
     json_escape(w->status.error, w->error, sizeof(w->error));
     json_escape(w->status.url, w->url, sizeof(w->url));
+    json_escape(w->status.requested_url, w->requested_url, sizeof(w->requested_url));
     json_escape(w->status.codec, w->codec, sizeof(w->codec));
     json_escape(w->status.content_type, w->content_type, sizeof(w->content_type));
     omnia_radio_get_custom(w->custom_url, sizeof(w->custom_url),
                            w->custom_name, sizeof(w->custom_name));
     json_escape(w->custom_url, w->custom_url_json, sizeof(w->custom_url_json));
     json_escape(w->custom_name, w->custom_name_json, sizeof(w->custom_name_json));
+    /* Аудит §7.2: requested_url + station_id — идентичность станции, которую
+     * нельзя потерять при HTTP-редиректе (ими подсвечивается активная строка). */
     const int n = snprintf(w->body, sizeof(w->body),
         "{\"ok\":true,\"state\":\"%s\",\"station\":\"%s\","
         "\"title\":\"%s\",\"error\":\"%s\",\"url\":\"%s\","
+        "\"requested_url\":\"%s\",\"station_id\":\"%s\","
         "\"codec\":\"%s\",\"bitrate_kbps\":%u,\"sample_rate_hz\":%lu,"
         "\"content_type\":\"%s\",\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
         radio_state_name(w->status.state), w->station, w->title, w->error,
-        w->url, w->codec, (unsigned)w->status.bitrate_kbps,
+        w->url, w->requested_url, w->status.station_id, w->codec,
+        (unsigned)w->status.bitrate_kbps,
         (unsigned long)w->status.sample_rate_hz, w->content_type,
         w->custom_url_json, w->custom_name_json);
     return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)

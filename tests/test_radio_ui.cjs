@@ -114,5 +114,35 @@ vm.runInContext(`(async () => {
   await $('radioNowAdd').click();
   assert.equal(radioFavorites.length, 1, 'now-playing + adds current station');
   assert.equal(getPlays(), 1);
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection');
+  /* Стабильный station_id (аудит §7.2): FNV-1a 64 — те же векторы, что в
+   * tests/test_station_id.c у прошивки; алгоритм менять можно только синхронно. */
+  assert.equal(stationIdFor(''), 'cbf29ce484222325');
+  assert.equal(stationIdFor('a'), 'af63dc4c8601ec8c');
+  assert.equal(stationIdFor('foobar'), '85944171f73967e8');
+  assert.equal(stationIdFor('https://stream.radioparadise.com/mp3-320'), '5d82d4c641055dce');
+  /* Регресс §7.2: после HTTP-редиректа рабочий URL потока другой, но строка
+   * остаётся подсвеченной/играющей по station_id исходного URL. */
+  const playedUrl = 'https://one.example/' + 'x'.repeat(600);
+  const playedRow = $('radioResults').children[0];
+  assert.equal(playedRow.dataset.url, playedUrl);
+  assert.equal(playedRow.dataset.stationId, stationIdFor(playedUrl));
+  radioData = {state:'playing', url:'https://cdn.example/redirected-stream',
+    requested_url:playedUrl, station_id:stationIdFor(playedUrl)};
+  radioUpdateSelection();
+  assert.equal(playedRow.classList.contains('is-playing'), true, 'redirect must keep the row playing');
+  /* Строка с другим (похожим) URL не подсвечивается ошибочно. */
+  radioSearchResults = [
+    {name:'Alpha', url:'https://one.example/alpha', details:'MP3 128 kbps', isMp3:true},
+    {name:'Beta', url:'https://one.example/beta', details:'MP3 128 kbps', isMp3:true}
+  ];
+  radioRenderSearchResults();
+  radioData = {state:'playing', url:'https://one.example/beta',
+    requested_url:'https://one.example/beta', station_id:stationIdFor('https://one.example/beta')};
+  radioUpdateSelection();
+  const alphaRow = $('radioResults').children[0];
+  const betaRow = $('radioResults').children[1];
+  assert.equal(betaRow.classList.contains('is-playing'), true);
+  assert.equal(alphaRow.classList.contains('is-playing'), false, 'similar URL must not highlight');
+  assert.equal(alphaRow.classList.contains('is-selected'), false);
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });
