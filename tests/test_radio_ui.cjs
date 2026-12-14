@@ -8,6 +8,7 @@ class Element {
   constructor(tag = 'div') {
     this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {};
     this.className = ''; this.value = ''; this.checked = false; this.disabled = false;
+    this.style = {}; /* renderPlayer пишет width/height прогресс-бара */
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
       toggle: (name, on) => {
@@ -67,6 +68,11 @@ vm.runInContext('let radioData = null, radioLastSelection = null, radioFavorites
 const start = html.indexOf('/* ---------- Web-радио:');
 const end = html.indexOf('/* ---------- экран «DSP»', start);
 vm.runInContext(html.slice(start, end), context);
+/* renderPlayer() объявлен до радио-блока: подгружаем его определение, чтобы
+   проверить «Сейчас играет» на боевом JS (дефект живого теста — raw UUID). */
+const rpStart = html.indexOf('function renderPlayerOffline(){');
+const rpEnd = html.indexOf('/* ---------- Web-радио:', rpStart);
+vm.runInContext(html.slice(rpStart, rpEnd), context);
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -144,5 +150,29 @@ vm.runInContext(`(async () => {
   assert.equal(betaRow.classList.contains('is-playing'), true);
   assert.equal(alphaRow.classList.contains('is-playing'), false, 'similar URL must not highlight');
   assert.equal(alphaRow.classList.contains('is-selected'), false);
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight');
+  /* «Сейчас играет» без raw UUID (дефект живого теста): заголовок — трек
+   * (ICY StreamTitle), иначе человеческое название станции; подзаголовок —
+   * станция и статус. UUID station_id («Radio <uuid>» и голый 32-hex) в UI
+   * не попадает ни в одну строку. */
+  radioData = {state:'playing', station:'Radio 019e214d-4f2a-7c3b-9d81-0a1b2c3d4e5f',
+    title:'Astra — Neon Skyline'};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'Astra — Neon Skyline', 'heading = ICY track title');
+  assert.equal($('pArtist').textContent, 'Интернет-радио · в эфире',
+    'uuid station must never render; status stays');
+  radioData = {state:'playing', station:'019e214d4f2a7c3b9d810a1b2c3d4e5f', title:''};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'Интернет-радио', 'bare 32-hex station_id stripped');
+  assert.equal($('pArtist').textContent, 'Интернет-радио · в эфире');
+  radioData = {state:'playing', station:'Nightride FM - Spacesynth', title:''};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'Nightride FM - Spacesynth',
+    'no title → human station name as heading');
+  assert.equal($('pArtist').textContent, 'Nightride FM - Spacesynth · в эфире',
+    'subtitle = station + status');
+  radioData = {state:'buffering', station:'Nightride FM - Spacesynth', title:'Kavinsky — Nightcall'};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'Kavinsky — Nightcall');
+  assert.equal($('pArtist').textContent, 'Nightride FM - Spacesynth · буферизация…');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight, human names без UUID в «Сейчас играет»');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });
