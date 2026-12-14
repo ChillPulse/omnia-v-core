@@ -762,6 +762,196 @@ static bool playlist_append_m3u(const char *body, size_t len,
     return true;
 }
 
+/* ==========================================================================
+ *  CSV-импорт (Этап 2.1, совместимость с ё-радио / Youradio_Omnia_ESP32S3):
+ *  «Название;URL» либо «Название;URL;Жанр», UTF-8, разделитель ; или ,
+ *  (автоопределение по первой строке с URL), экранирование кавычками
+ *  RFC 4180: поле в двойных кавычках, внутренняя кавычка — "".
+ * ========================================================================== */
+
+#define CSV_MAX_FIELDS 6U
+
+typedef struct {
+    const char *ptr;
+    size_t len;
+    bool quoted;
+} csv_field_t;
+
+/* Разбор строки на поля (raw-срезы без копирования). Кавычечное поле может
+ * содержать разделитель и удвоенные кавычки; хвост после закрывающей кавычки
+ * до разделителя игнорируется (в формате ё-радио его нет). */
+static size_t csv_split_line(const char *line, size_t len, char delim,
+                             csv_field_t *fields, size_t max_fields)
+{
+    if (!line || !fields || max_fields == 0U) return 0U;
+    size_t n = 0U;
+    size_t i = 0U;
+    while (i <= len && n < max_fields) {
+        csv_field_t f;
+        f.quoted = false;
+        if (i < len && line[i] == '"') {
+            f.quoted = true;
+            ++i;
+            f.ptr = line + i;
+            while (i < len) {
+                if (line[i] == '"') {
+                    if (i + 1U < len && line[i + 1U] == '"') {
+                        i += 2U;   /* "" — экранированная кавычка */
+                        continue;
+                    }
+                    break;         /* закрывающая кавычка */
+                }
+                ++i;
+            }
+            f.len = (size_t)(line + i - f.ptr);
+            if (i < len && line[i] == '"') ++i;
+            while (i < len && line[i] != delim) ++i;   /* хвост поля */
+        } else {
+            const size_t start = i;
+            while (i < len && line[i] != delim) ++i;
+            f.ptr = line + start;
+            f.len = i - start;
+        }
+        fields[n++] = f;
+        if (i < len && line[i] == delim) {
+            ++i;
+            if (i >= len) {
+                /* Завершающий разделитель — последнее пустое поле. */
+                if (n < max_fields) {
+                    fields[n].ptr = line + len;
+                    fields[n].len = 0U;
+                    fields[n].quoted = false;
+                    ++n;
+                }
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return n;
+}
+
+/* Копия поля в NUL-терминированный буфер: кавычки раскрываются ("" → "),
+ * некотированное поле обрезается по краям. */
+static void csv_field_copy(const csv_field_t *f, char *out, size_t cap)
+{
+    if (!out || cap == 0U) return;
+    if (!f || f->len == 0U) {
+        out[0] = '\0';
+        return;
+    }
+    if (f->quoted) {
+        size_t o = 0U;
+        for (size_t i = 0U; i < f->len && o + 1U < cap; ++i) {
+            char c = f->ptr[i];
+            if (c == '"' && i + 1U < f->len && f->ptr[i + 1U] == '"') ++i;
+            out[o++] = c;
+        }
+        out[o] = '\0';
+        return;
+    }
+    size_t start = 0U;
+    size_t stop = f->len;
+    while (start < stop && (f->ptr[start] == ' ' || f->ptr[start] == '\t')) ++start;
+    while (stop > start && (f->ptr[stop - 1U] == ' ' || f->ptr[stop - 1U] == '\t')) --stop;
+    size_t n = stop - start;
+    if (n >= cap) n = cap - 1U;
+    memcpy(out, f->ptr + start, n);
+    out[n] = '\0';
+}
+
+static bool csv_field_is_http(const csv_field_t *f)
+{
+    return f && f->len > 0U &&
+           omnia_radio_url_is_http((const uint8_t *)f->ptr, f->len);
+}
+
+/* Автоопределение разделителя: первая строка, в которой http(s)-URL стоит НЕ
+ * первым полем (формат «Название;URL»), даёт и файл, и разделитель. Один
+ * bare-URL из M3U (URL — единственное поле) CSV не детектит: парсер останется
+ * m3u. Возвращает false, если CSV-строк с URL нет. */
+static bool csv_detect_delim(const char *body, size_t len, char *delim_out)
+{
+    if (!body || !delim_out || len == 0U) return false;
+    static const char delims[2] = { ';', ',' };
+    size_t pos = 0U;
+    while (pos < len) {
+        size_t stop = pos;
+        while (stop < len && body[stop] != '\n') ++stop;
+        size_t line_end = stop;
+        while (line_end > pos && (body[line_end - 1U] == '\r' ||
+                                  body[line_end - 1U] == ' ')) --line_end;
+        const char *line = body + pos;
+        const size_t line_len = line_end - pos;
+        for (size_t d = 0U; d < 2U; ++d) {
+            csv_field_t fields[CSV_MAX_FIELDS];
+            const size_t n = csv_split_line(line, line_len, delims[d],
+                                            fields, CSV_MAX_FIELDS);
+            for (size_t i = 1U; i < n; ++i) {
+                if (csv_field_is_http(&fields[i])) {
+                    *delim_out = delims[d];
+                    return true;
+                }
+            }
+        }
+        pos = stop < len ? stop + 1U : len;
+    }
+    return false;
+}
+
+static bool playlist_append_csv(const char *body, size_t len, char delim,
+                                omnia_radio_favorites_t *items, bool *too_many)
+{
+    if (!body || !items || len == 0U) return false;
+    char name[OMNIA_RADIO_STATION_CAP];
+    char url[OMNIA_RADIO_URL_CAP];
+    char host[OMNIA_RADIO_STATION_CAP];
+    size_t pos = 0U;
+    while (pos < len) {
+        size_t stop = pos;
+        while (stop < len && body[stop] != '\n') ++stop;
+        size_t line_end = stop;
+        while (line_end > pos && (body[line_end - 1U] == '\r')) --line_end;
+        const char *line = body + pos;
+        const size_t line_len = line_end - pos;
+        pos = stop < len ? stop + 1U : len;
+        if (line_len == 0U) continue;
+
+        csv_field_t fields[CSV_MAX_FIELDS];
+        const size_t n = csv_split_line(line, line_len, delim,
+                                        fields, CSV_MAX_FIELDS);
+        /* URL — первое http-поле после названия («Название;URL[;Жанр]»);
+         * строки без него (заголовок «Название;URL», пустые, комментарии)
+         * пропускаются. */
+        size_t url_idx = n;
+        for (size_t i = 1U; i < n; ++i) {
+            if (csv_field_is_http(&fields[i])) {
+                url_idx = i;
+                break;
+            }
+        }
+        if (url_idx == n) continue;
+        csv_field_copy(&fields[url_idx], url, sizeof(url));
+        if (!url[0] ||
+            !omnia_radio_url_is_http((const uint8_t *)url, strlen(url))) continue;
+        /* Название — поле перед URL («Название;URL[;Жанр]»); без него
+         * (заголовок «Название;URL», пустая ячейка) — host как в M3U. */
+        name[0] = '\0';
+        if (url_idx > 0U) csv_field_copy(&fields[url_idx - 1U], name, sizeof(name));
+        const char *entry_name;
+        if (name[0]) {
+            entry_name = name;
+        } else {
+            playlist_url_host(url, host, sizeof(host));
+            entry_name = host[0] ? host : "Интернет-радио";
+        }
+        if (!playlist_add_entry(items, entry_name, url, too_many))
+            return false;
+    }
+    return true;
+}
+
 bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
                                           omnia_radio_favorites_t *items,
                                           bool *too_many)
@@ -786,7 +976,15 @@ bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
         skip_space(&json);
         if (ok && json.cursor != json.end) ok = false;
     } else {
-        ok = playlist_append_m3u(body + start, len - start, items, too_many);
+        /* Этап 2.1: CSV ё-радио распознаётся до M3U (bare-URL M3U в CSV не
+         * превращаются: нужен http как НЕ первое поле строки). */
+        char delim = ';';
+        if (csv_detect_delim(body + start, len - start, &delim)) {
+            ok = playlist_append_csv(body + start, len - start, delim,
+                                     items, too_many);
+        } else {
+            ok = playlist_append_m3u(body + start, len - start, items, too_many);
+        }
     }
     return ok && items->count > 0U;
 }

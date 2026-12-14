@@ -230,6 +230,68 @@ static void test_playlist_star_levels(void)
     puts("[OK] Playlist membership vs persisted stars, strict booleans, JSON round trip");
 }
 
+static void test_playlist_csv_batch_import(void)
+{
+    /* Этап 2.1: CSV ё-радио / Youradio_Omnia_ESP32S3 — «Название;URL» либо
+     * «Название;URL;Жанр», разделитель ; или , (авто), кавычки RFC 4180. */
+    bool too_many = false;
+    const char spec[] =
+        "\xef\xbb\xbf"                              /* UTF-8 BOM */
+        "\xd0\x9d\xd0\xb0\xd0\xb7\xd0\xb2\xd0\xb0\xd0\xbd\xd0\xb8\xd0\xb5;URL;\xd0\x96\xd0\xb0\xd0\xbd\xd1\x80" /* заголовок — не станция */
+        "\n"
+        "JB Radio-2;https://jbstream.example/live\r\n"
+        "Mother Earth Radio;http://motherearth.example/flac;Ambient\n"
+        "Naim;https://naim.example/stream\n"
+        "JB Radio-2;https://jbstream.example/live\n";   /* дедуп по URL */
+    assert(omnia_radio_favorites_parse_playlist(spec, sizeof(spec) - 1U,
+                                                &imported, &too_many));
+    assert(!too_many);
+    assert(imported.count == 3U);
+    assert(strcmp(imported.items[0].name, "JB Radio-2") == 0);
+    assert(strcmp(imported.items[0].url, "https://jbstream.example/live") == 0);
+    assert(strcmp(imported.items[1].name, "Mother Earth Radio") == 0);
+    assert(strcmp(imported.items[1].url, "http://motherearth.example/flac") == 0);
+    assert(strcmp(imported.items[2].name, "Naim") == 0);
+
+    /* Автоопределение запятой + кавычки: ; внутри имени, "" → ". */
+    const char commas[] =
+        "\"Radio, \"\"Quotes\"\"\",http://q.example/x\n"
+        "Second,https://s.example/y\n";
+    assert(omnia_radio_favorites_parse_playlist(commas, sizeof(commas) - 1U,
+                                                &imported, &too_many));
+    assert(imported.count == 2U);
+    assert(strcmp(imported.items[0].name, "Radio, \"Quotes\"") == 0);
+    assert(strcmp(imported.items[0].url, "http://q.example/x") == 0);
+    assert(strcmp(imported.items[1].name, "Second") == 0);
+
+    /* Пустое название → фолбэк по хосту (как в M3U). */
+    const char empty_name[] = ";http://ice.example:8000/stream\n";
+    assert(omnia_radio_favorites_parse_playlist(empty_name,
+                                                sizeof(empty_name) - 1U,
+                                                &imported, &too_many));
+    assert(imported.count == 1U);
+    assert(strcmp(imported.items[0].name, "ice.example") == 0);
+
+    /* Bare-URL (M3U без заголовка) в CSV НЕ превращается: нужен http как
+     * НЕ первое поле строки — одиночная строка остаётся M3U-ссылкой. */
+    const char bare[] = "http://single.example/live\n";
+    assert(omnia_radio_favorites_parse_playlist(bare, sizeof(bare) - 1U,
+                                                &imported, &too_many));
+    assert(imported.count == 1U);
+    assert(strcmp(imported.items[0].url, "http://single.example/live\n") == 0 ||
+           strcmp(imported.items[0].url, "http://single.example/live") == 0);
+
+    /* Строка-URL с запятой внутри: http — первое поле, значит это не CSV
+     * («Название;URL») — строка уходит в M3U целиком, URL не порезан. */
+    const char url_comma[] = "http://x.example/p?a=1,b\n";
+    assert(omnia_radio_favorites_parse_playlist(url_comma,
+                                                sizeof(url_comma) - 1U,
+                                                &imported, &too_many));
+    assert(imported.count == 1U);
+    assert(strcmp(imported.items[0].url, "http://x.example/p?a=1,b") == 0);
+    puts("[OK] Playlist CSV batch import: ё-радио format, ;/, auto detect, quotes, header skip");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -238,5 +300,6 @@ int main(void)
     test_playlist_m3u_batch_import();
     test_playlist_json_batch_import();
     test_playlist_star_levels();
+    test_playlist_csv_batch_import();
     return 0;
 }

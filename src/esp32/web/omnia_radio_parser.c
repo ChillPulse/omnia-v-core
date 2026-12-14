@@ -401,6 +401,15 @@ bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
         parser->icy_length_next = false;
     } else if (cstr_equal_ci(key, "icy-name")) {
         copy_header_text(parser->station, sizeof(parser->station), value);
+    } else if (cstr_equal_ci(key, "icy-br") ||
+               cstr_equal_ci(key, "icy-bitrate")) {
+        /* Этап 2.1: заявленный битрейт (кбит/с, поле uint16 — потолок 65535).
+         * Мусорное значение молча игнорируем (в отличие от icy-metaint,
+         * ломающего разбор ICY-потока). */
+        uint32_t bitrate;
+        if (parse_u32_decimal(value, &bitrate) && bitrate <= 65535U) {
+            parser->bitrate_kbps = (uint16_t)bitrate;
+        }
     } else if (cstr_equal_ci(key, "content-type")) {
         copy_header_text(parser->content_type, sizeof(parser->content_type), value);
         parser->text_plain_pending = false;

@@ -59,6 +59,23 @@ static void test_http_headers(void)
     assert(omnia_radio_parser_header(&parser, "ICY-METAINT", "4294967295"));
     assert(parser.icy_interval == UINT32_MAX && parser.icy_audio_left == UINT32_MAX);
 
+    /* Этап 2.1: icy-br / icy-bitrate — заявленный битрейт для бейджа;
+     * мусор молча игнорируется (в отличие от icy-metaint, он не ломает
+     * разбор потока), состояние при неверном значении не меняется. */
+    assert(parser.bitrate_kbps == 0U);   /* init обнуляет новое поле */
+    assert(omnia_radio_parser_header(&parser, "icy-br", "320"));
+    assert(parser.bitrate_kbps == 320U);
+    assert(omnia_radio_parser_header(&parser, "Icy-Bitrate", " 128\t"));
+    assert(parser.bitrate_kbps == 128U);
+    assert(omnia_radio_parser_header(&parser, "icy-br", "0x40"));
+    assert(parser.bitrate_kbps == 128U);  /* не-десятичный мусор не применяется */
+    assert(omnia_radio_parser_header(&parser, "icy-br", "999999"));
+    assert(parser.bitrate_kbps == 128U);  /* выше потолка uint16 — отбрасывается */
+    assert(omnia_radio_parser_header(&parser, "icy-br", "40000"));
+    assert(parser.bitrate_kbps == 40000U);
+    assert(omnia_radio_parser_header(&parser, "icy-br", "junk"));
+    assert(parser.bitrate_kbps == 40000U);
+
     memset(long_value, 'N', sizeof(long_value) - 1U);
     long_value[sizeof(long_value) - 1U] = '\0';
     assert(omnia_radio_parser_header(&parser, "icy-name", long_value));

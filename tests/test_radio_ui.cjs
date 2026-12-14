@@ -73,6 +73,10 @@ vm.runInContext(html.slice(start, end), context);
 const rpStart = html.indexOf('function renderPlayerOffline(){');
 const rpEnd = html.indexOf('/* ---------- Web-радио:', rpStart);
 vm.runInContext(html.slice(rpStart, rpEnd), context);
+/* Этап 2.1: разметка CSV (экспорт + импорт .csv) — проверяем по исходнику,
+ * mock-элементы HTML не парсят. */
+assert(html.includes('id="radioExportCsv"'), 'CSV export button exists');
+assert(html.includes('.csv'), 'import input accepts .csv files');
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -174,5 +178,42 @@ vm.runInContext(`(async () => {
   renderPlayer();
   assert.equal($('pTrack').textContent, 'Kavinsky — Nightcall');
   assert.equal($('pArtist').textContent, 'Nightride FM - Spacesynth · буферизация…');
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight, human names без UUID в «Сейчас играет»');
+  /* Этап 2.1: FLAC-фильтр шире codec === "flac" — тег/название со словом
+   * flac (JB Radio-2, Mother Earth, Naim, SuperStereo) тоже попадают. */
+  $('radioFormat').value = 'flac';
+  radioSearchResults = [
+    {name:'JB Radio-2', url:'https://jb.example/a', details:'FLAC 1411 kbps', format:'other', flac:true},
+    {name:'Mother Earth Radio', url:'https://me.example/b', details:'FLAC · Ambient', format:'flac', flac:true},
+    {name:'Naim', url:'https://naim.example/c', details:'MP3 128 kbps', format:'mp3', flac:false},
+    {name:'SuperStereo', url:'https://ss.example/d', details:'AAC 320 kbps', format:'aac', flac:false}
+  ];
+  radioRenderSearchResults();
+  assert.equal($('radioResults').children.length, 2, 'flac filter must match tags/name, not only codec');
+  $('radioFormat').value = 'mp3';
+  radioRenderSearchResults();
+  assert.equal($('radioResults').children.length, 1, 'mp3 filter unchanged');
+  $('radioFormat').value = 'all';
+  radioRenderSearchResults();
+  assert.equal($('radioResults').children.length, 4, 'all shows everything');
+  /* Этап 2.1: CSV-кнопка экспорта подключена. */
+  assert.equal(typeof $('radioExportCsv').onclick, 'function');
+  /* Этап 2.1: Hi-End бейдж «Сейчас играет» — Lossless и сжатые форматы. */
+  radioData = {state:'playing', station:'X', title:'', codec:'FLAC',
+    bits_per_sample:24, bitrate_kbps:0, sample_rate_hz:96000};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'FLAC • 24-BIT • 96.0 КГЦ');
+  assert.equal($('pFs').classList.contains('hide'), true, 'pFs hidden during radio (rate inside badge)');
+  radioData = {state:'playing', station:'Y', title:'', codec:'AAC',
+    bits_per_sample:16, bitrate_kbps:320, sample_rate_hz:48000};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'AAC • 320 KBPS • 48.0 КГЦ');
+  radioData = {state:'playing', station:'Z', title:'', codec:'MP3',
+    bits_per_sample:16, bitrate_kbps:320, sample_rate_hz:44100};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'MP3 • 320 KBPS • 44.1 КГЦ');
+  radioData = {state:'stopped', station:'', title:''};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'PCM 24-bit');
+  assert.equal($('pFs').classList.contains('hide'), false, 'pFs visible outside radio');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

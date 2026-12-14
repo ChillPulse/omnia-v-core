@@ -33,6 +33,10 @@ typedef struct {
     char codec[8];
     char content_type[OMNIA_RADIO_CONTENT_TYPE_CAP];
     uint16_t bitrate_kbps;
+    /* Реальная входная битность потока (Этап 2.1): 16/24 бит. MP3 всегда 16
+     * (выход minimp3), FLAC/AAC — valid_bits из заголовка формата плагина.
+     * 0 = формат ещё не распознан. */
+    uint8_t  bits_per_sample;
     uint32_t sample_rate_hz;
 } omnia_radio_status_t;
 
@@ -52,5 +56,9 @@ void omnia_radio_get_identity(char *requested_url, size_t url_cap,
 void omnia_radio_sync_fs(uint32_t hz);
 esp_err_t omnia_radio_save_custom(const char *url, const char *station);
 void omnia_radio_get_custom(char *url, size_t url_cap, char *station, size_t station_cap);
+/* Последняя ЗАПУЩЕННАЯ станция (Этап 2.1, автозапуск): сохраняется при
+ * каждом Play и переживает Stop/выключение — по ней OMNIA возобновляет эфир
+ * при подаче питания (autoplay). Пустая строка = станция ещё не запускалась. */
+void omnia_radio_get_last(char *url, size_t url_cap, char *station, size_t station_cap);
 
 #endif
