@@ -17,8 +17,10 @@ jobs:
         run: |
           set -o pipefail
           bash tests/run_host_tests.sh 2>&1 | tee /tmp/host_tests.log || {
-            echo "::error::tests/run_host_tests.sh failed — tail of output:"
-            tail -n 60 /tmp/host_tests.log | sed 's/^/::error::/'
+            ERRS=$(grep -E "FAIL|error:|Error|Traceback|AssertionError|SUMMARY|Sanitizer|Segmentation|undefined reference" /tmp/host_tests.log | tail -12 | tr '\n' ' | ')
+            echo "::error::run_host_tests.sh failed: ${ERRS:-нет маркеров ошибки}"
+            echo "::error::последние строки лога:"
+            tail -n 5 /tmp/host_tests.log | sed 's/^/::error::/'
             exit 1
           }
 
