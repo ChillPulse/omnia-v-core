@@ -487,6 +487,9 @@ static esp_err_t set_audio_rate(uint32_t hz)
     return err;
 }
 
+/* Диагностика buffering-watchdog (определена ниже, перед autoheal_wait). */
+static size_t compressed_ring_used(void);
+
 static void write_decoded_pcm(const int16_t *pcm, int samples, int channels,
                               uint32_t hz, uint32_t bitrate_kbps,
                               uint32_t generation, bool *pcm_stream_ready)
