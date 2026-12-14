@@ -1,0 +1,262 @@
+/*
+ * test_flac_decoder.cpp — хост-тест FLAC-плагина (Stage-2 §5.1a):
+ * native 16/24 бит, Ogg-FLAC, нестандартная частота 22,05 кГц, точное
+ * сравнение PCM байт-в-байт (lossless), терпимый пропуск повреждённого
+ * кадра, отказ на мусорном префиксе, probe/reset по ABI.
+ *
+ * Фикстуры: tests/fixtures/ (генератор tests/gen_audio_fixtures.py).
+ */
+#include "omnia_decoder_plugins.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "fixtures/expected_pcm.h"
+
+static int failures = 0;
+
+#define CHECK(cond, msg)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);  \
+            ++failures;                                                    \
+        }                                                                  \
+    } while (0)
+
+static std::vector<uint8_t> read_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "FAIL: не открылся %s\n", path);
+        ++failures;
+        return {};
+    }
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> data((size_t)n);
+    const size_t got = fread(data.data(), 1, (size_t)n, f);
+    fclose(f);
+    CHECK(got == (size_t)n, "чтение файла неполное");
+    return data;
+}
+
+struct DecodeRun {
+    omnia_decoder_format_t format{};
+    std::vector<int32_t> pcm;
+    size_t consumed_total = 0;
+    bool saw_format_changed = false;
+    bool saw_error = false;
+    bool saw_eof = false;
+    int format_changes = 0;
+};
+
+/* Стримит вход порциями (64→…→adaptive), пока не исчерпает данные. */
+static DecodeRun run_stream(const omnia_decoder_ops_t *ops,
+                            const std::vector<uint8_t> &data,
+                            size_t start_chunk = 64)
+{
+    DecodeRun run;
+    ops->reset(nullptr);
+    size_t pos = 0;
+    size_t chunk = start_chunk;
+    int32_t out[16384 * 2];
+    int stalls = 0;
+    for (int iter = 0; iter < 200000 && pos <= data.size(); ++iter) {
+        const size_t len = (data.size() - pos < chunk) ? data.size() - pos : chunk;
+        size_t consumed = 0;
+        size_t produced = 0;
+        const omnia_decoder_result_t r = ops->decode_chunk(
+            nullptr, data.data() + pos, len, &consumed, out, 16384, &produced,
+            &run.format);
+        pos += consumed;
+        run.consumed_total += consumed;
+        if (produced > 0)
+            run.pcm.insert(run.pcm.end(), out, out + produced * 2);
+        if (r == OMNIA_DECODER_FORMAT_CHANGED) {
+            run.saw_format_changed = true;
+            ++run.format_changes;
+        }
+        if (r == OMNIA_DECODER_ERROR) { run.saw_error = true; break; }
+        if (r == OMNIA_DECODER_EOF) { run.saw_eof = true; break; }
+        if (consumed == 0 && produced == 0) {
+            if (pos >= data.size()) break;
+            /* Нужно больше входа за раз — укрупняем порцию. */
+            if (chunk < data.size() - pos) { chunk *= 2; ++stalls; }
+            else break;
+            if (stalls > 40) break;
+        } else {
+            chunk = start_chunk;
+            stalls = 0;
+        }
+    }
+    return run;
+}
+
+static void check_exact_pcm(const DecodeRun &run, const char *bin_path,
+                            size_t expected_len, const char *what)
+{
+    const std::vector<uint8_t> want = read_file(bin_path);
+    CHECK(want.size() == expected_len * sizeof(int32_t), "размер эталона");
+    if (run.pcm.size() * sizeof(int32_t) != want.size()) {
+        fprintf(stderr, "FAIL %s: PCM %zu Б, ожидалось %zu Б\n", what,
+                run.pcm.size() * sizeof(int32_t), want.size());
+        ++failures;
+        return;
+    }
+    if (memcmp(run.pcm.data(), want.data(), want.size()) != 0) {
+        fprintf(stderr, "FAIL %s: PCM не совпал байт-в-байт\n", what);
+        ++failures;
+    }
+}
+
+static void test_native_16(void)
+{
+    const auto data = read_file("tests/fixtures/tone_44k1_16.flac");
+    CHECK(!data.empty(), "фикстура 16 бит");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_format_changed, "16 бит: FORMAT_CHANGED");
+    CHECK(run.format_changes == 1, "16 бит: ровно одна смена формата");
+    CHECK(run.format.sample_rate_hz == 44100, "16 бит: Fs 44100");
+    CHECK(run.format.channels == 2, "16 бит: стерео");
+    CHECK(run.format.valid_bits == 16, "16 бит: valid_bits 16");
+    CHECK(run.format.layout == OMNIA_DECODER_PCM_S32_16, "16 бит: layout S32_16");
+    CHECK(!run.saw_error, "16 бит: без ERROR");
+    check_exact_pcm(run, "tests/fixtures/tone_44k1_16.flac.pcm.bin",
+                    EXPECTED_TONE_44K1_16_FLAC_LEN, "16 бит");
+    printf("  native 16 бит: %zu фреймов, %zu Б съедено\n",
+           run.pcm.size() / 2, run.consumed_total);
+}
+
+static void test_native_24(void)
+{
+    const auto data = read_file("tests/fixtures/tone_44k1_24.flac");
+    CHECK(!data.empty(), "фикстура 24 бит");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_format_changed, "24 бит: FORMAT_CHANGED");
+    CHECK(run.format.sample_rate_hz == 44100 && run.format.channels == 2,
+          "24 бит: Fs/ch");
+    CHECK(run.format.valid_bits == 24, "24 бит: valid_bits 24");
+    CHECK(run.format.layout == OMNIA_DECODER_PCM_S32_24, "24 бит: layout S32_24");
+    /* Ключевое требование §5.1a: 24-битная точность, LSB по биту 8. */
+    for (size_t i = 0; i < run.pcm.size(); ++i) {
+        if ((run.pcm[i] & 0xFF) != 0) {
+            fprintf(stderr, "FAIL 24 бит: младший байт не нулевой на [%zu]\n", i);
+            ++failures;
+            break;
+        }
+    }
+    check_exact_pcm(run, "tests/fixtures/tone_44k1_24.flac.pcm.bin",
+                    EXPECTED_TONE_44K1_24_FLAC_LEN, "24 бит");
+    printf("  native 24 бит: %zu фреймов\n", run.pcm.size() / 2);
+}
+
+static void test_ogg_flac(void)
+{
+    const auto data = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(!data.empty(), "фикстура Ogg-FLAC");
+    CHECK(omnia_flac_ops()->probe(data.data(), data.size()), "probe: OggS");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_format_changed, "Ogg: FORMAT_CHANGED");
+    CHECK(run.format.sample_rate_hz == 44100 && run.format.channels == 2 &&
+              run.format.layout == OMNIA_DECODER_PCM_S32_16,
+          "Ogg: параметры");
+    CHECK(!run.saw_error, "Ogg: без ERROR");
+    check_exact_pcm(run, "tests/fixtures/tone_44k1_16.ogg.pcm.bin",
+                    EXPECTED_TONE_44K1_16_OGG_LEN, "Ogg-FLAC");
+    printf("  Ogg-FLAC: %zu фреймов\n", run.pcm.size() / 2);
+}
+
+static void test_rate_22050(void)
+{
+    const auto data = read_file("tests/fixtures/tone_22k05_16.flac");
+    CHECK(!data.empty(), "фикстура 22,05 кГц");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_format_changed, "22.05k: FORMAT_CHANGED");
+    CHECK(run.format.sample_rate_hz == 22050, "22.05k: нативная Fs сохранена");
+    check_exact_pcm(run, "tests/fixtures/tone_22k05_16.flac.pcm.bin",
+                    EXPECTED_TONE_22K05_16_FLAC_LEN, "22,05 кГц");
+    /* Цель ресамплера для этого потока — 44,1 кГц (см. test_resample). */
+    printf("  22,05 кГц: %zu фреймов\n", run.pcm.size() / 2);
+}
+
+static void test_junk_prefix_rejected(void)
+{
+    const auto data = read_file("tests/fixtures/tone_44k1_16_junk.flac");
+    CHECK(!data.empty(), "фикстура с мусором");
+    CHECK(!omnia_flac_ops()->probe(data.data(), data.size()),
+          "probe: мусорный префикс — не FLAC");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_error, "мусорный префикс: ERROR (фатально до заголовка)");
+    CHECK(run.pcm.empty(), "мусорный префикс: PCM нет");
+}
+
+static void test_corrupt_middle_tolerated(void)
+{
+    const auto data = read_file("tests/fixtures/tone_44k1_16_badmid.flac");
+    CHECK(!data.empty(), "фикстура с порчей");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(!run.saw_error, "порча в середине: сессия не роняется");
+    const size_t full = EXPECTED_TONE_44K1_16_FLAC_LEN / 2;
+    const size_t got = run.pcm.size() / 2;
+    CHECK(got > full / 2, "порча: большая часть PCM восстановлена");
+    CHECK(got < full, "порча: часть кадров действительно потеряна");
+    /* PCM ДО повреждения (кадры до порчи на смещении 6717 байт — это
+     * граница кадра ~8192) совпадает с эталоном бит-в-бит; после пропуска
+     * повреждённого кадра выход содержит дырку — префикс сравниваем. */
+    const std::vector<uint8_t> want = read_file("tests/fixtures/tone_44k1_16.flac.pcm.bin");
+    const size_t safe_frames = (got < 8192) ? got : 8192;
+    const size_t safe = safe_frames * 2 * sizeof(int32_t);
+    if (!run.pcm.empty() && want.size() >= safe) {
+        if (memcmp(run.pcm.data(), want.data(), safe) != 0) {
+            fprintf(stderr, "FAIL порча: префикс PCM разошёлся\n");
+            ++failures;
+        }
+    }
+    printf("  порча в середине: %zu/%zu фреймов, терпимый пропуск\n", got, full);
+}
+
+static void test_probe_and_reset(void)
+{
+    const uint8_t flac[] = {'f', 'L', 'a', 'C', 0, 0, 0, 0};
+    const uint8_t ogg[] = {'O', 'g', 'g', 'S', 0, 0, 0, 0};
+    const uint8_t mp3[] = {0xFF, 0xFB, 0x90, 0x00};
+    const auto *ops = omnia_flac_ops();
+    CHECK(ops->abi_version == OMNIA_DECODER_ABI_VERSION, "ABI version");
+    CHECK(ops->probe != NULL && ops->decode_chunk != NULL && ops->reset != NULL &&
+              ops->get_info != NULL,
+          "ops полон");
+    CHECK(strcmp(ops->name, "FLAC") == 0, "name FLAC");
+    CHECK(ops->probe(flac, sizeof(flac)), "probe fLaC");
+    CHECK(ops->probe(ogg, sizeof(ogg)), "probe OggS");
+    CHECK(!ops->probe(mp3, sizeof(mp3)), "probe: MP3 — не FLAC");
+    /* reset: после сброса сессия начинается заново (FORMAT_CHANGED снова). */
+    const auto data = read_file("tests/fixtures/tone_44k1_16.flac");
+    DecodeRun first = run_stream(ops, data);
+    DecodeRun second = run_stream(ops, data);
+    CHECK(first.saw_format_changed && second.saw_format_changed,
+          "reset: повторный прогон снова даёт FORMAT_CHANGED");
+    CHECK(first.pcm.size() == second.pcm.size(), "reset: воспроизводимо");
+    const char *codec = NULL;
+    ops->get_info(nullptr, nullptr, &codec);
+    CHECK(codec != NULL && strcmp(codec, "FLAC") == 0, "get_info: имя");
+}
+
+int main(void)
+{
+    test_probe_and_reset();
+    test_native_16();
+    test_native_24();
+    test_ogg_flac();
+    test_rate_22050();
+    test_junk_prefix_rejected();
+    test_corrupt_middle_tolerated();
+    if (failures) {
+        fprintf(stderr, "test_flac_decoder: %d провалов\n", failures);
+        return 1;
+    }
+    printf("test_flac_decoder: OK\n");
+    return 0;
+}

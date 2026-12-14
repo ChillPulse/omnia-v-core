@@ -402,7 +402,14 @@
       <input id="radioSearch" type="search" placeholder="Поиск станции по каталогу" autocomplete="off">
       <button id="radioSearchBtn">Найти</button>
     </div>
-    <label class="radio-filter"><input id="radioMp3Only" type="checkbox" checked> Только MP3</label>
+    <label class="radio-filter">Формат эфира
+      <select id="radioFormat">
+        <option value="all" selected>Все</option>
+        <option value="mp3">MP3</option>
+        <option value="aac">AAC</option>
+        <option value="flac">FLAC</option>
+      </select>
+    </label>
     <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
     </div>
     <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
@@ -1321,16 +1328,18 @@ function radioRenderSearchResults(){
   const box = $("radioResults");
   box.textContent = "";
   const query = $("radioSearch").value.trim().toLowerCase();
-  const mp3Only = $("radioMp3Only").checked;
+  /* Stage-2 §5.7: фильтр формата (MP3/AAC/FLAC) вместо грубого «Только
+   * MP3» — полезные потоки с иными кодеками не отсеиваются одной фразой. */
+  const format = $("radioFormat").value || "all";
   const visible = radioSearchResults.filter(entry => {
-    if (mp3Only && !entry.isMp3) return false;
+    if (format !== "all" && entry.format !== format) return false;
     if (query && !entry.name.toLowerCase().includes(query) &&
         !entry.details.toLowerCase().includes(query)) return false;
     return true;
   });
   if (!visible.length){
-    box.textContent = mp3Only
-      ? "Нет MP3-станций в этой выдаче. Снимите фильтр, чтобы посмотреть остальные."
+    box.textContent = format !== "all"
+      ? "Нет станций выбранного формата в этой выдаче. Выберите «Все», чтобы увидеть остальные."
       : "Нет станций по текущему фильтру.";
     return;
   }
@@ -1360,7 +1369,9 @@ async function radioSearch(){
         url: urlValue,
         details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "", station.country]
           .filter(Boolean).join(" · "),
-        isMp3: codec.includes("mp3") || codec.includes("mpeg")
+        format: codec.includes("mp3") || codec.includes("mpeg") ? "mp3"
+          : (codec.includes("aac") ? "aac"
+          : (codec.includes("flac") ? "flac" : "other"))
       };
     }).filter(entry => radioIsHttpUrl(entry.url));
     if (!radioSearchResults.length){ box.textContent = "Ничего не найдено."; return; }
@@ -1412,7 +1423,7 @@ $("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radio
 $("radioSearch").addEventListener("input", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
 });
-$("radioMp3Only").addEventListener("change", () => {
+$("radioFormat").addEventListener("change", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
 });
 $("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);

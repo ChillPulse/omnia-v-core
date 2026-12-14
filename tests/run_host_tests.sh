@@ -184,6 +184,42 @@ gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_decoder_abi.c -o /tmp/omnia-test-decoder-abi
 /tmp/omnia-test-decoder-abi
 
+echo "== Host: ресамплер выходного PCM (Stage-2: 22.05/24/32 кГц и др.) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_resample.c -o /tmp/omnia-test-resample
+/tmp/omnia-test-resample
+gcc -O1 -g -fsanitize=address,undefined -std=c11 -Isrc/esp32/web \
+  tests/test_resample.c -o /tmp/omnia-test-resample-san
+/tmp/omnia-test-resample-san
+
+echo "== Host: стартовый watchdog эфира (Stage-2: кап 10 с / окно 6 с) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_start_watchdog.c -o /tmp/omnia-test-start-wd
+/tmp/omnia-test-start-wd
+gcc -O1 -g -fsanitize=address,undefined -std=c11 -Isrc/esp32/web \
+  tests/test_start_watchdog.c -o /tmp/omnia-test-start-wd-san
+/tmp/omnia-test-start-wd-san
+
+echo "== Host: FLAC-плагин (native/Ogg, 16/24 бит, терпимый пропуск) =="
+g++ -O1 -Wall -Wextra -Isrc/esp32/web \
+  tests/test_flac_decoder.cpp src/esp32/web/omnia_flac_decoder.cpp \
+  src/esp32/third_party/micro_flac/*.cpp \
+  src/esp32/third_party/micro_flac/micro_ogg/*.cpp \
+  -o /tmp/omnia-test-flac
+/tmp/omnia-test-flac
+
+echo "== Host: AAC/HE-AAC плагин (ADTS, SBR-частоты 22.05→44.1 / 24→48) =="
+# libfaad2 (вендор) собирается отдельно с приглушёнными предупреждениями:
+# это сторонний код, его -Wall/-Werror не является контрактом проекта.
+g++ -O1 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+  -Wno-unused-variable -Wno-unused-function -Wno-maybe-uninitialized \
+  -DCONFIG_IDF_TARGET_ESP32S3 \
+  -c src/esp32/third_party/faad2/neaacdec.cpp -o /tmp/omnia-faad-host.o
+g++ -O1 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3 -Isrc/esp32/web \
+  tests/test_aac_decoder.cpp src/esp32/web/omnia_aac_decoder.cpp \
+  /tmp/omnia-faad-host.o -o /tmp/omnia-test-aac
+/tmp/omnia-test-aac
+
 echo "== Host: minimp3 frame scratch stays off the radio task stack =="
 gcc -O2 -Wall -Wextra -Werror -fstack-usage -c tests/test_radio_decoder_stack.c \
   -o /tmp/omnia-radio-decoder-stack.o
