@@ -289,7 +289,24 @@ static void test_playlist_csv_batch_import(void)
                                                 &imported, &too_many));
     assert(imported.count == 1U);
     assert(strcmp(imported.items[0].url, "http://x.example/p?a=1,b") == 0);
-    puts("[OK] Playlist CSV batch import: ё-радио format, ;/, auto detect, quotes, header skip");
+
+    /* Хотфикс: настоящие .csv из ё-радио (Youradio_Omnia_ESP32S3) разделены
+     * ТАБУЛЯЦИЕЙ, формат строки «Название\tURL\t0» — 3-я колонка (флаг
+     * громкости/офсета 0/10/20) отбрасывается, названия и URL целы. */
+    const char tab_csv[] =
+        "JB Radio-2\thttps://jbstream.example/live\t0\r\n"
+        "Mother Earth Radio\thttp://motherearth.example/flac\t10\r\n"
+        "Naim\t\t20\r\n"                          /* пустой URL — строка мимо */
+        "http://tab-bare.example/x\tignored\t0\n"; /* URL в 1-й колонке — не CSV-строка */
+    assert(omnia_radio_favorites_parse_playlist(tab_csv, sizeof(tab_csv) - 1U,
+                                                &imported, &too_many));
+    assert(!too_many);
+    assert(imported.count == 2U);
+    assert(strcmp(imported.items[0].name, "JB Radio-2") == 0);
+    assert(strcmp(imported.items[0].url, "https://jbstream.example/live") == 0);
+    assert(strcmp(imported.items[1].name, "Mother Earth Radio") == 0);
+    assert(strcmp(imported.items[1].url, "http://motherearth.example/flac") == 0);
+    puts("[OK] Playlist CSV batch import: ё-радио format, ;/,\\t auto detect, quotes, header skip, tabular Название\\tURL\\t0");
 }
 
 int main(void)

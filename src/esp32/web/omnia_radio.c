@@ -75,11 +75,14 @@ static const char *TAG = "omnia_radio";
 /* Аудит §7.1 (P1): BUFFERING без прогресса дольше 6 с после MP3 lock —
  * watchdog с диагностикой этапов вместо вечного BUFFERING. */
 #define RADIO_BUFFERING_WATCHDOG_US   (6LL * 1000000LL)
-/* Этап 2.1 (защита task_wdt): радио-декодер на Core 1 не должен крутиться
- * без пауз дольше этого интервала — иначе IDLE1 не успевает сбросить
- * task_wdt за 5 с (регистрировалось на HE-AAC/SBR при сплошном заполнении
- * 2.5 МиБ PCM-кольца). Каждые ≥10 мс активной работы — vTaskDelay(1 тик). */
-#define RADIO_DECODER_YIELD_INTERVAL_US (10LL * 1000LL)
+/* Этап 2.1 (защита task_wdt): радио-декодер на Core 1 уступает ядру не чаще
+ * 1 раза в 250 мс — этого с 20-кратным запасом хватает для сброса task_wdt
+ * на IDLE1 с порогом 5 с. Пауза НЕ чаще 250 мс критична: при
+ * CONFIG_FREERTOS_HZ=100 один тик pdMS_TO_TICKS(1) = 10 мс, и более частые
+ * vTaskDelay(1) вытесняли бы декодер примерно на половину времени Core 1
+ * (просадка старта и провалы MP3 320k/FLAC в буферизацию). При интервале
+ * 250 мс доля пауз ≤4 % — Core 1 сохраняет >96 % мощности. */
+#define RADIO_DECODER_YIELD_INTERVAL_US (250LL * 1000LL)
 
 typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
 typedef struct {
@@ -792,10 +795,11 @@ static void radio_decoder_task(void *arg)
             continue;
         }
 
-        /* Этап 2.1 (защита task_wdt): сплошная работа без пауз (заполнение
-         * 2.5 МиБ PCM-кольца на HE-AAC/SBR) не должна держать Core 1 занятым
-         * дольше 10 мс — иначе IDLE1 не сбрасывает watchdog за 5 с. Пауза в
-         * 1 тик (при CONFIG_FREERTOS_HZ=1000 это 1 мс) отдаёт ядро IDLE. */
+        /* Этап 2.1-хотфикс (защита task_wdt без потери производительности):
+         * сплошная работа не должна держать Core 1 занятой дольше 250 мс —
+         * IDLE1 сбрасывает watchdog за 5 с, то есть здесь 20-кратный запас.
+         * 1 тик pdMS_TO_TICKS(1) при HZ=100 равен 10 мс, поэтому частые
+         * паузы (раньше каждые 10 мс) недопустимы — они отнимали ~50 % Core 1. */
         const int64_t yield_now_us = esp_timer_get_time();
         if (yield_now_us - last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US) {
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -1391,6 +1395,29 @@ static bool playback_healthy(void)
     return radio_active() && !s_paused && !omnia_audio_pcm_is_buffering();
 }
 
+/* Хотфикс gapless (Этап 2.1): PCM-подушка готового звука, которой хватает на
+ * тихое переподключение без слышимого обрыва. Порог 2 с — типичный
+ * TLS-реконнект укладывается с большим запасом (полное кольцо 2.5 МиБ
+ * несёт ~7 с). Пока подушка цела, обрыв играющего эфира НЕ сбрасывает
+ * PCM-кольцо и не глушит I2S: сеть переподключается в фоне. */
+#define RADIO_GAPLESS_PCM_SECONDS 2U
+
+static bool gapless_pcm_ready(void)
+{
+    if (s_paused || s_fs_hz == 0U) return false;
+    if (omnia_audio_pcm_is_buffering()) return false;   /* звук реально идёт */
+    return omnia_audio_pcm_filled_frames() >=
+           (size_t)s_fs_hz * RADIO_GAPLESS_PCM_SECONDS;
+}
+
+/* Причина — закрытие сокета сервером во время PLAYING (FIN/RST), а не старт
+ * станции: стартовые правила (кап 10 с, 1 быстрый реконнект) не трогаем. */
+static bool gapless_socket_reason(const char *reason)
+{
+    return reason && (strcmp(reason, "поток завершился") == 0 ||
+                      strcmp(reason, "разрыв TCP") == 0);
+}
+
 /* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US сбрасывает
  * счётчик autoheal: лимит 5 попыток действует только на подряд идущие ошибки,
  * а сессия с разовыми обрывами лечится бесконечно (autoheal 24/7). */
@@ -1457,6 +1484,20 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
     }
 
     if (*retries >= RADIO_AUTO_HEAL_MAX_RETRIES) {
+        /* Хотфикс gapless: закрытие сокета играющего эфира при целой
+         * PCM-подушке не должно уходить в ERROR — record_stream_error()
+         * смыл бы кольцо (7 с звука) и остановил бы тракт. Фоновое
+         * переподключение продолжается, пока хватает подушки; когда она
+         * иссякнет (станция реально мертва) — штатный ERROR ниже. */
+        if (gapless_socket_reason(reason) && gapless_pcm_ready()) {
+            ESP_LOGW(TAG,
+                     "Gapless Auto-Heal: подушка PCM цела — фоновое "
+                     "переподключение продолжается (%s)", reason);
+            vTaskDelay(pdMS_TO_TICKS(RADIO_AUTO_HEAL_DELAY_MS));
+            if (!stream_active(generation)) return false;
+            compressed_ring_reopen(generation);
+            return true;
+        }
         store_error(generation, "сетевая ошибка, автопереподключение исчерпано");
         return false;
     }

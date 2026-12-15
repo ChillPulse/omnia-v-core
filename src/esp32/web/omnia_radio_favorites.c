@@ -764,9 +764,10 @@ static bool playlist_append_m3u(const char *body, size_t len,
 
 /* ==========================================================================
  *  CSV-импорт (Этап 2.1, совместимость с ё-радио / Youradio_Omnia_ESP32S3):
- *  «Название;URL» либо «Название;URL;Жанр», UTF-8, разделитель ; или ,
- *  (автоопределение по первой строке с URL), экранирование кавычками
- *  RFC 4180: поле в двойных кавычках, внутренняя кавычка — "".
+ *  «Название;URL» либо «Название;URL;Жанр», а также ТАБ-формат ё-радио
+ *  «Название\tURL\t0» (3-я колонка — числовой флаг), UTF-8, разделитель
+ *  ; или , или \t (автоопределение по первой строке с URL), экранирование
+ *  кавычками RFC 4180: поле в двойных кавычках, внутренняя кавычка — "".
  * ========================================================================== */
 
 #define CSV_MAX_FIELDS 6U
@@ -868,13 +869,16 @@ static bool csv_field_is_http(const csv_field_t *f)
 }
 
 /* Автоопределение разделителя: первая строка, в которой http(s)-URL стоит НЕ
- * первым полем (формат «Название;URL»), даёт и файл, и разделитель. Один
- * bare-URL из M3U (URL — единственное поле) CSV не детектит: парсер останется
- * m3u. Возвращает false, если CSV-строк с URL нет. */
+ * первым полем (формат «Название;URL»), даёт и файл, и разделитель. Кандидаты
+ * — ';', ',' и '\t': реальные .csv из ё-радио (Youradio_Omnia_ESP32S3)
+ * разделены ТАБУЛЯЦИЕЙ, формат строки «Название\tURL\t0» (3-я колонка —
+ * числовой флаг, парсер её отбрасывает). Один bare-URL из M3U (URL —
+ * единственное поле) CSV не детектит: парсер останется m3u. Возвращает
+ * false, если CSV-строк с URL нет. */
 static bool csv_detect_delim(const char *body, size_t len, char *delim_out)
 {
     if (!body || !delim_out || len == 0U) return false;
-    static const char delims[2] = { ';', ',' };
+    static const char delims[3] = { ';', ',', '\t' };
     size_t pos = 0U;
     while (pos < len) {
         size_t stop = pos;
@@ -884,7 +888,7 @@ static bool csv_detect_delim(const char *body, size_t len, char *delim_out)
                                   body[line_end - 1U] == ' ')) --line_end;
         const char *line = body + pos;
         const size_t line_len = line_end - pos;
-        for (size_t d = 0U; d < 2U; ++d) {
+        for (size_t d = 0U; d < 3U; ++d) {
             csv_field_t fields[CSV_MAX_FIELDS];
             const size_t n = csv_split_line(line, line_len, delims[d],
                                             fields, CSV_MAX_FIELDS);

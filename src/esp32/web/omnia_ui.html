@@ -513,6 +513,20 @@
 
 <!-- ============ Экран 3: Настройки ============ -->
 <section class="screen" id="screen-settings">
+  <!-- Хотфикс: переключатель автозапуска — в самом верху раздела, чтобы его
+       было видно сразу (раньше терялся внутри «Автоматика и пульт»). -->
+  <section class="card">
+    <div class="lbl">Автозапуск при включении (Autoplay)</div>
+    <div class="mclk-row">
+      <div>
+        <div>Возобновлять эфир после подачи питания</div>
+        <div class="note">OMNIA сама вернёт источник и последнюю станцию,
+          когда включён автозапуск. Статус и переключение — здесь, один клик.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="autoplaySw"><span></span></label>
+    </div>
+  </section>
+
   <section class="card">
     <div class="lbl">Экран</div>
     <div class="row">
@@ -579,13 +593,6 @@
 
   <section class="card">
     <div class="lbl">Автоматика и пульт</div>
-    <div class="mclk-row">
-      <div>
-        <div>Автозапуск при включении</div>
-        <div class="note">После подачи питания OMNIA сама возвращает источник и возобновляет последний эфир.</div>
-      </div>
-      <label class="sw"><input type="checkbox" id="autoplaySw"><span></span></label>
-    </div>
     <div class="mclk-row">
       <div>
         <div>Авто-триггер USB-DAC</div>
@@ -1420,6 +1427,24 @@ async function radioSearch(){
 function radioExport(format){
   window.location.href = "/api/radio/favorites?format=" + encodeURIComponent(format);
 }
+/* Лёгкая клиентская проверка CSV перед отправкой: где-то после названия
+ * должна стоять http(s)-URL — у разделителей ; , или \t. Настоящие .csv
+ * из ё-радио (Youradio_Omnia_ESP32S3) разделены ТАБУЛЯЦИЕЙ, формат строки
+ * «Название\tURL\t0» (3-я колонка — числовой флаг). Файлы, явно
+ * объявляющие себя другим форматом (M3U/JSON), этим тестом не гоняются. */
+function radioCsvHasUrlColumn(text){
+  const lines = String(text).split(/\r?\n/);
+  for (const line of lines){
+    if (!line) continue;
+    for (const d of [';', ',', '\t']){
+      const cols = line.split(d);
+      for (let i = 1; i < cols.length; ++i){
+        if (/^https?:\/\//i.test(cols[i].trim())) return true;
+      }
+    }
+  }
+  return false;
+}
 /* Пакетный импорт: файл (.json/.m3u/.csv — CSV в формате ё-радио) уходит на устройство одним запросом
  * (POST /api/radio/favorites/import), разбирается там целиком и сохраняется
  * одной записью на Flash. Никаких циклов «по станции за запрос» с их
@@ -1428,6 +1453,11 @@ async function radioImportFile(file){
   if (file.size > 256 * 1024) throw new Error("Файл превышает лимит 256 КиБ");
   const text = await file.text();
   if (!text.trim()) throw new Error("Файл пуст");
+  if (/\.csv$/i.test(file.name || "") && !/^\s*(#|\[|\{)/.test(text) &&
+      !radioCsvHasUrlColumn(text)){
+    throw new Error("CSV не похож на плейлист ё-радио: нет URL после названия " +
+      "(ожидается Название;URL либо Название\\tURL\\t0)");
+  }
   const result = await api("/api/radio/favorites/import", text, 30000, true);
   await radioFavoritesRefresh();
   toast("Импортировано станций: " + (result && result.count != null ? result.count : 0), "good");

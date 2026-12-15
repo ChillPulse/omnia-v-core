@@ -1810,6 +1810,52 @@ class ProjectContract(unittest.TestCase):
                     web.index('static esp_err_t h_autoplay(')]
         self.assertIn('omnia_web_save_last_source(s.source)', h_src)
 
+    def test_stage2_1_hotfix_tab_csv_yield250_gapless_autoplay_top(self):
+        """Хотфикс по живым логам с d7f6e56: настоящие .csv ё-радио с
+        табуляцией «Название\\tURL\\t0»; снятие ~50 % потери CPU декодера
+        (HZ=100: vTaskDelay(1) = 10 мс — yield теперь раз в 250 мс) при
+        неизменном 10-секундном стартовом капе и 600 мс быстрого старте;
+        gapless Auto-Heal: при FIN во время PLAYING PCM-кольцо не сбрасывается
+        и I2S не глушится, пока подушка готового звука цела; Autoplay —
+        в самом верху настроек."""
+        fav = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        prebuffer = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        watchdog = (ROOT / 'src/esp32/web/omnia_start_watchdog.h').read_text()
+
+        # 1) Серверный парсер CSV: '\t' — третий кандидат разделителя.
+        self.assertIn("static const char delims[3] = { ';', ',', '\\t' };", fav)
+        self.assertIn("Название\\tURL\\t0", fav)
+        # UI-валидация: те же три разделителя, включая табуляцию.
+        self.assertIn('function radioCsvHasUrlColumn', ui)
+        self.assertIn("[';', ',', '\\t']", ui)
+
+        # 2) Yield декодера раз в 250 мс: HZ=100 → 1 тик = 10 мс, доля пауз
+        # ≤4 %, запас до порога task_wdt (5 с) — 20×.
+        self.assertRegex(radio,
+                         r'#define RADIO_DECODER_YIELD_INTERVAL_US \(250LL \* 1000LL\)')
+        self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
+        # Стартовые правила НЕ тронуты: 600 мс подушки и кап 10 с.
+        self.assertIn('#define OMNIA_PCM_PREBUFFER_MIN_MS       600U', prebuffer)
+        self.assertIn('#define OMNIA_START_TIMEOUT_US   (10LL * 1000000LL)', watchdog)
+
+        # 3) Gapless: при FIN/RST с целой подушкой кольцо не сбрасывают.
+        ah = radio[radio.index('static bool autoheal_wait('):
+                   radio.index('static void run_station(')]
+        self.assertIn('gapless_pcm_ready', ah)
+        self.assertIn('gapless_socket_reason', ah)
+        self.assertNotIn('stream_reset', ah)        # autoheal не трогает кольцо
+        self.assertNotIn('OMNIA_CMD_MUTE', ah)      # и не глушит I2S
+        self.assertIn('if (!s_start_wd.start_completed)', ah)  # старт-правила целы
+
+        # 4) Autoplay — в самом верху экрана настроек, переключатель один.
+        settings = ui[ui.index('id="screen-settings"'):ui.index('id="screen-service"')]
+        self.assertIn('Автозапуск при включении (Autoplay)', settings)
+        self.assertLess(settings.index('id="autoplaySw"'), settings.index('id="bl"'),
+                        'переключатель автозапуска должен быть выше первой карточки «Экран»')
+        self.assertEqual(ui.count('id="autoplaySw"'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
