@@ -31,7 +31,11 @@ extern "C" {
 #define OMNIA_COMPRESSED_RING_BYTES     (1536U * 1024U) /* 1.5 МБ Octal PSRAM под сжатый поток */
 #define OMNIA_PCM_RING_BYTES            (2560U * 1024U) /* 2.5 МБ Octal PSRAM под 32-bit PCM */
 #define OMNIA_DMA_DESC_COUNT            8U
-#define OMNIA_DMA_FRAMES_PER_DESC       384U            /* 8 * 384 * 8 байт = ровно 24 КБ Internal SRAM */
+/* Хотфикс стабилизации: 8 * 1280 * 8 байт = 80 КБ Internal SRAM
+ * (~232 мс при 44,1 кГц / ~213 мс при 48 кГц автономного запаса DMA).
+ * Раньше 24 КБ (~70 мс) не переживали 64-мс задержки шины MSPI
+ * (Flash/PSRAM) и проседали до нуля вместе с «буферизация…». */
+#define OMNIA_DMA_FRAMES_PER_DESC       1280U
 
 typedef struct {
     uint8_t *compressed_ring;

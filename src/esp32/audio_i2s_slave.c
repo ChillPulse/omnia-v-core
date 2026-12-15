@@ -1,7 +1,8 @@
 /**
  * @file    audio_i2s_slave.c
  * @brief   Аудио-ядро Core 1 на ESP32-S3-N16R8: ведомый передатчик I2S0 Slave TX (32-bit Phillips)
- *          с нулевым джиттером от мастера AT32F403, DMA-пулом 24 КБ во внутренней SRAM
+ *          с нулевым джиттером от мастера AT32F403, DMA-пулом 80 КБ во внутренней SRAM
+ *          (~213-232 мс автономного запаса — переживает 64-мс задержки шины MSPI)
  *          и кольцевым PCM-буфером 2.5 МБ в Octal PSRAM.
  */
 
@@ -72,6 +73,17 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
         /* Never splice a short PCM tail into a DMA block of silence: that
          * produces an audible tempo/phase hiccup. Preserve every queued frame,
          * send a complete silent block, and resume only at the raised threshold. */
+        /* Хотфикс стабилизации: пока в PSRAM-кольце есть готовые фреймы
+         * (≥ OMNIA_PCM_PREBUFFER_KEEP_FRAMES ≈ 1024 ≈ 23 мс), короткое
+         * чтение — микро-задержка шины MSPI (Flash/PSRAM), а НЕ голодание:
+         * гейт не закрываем (без«буферизация…» на 2750 мс), кольцо
+         * сохраняется, фидер шлёт один невой DMA-набор и продолжает.
+         * Длинный rebuffering включается только при реальном опустошении
+         * кольца: used_frames < 1024. */
+        if (avail_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES) {
+            xSemaphoreGive(g_ring_lock);
+            return 0U;
+        }
         omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
         xSemaphoreGive(g_ring_lock);
         return 0U;
@@ -276,7 +288,9 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     g_pcm_write_enabled = false;
     omnia_pcm_prebuffer_init(&g_pcm_prebuffer, initial_fs_hz);
 
-    /* Строго 8 дескрипторов по 384 стереофрейма (32-bit L+R) = ровно 24 КБ Internal DMA SRAM */
+    /* Хотфикс стабилизации: 8 дескрипторов по 1280 стереофреймов (32-bit L+R)
+     * = 80 КБ Internal DMA SRAM (~213-232 мс): короткий 24-КБ DMA проседал
+     * при 64-мс задержке шины MSPI, и фидер уходил в ложную буферизацию. */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_SLAVE);
     chan_cfg.dma_desc_num  = OMNIA_DMA_DESC_COUNT;
     chan_cfg.dma_frame_num = OMNIA_DMA_FRAMES_PER_DESC;
@@ -309,7 +323,7 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
         ESP_LOGE(TAG, "Не удалось создать задачу I2S TX");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "I2S0 Slave TX запущен на Core 1 (BCK=GPIO%d, WS=GPIO%d, DOUT=GPIO%d, DMA=24 КБ)",
+    ESP_LOGI(TAG, "I2S0 Slave TX запущен на Core 1 (BCK=GPIO%d, WS=GPIO%d, DOUT=GPIO%d, DMA=80 КБ)",
              OMNIA_ESP_I2S_BCK_GPIO, OMNIA_ESP_I2S_WS_GPIO, OMNIA_ESP_I2S_DOUT_GPIO);
     return ESP_OK;
 }

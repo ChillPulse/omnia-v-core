@@ -344,6 +344,33 @@
   `Название\tURL\t0`; `radioCsvHasUrlColumn` в `test_radio_ui.cjs`;
   контракт `test_stage2_1_hotfix_tab_csv_yield250_gapless_autoplay_top`.
 
+### Этап 2.1 — финальный стабилизационный хотфикс (rebuffering, DMA, Core 0, Ogg-FLAC)
+
+- **Ложный rebuffering (2750 мс) убран при целом PSRAM-кольце:** пока в
+  кольце есть готовые фреймы (`OMNIA_PCM_PREBUFFER_KEEP_FRAMES` = 1024
+  ≈ 23 мс), короткое чтение фидера — микро-задержка шины MSPI, а не
+  голодание: гейт не закрывается, а из уже включённого длинного
+  rebuffering (`target > 600 мс`) `try_start` выходит досрочно при
+  ≥1024 фреймах. Полная 2750-мс перебуферизация — только при реальном
+  опустошении кольца. **Стартовый порог 600 мс и кап 10 с не тронуты.**
+- **DMA I2S Slave TX 24 → 80 КБ** (8 дескрипторов × 1280 стереофреймов
+  × 8 Б внутренней SRAM ≈ 232 мс @44,1 / 213 мс @48 кГц): 64-мс задержки
+  MSPI (Flash/PSRAM, TLS) больше не опустошают короткий DMA.
+- **Core 1 — только отдача звука в I2S:** `radio_decoder_task`
+  (minimp3/FLAC + PSRAM-окно, prio 7) переехал на **Core 0** рядом с
+  `radio_task` (prio 6); feeder (prio 22) на Core 1 больше не
+  конкурирует с декодером за ядро и шину PSRAM на MP3 320k / FLAC
+  44.1-96 кГц (аудит §3.2 пересмотрен по живому стенду).
+- **Ogg-FLAC без ложного отказа «требуется MP3»:** `audio/ogg` (так
+  Icecast отдаёт SECTOR Space/Progressive/Classical) проходит
+  content-type-гейт; решение о кодеке принимается не раньше
+  `RADIO_CODEC_DETECT_MIN_BYTES` = 128 байт в окне, чтобы
+  `OggS + fLaC` (BOS-пакет ~28-40 байт) распознавался точно, даже если
+  в URL нет `.flac`, а minimp3-путь не успел съесть сигнатуру.
+- **Тесты:** `test_pcm_prebuffer.c` (ранний выход из rebuffering при
+  ≥1024 фреймах, старт 600 мс без раннего выхода), контракт
+  `test_stabilization_hotfix_rebuffer_dma_core0_oggflac`.
+
 ## [2.5.0] — 2026-12-10
 
 ### Аудио-рампа, смена Fs и подтверждение Web-UI

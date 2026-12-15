@@ -40,10 +40,24 @@ bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available
 {
     if (!gate) return false;
     if (!gate->buffering) return true;
-    if (available_frames < omnia_pcm_prebuffer_target_frames(gate)) return false;
-    gate->buffering = false;
-    gate->stable_frames = 0U;
-    return true;
+    if (available_frames >= omnia_pcm_prebuffer_target_frames(gate)) {
+        gate->buffering = false;
+        gate->stable_frames = 0U;
+        return true;
+    }
+    /* Хотфикс стабилизации: из ДЛИННОГО rebuffering (после голодания,
+     * target > MIN_MS) выходим, как только в кольце есть готовые фреймы
+     * (≥ KEEP_FRAMES ≈ 23 мс), — не дожидаясь полной 2750-мс подушки.
+     * 64-мс задержка шины MSPI больше не превращается в 2.75-секундный
+     * провал «буферизация…», хотя звук в кольце есть. Стартовый порог
+     * 600 мс (target == MIN_MS) этим ранним выходом НЕ затрагивается. */
+    if (gate->target_ms > OMNIA_PCM_PREBUFFER_MIN_MS &&
+        available_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES) {
+        gate->buffering = false;
+        gate->stable_frames = 0U;
+        return true;
+    }
+    return false;
 }
 
 void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
