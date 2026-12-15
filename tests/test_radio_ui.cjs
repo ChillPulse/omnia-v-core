@@ -197,6 +197,15 @@ vm.runInContext(`(async () => {
   assert.equal($('radioResults').children.length, 4, 'all shows everything');
   /* Этап 2.1: CSV-кнопка экспорта подключена. */
   assert.equal(typeof $('radioExportCsv').onclick, 'function');
+  /* Хотфикс: UI-валидация CSV понимает табуляцию ё-радио «Название\tURL\t0». */
+  assert.equal(radioCsvHasUrlColumn('Название\\tURL\\t0\\nJB\\thttps://jb.example/x\\t0\\n'),
+    true, 'tab-separated ё-радио CSV must pass validation');
+  assert.equal(radioCsvHasUrlColumn('Название;URL\\nJB;https://jb.example/x\\n'),
+    true, 'semicolon CSV must pass validation');
+  assert.equal(radioCsvHasUrlColumn('Name,http://x.example/y\\n'),
+    true, 'comma CSV must pass validation');
+  assert.equal(radioCsvHasUrlColumn('just some text\\nno urls here\\n'),
+    false, 'text without URL column must be rejected');
   /* Этап 2.1: Hi-End бейдж «Сейчас играет» — Lossless и сжатые форматы. */
   radioData = {state:'playing', station:'X', title:'', codec:'FLAC',
     bits_per_sample:24, bitrate_kbps:0, sample_rate_hz:96000};
