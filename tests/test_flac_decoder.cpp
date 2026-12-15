@@ -169,6 +169,38 @@ static void test_ogg_flac(void)
     printf("  Ogg-FLAC: %zu фреймов\n", run.pcm.size() / 2);
 }
 
+/* Стабилизация 24/7 (SECTOR Classical Ogg-FLAC): логический OggS EOS
+ * (header_type & 0x04) в живой HTTP-сессии НЕ рвёт поток — за сегментом
+ * приходит новый OggS + fLaC, декодер сбрасывается и декодирует второй
+ * сегмент. Старый код возвращал OMNIA_DECODER_EOF (run_stream останавливался). */
+static void test_ogg_eos_segment_restart(void)
+{
+    const auto seg = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(!seg.empty(), "фикстура для EOS-рестарта");
+    /* Фикстура заканчивается страницей с eos=True — конкатенация ogg+ogg
+     * в точности повторяет сегментный рестарт живого потока. */
+    std::vector<uint8_t> data = seg;
+    data.insert(data.end(), seg.begin(), seg.end());
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(!run.saw_eof, "ogg+ogg: логический EOS не даёт EOF");
+    CHECK(!run.saw_error, "ogg+ogg: без ERROR");
+    CHECK(run.pcm.size() == 2U * EXPECTED_TONE_44K1_16_OGG_LEN,
+          "ogg+ogg: PCM обоих сегментов (2x эталон)");
+    if (run.pcm.size() == 2U * EXPECTED_TONE_44K1_16_OGG_LEN) {
+        const std::vector<uint8_t> want =
+            read_file("tests/fixtures/tone_44k1_16.ogg.pcm.bin");
+        const size_t half = want.size();
+        if (memcmp(run.pcm.data(), want.data(), half) != 0 ||
+            memcmp(run.pcm.data() + want.size() / sizeof(int32_t),
+                   want.data(), half) != 0) {
+            fprintf(stderr, "FAIL ogg+ogg: PCM сегментов не совпал байт-в-байт\n");
+            ++failures;
+        }
+    }
+    printf("  Ogg-FLAC EOS-рестарт: %zu фреймов, 2 сегмента без EOF\n",
+           run.pcm.size() / 2);
+}
+
 static void test_rate_22050(void)
 {
     const auto data = read_file("tests/fixtures/tone_22k05_16.flac");
@@ -250,6 +282,7 @@ int main(void)
     test_native_16();
     test_native_24();
     test_ogg_flac();
+    test_ogg_eos_segment_restart();
     test_rate_22050();
     test_junk_prefix_rejected();
     test_corrupt_middle_tolerated();

@@ -53,3 +53,8 @@ CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Таймерный поток Tmr Svc (FreeRTOS): колбэки wifi-таймеров (watchdog /
+# AP-hold / apply в omnia_wifi.c) несут wifi_config_t (~256 Б) + ESP_LOG —
+# стека по умолчанию (~2 КБ) не хватало, падало с stack overflow в Tmr Svc.
+# 4 КБ: 2-кратный запас на колбэк с локальными буферами и логированием.
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096

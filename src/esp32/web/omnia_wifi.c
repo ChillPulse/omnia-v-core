@@ -734,6 +734,14 @@ esp_err_t omnia_wifi_start(void)
         g_events_registered = true;
     }
 
+    /* Аудит колбэков программных таймеров FreeRTOS (Tmr Svc) — ЕДИНСТВЕННЫЕ
+     * xTimerCreate в проекте: watchdog_cb / apply_timer_cb / ap_hold_cb.
+     * Все выполняются на стеке задачи Tmr Svc (в sdkconfig.defaults поднят
+     * до CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096 после overflow на
+     * дефолтных 2 КБ). Правило: колбэк и его call-chain (reason_text,
+     * configure_ap/sta, ESP_LOG) НЕ должны содержать крупных локальных
+     * буферов — только wifi_config_t (~256 Б) и мелкие скалярные. Крупные
+     * буферы (JSON состояния 2304 Б и т.п.) живут в статике EXT_RAM_BSS. */
     g_watchdog = xTimerCreate("wifi_wd", pdMS_TO_TICKS(STA_CONNECT_TIMEOUT_MS), pdFALSE,
                               NULL, watchdog_cb);
     /* Одноразовый таймер переключения режима: см. apply_timer_cb(). */

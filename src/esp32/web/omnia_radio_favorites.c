@@ -602,10 +602,26 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
 
 /* Одна станция плейлиста: имя с фолбэком, полный список — дедупликация по URL.
  * Переполнение ёмкости — единственный жёсткий отказ (too_many). */
+/* Есть ли URL уже в списке (режим merge-импорта «Добавить к текущему»). */
+static bool playlist_url_present(const omnia_radio_favorites_t *items,
+                                 const char *url)
+{
+    if (!items || !url) return false;
+    for (size_t i = 0U; i < items->count; ++i) {
+        if (strcmp(items->items[i].url, url) == 0) return true;
+    }
+    return false;
+}
+
+/* merge=false (замена списка): обычная семантика upsert — повторный URL
+ * обновляет имя. merge=true (дополнение к текущему плейлисту): уже
+ * существующие URL ПРОПУСКАЮТСЯ — имя и ★ сохранённой станции не трогаются,
+ * новые записи дописываются в конец. */
 static bool playlist_add_entry(omnia_radio_favorites_t *items, const char *name,
-                               const char *url, bool *too_many)
+                               const char *url, bool *too_many, bool merge)
 {
     if (!items || !url || !url[0]) return true;
+    if (merge && playlist_url_present(items, url)) return true;
     if (omnia_radio_favorites_upsert(items, name, url)) return true;
     if (items->count >= OMNIA_RADIO_FAVORITES_MAX) {
         if (too_many) *too_many = true;
@@ -616,7 +632,7 @@ static bool playlist_add_entry(omnia_radio_favorites_t *items, const char *name,
 
 static bool playlist_append_json_items(json_cursor_t *json,
                                        omnia_radio_favorites_t *items,
-                                       bool *too_many)
+                                       bool *too_many, bool merge)
 {
     if (!items || !take_char(json, '[')) return false;
     skip_space(json);
@@ -629,8 +645,10 @@ static bool playlist_append_json_items(json_cursor_t *json,
         char url[OMNIA_RADIO_URL_CAP];
         bool starred = false;
         if (!parse_favorite_item(json, name, sizeof(name), url, sizeof(url), &starred)) return false;
-        if (url[0] && !playlist_add_entry(items, name, url, too_many)) return false;
-        (void)omnia_radio_favorites_set_star(items, url, starred);
+        /* В merge-режиме ★ файла не применяется к уже сохранённой станции. */
+        const bool existed = merge && playlist_url_present(items, url);
+        if (url[0] && !playlist_add_entry(items, name, url, too_many, merge)) return false;
+        if (!existed) (void)omnia_radio_favorites_set_star(items, url, starred);
         skip_space(json);
         if (json->cursor >= json->end) return false;
         if (*json->cursor == ']') {
@@ -646,7 +664,7 @@ static bool playlist_append_json_items(json_cursor_t *json,
  * окружными ключами — как отдают каталоги станций. */
 static bool playlist_append_json_object(json_cursor_t *json,
                                         omnia_radio_favorites_t *items,
-                                        bool *too_many)
+                                        bool *too_many, bool merge)
 {
     if (!items || !take_char(json, '{')) return false;
     skip_space(json);
@@ -659,7 +677,7 @@ static bool playlist_append_json_object(json_cursor_t *json,
         if (!parse_json_string(json, key, sizeof(key)) || !take_char(json, ':')) return false;
         if (strcmp(key, "items") == 0 || strcmp(key, "favorites") == 0 ||
             strcmp(key, "stations") == 0) {
-            if (!playlist_append_json_items(json, items, too_many)) return false;
+            if (!playlist_append_json_items(json, items, too_many, merge)) return false;
         } else if (!skip_value(json, 1U)) {
             return false;
         }
@@ -714,7 +732,7 @@ static void copy_trimmed(char *dst, size_t cap, const char *src, size_t len)
 
 static bool playlist_append_m3u(const char *body, size_t len,
                                 omnia_radio_favorites_t *items,
-                                bool *too_many)
+                                bool *too_many, bool merge)
 {
     char pending_name[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
@@ -756,7 +774,7 @@ static bool playlist_append_m3u(const char *body, size_t len,
             playlist_url_host(url, host, sizeof(host));
             name = host[0] ? host : "Интернет-радио";
         }
-        if (!playlist_add_entry(items, name, url, too_many)) return false;
+        if (!playlist_add_entry(items, name, url, too_many, merge)) return false;
         pending_name[0] = '\0';
     }
     return true;
@@ -905,7 +923,8 @@ static bool csv_detect_delim(const char *body, size_t len, char *delim_out)
 }
 
 static bool playlist_append_csv(const char *body, size_t len, char delim,
-                                omnia_radio_favorites_t *items, bool *too_many)
+                                omnia_radio_favorites_t *items, bool *too_many,
+                                bool merge)
 {
     if (!body || !items || len == 0U) return false;
     char name[OMNIA_RADIO_STATION_CAP];
@@ -950,20 +969,20 @@ static bool playlist_append_csv(const char *body, size_t len, char delim,
             playlist_url_host(url, host, sizeof(host));
             entry_name = host[0] ? host : "Интернет-радио";
         }
-        if (!playlist_add_entry(items, entry_name, url, too_many))
+        if (!playlist_add_entry(items, entry_name, url, too_many, merge))
             return false;
     }
     return true;
 }
 
-bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
-                                          omnia_radio_favorites_t *items,
-                                          bool *too_many)
+static bool parse_playlist_common(const char *body, size_t len,
+                                  omnia_radio_favorites_t *items,
+                                  bool *too_many, bool merge)
 {
     if (too_many) *too_many = false;
     if (!body || !items || len < 1U || len > OMNIA_RADIO_FAVORITES_JSON_MAX)
         return false;
-    items->count = 0U;
+    if (!merge) items->count = 0U;   /* замена: полный новый список */
 
     size_t start = 0U;
     if (len >= 3U && (uint8_t)body[0] == 0xefU && (uint8_t)body[1] == 0xbbU &&
@@ -975,8 +994,8 @@ bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
     if (body[start] == '[' || body[start] == '{') {
         json_cursor_t json = { .cursor = body + start, .end = body + len };
         ok = body[start] == '['
-            ? playlist_append_json_items(&json, items, too_many)
-            : playlist_append_json_object(&json, items, too_many);
+            ? playlist_append_json_items(&json, items, too_many, merge)
+            : playlist_append_json_object(&json, items, too_many, merge);
         skip_space(&json);
         if (ok && json.cursor != json.end) ok = false;
     } else {
@@ -985,10 +1004,28 @@ bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
         char delim = ';';
         if (csv_detect_delim(body + start, len - start, &delim)) {
             ok = playlist_append_csv(body + start, len - start, delim,
-                                     items, too_many);
+                                     items, too_many, merge);
         } else {
-            ok = playlist_append_m3u(body + start, len - start, items, too_many);
+            ok = playlist_append_m3u(body + start, len - start, items,
+                                     too_many, merge);
         }
     }
     return ok && items->count > 0U;
+}
+
+bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
+                                          omnia_radio_favorites_t *items,
+                                          bool *too_many)
+{
+    return parse_playlist_common(body, len, items, too_many, false);
+}
+
+bool omnia_radio_favorites_parse_playlist_merge(const char *body, size_t len,
+                                                omnia_radio_favorites_t *items,
+                                                bool *too_many)
+{
+    /* Режим «Добавить к текущему» (Б6): items — КОПИЯ сохранённого
+     * плейлиста, список НЕ сбрасывается; записи с существующим URL
+     * пропускаются (имя и ★ не меняются), новые дописываются в конец. */
+    return parse_playlist_common(body, len, items, too_many, true);
 }

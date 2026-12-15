@@ -309,6 +309,61 @@ static void test_playlist_csv_batch_import(void)
     puts("[OK] Playlist CSV batch import: ё-радио format, ;/,\\t auto detect, quotes, header skip, tabular Название\\tURL\\t0");
 }
 
+static void test_playlist_merge_import(void)
+{
+    /* Б6 «Добавить к текущему»: parse_playlist_merge НЕ сбрасывает список,
+     * существующие URL пропускаются (имя и ★ не меняются), новые
+     * дописываются в конец без дублей. */
+    memset(&favorites, 0, sizeof(favorites));
+    assert(omnia_radio_favorites_upsert(&favorites, "Моя A", "https://a.example/x"));
+    assert(omnia_radio_favorites_set_star(&favorites, "https://a.example/x", true));
+    assert(omnia_radio_favorites_upsert(&favorites, "B", "https://b.example/x"));
+
+    const char body[] =
+        "[{\"name\":\"A из файла\",\"url\":\"https://a.example/x\",\"starred\":false},"
+        "{\"name\":\"C\",\"url\":\"https://c.example/x\",\"starred\":true},"
+        "{\"name\":\"C дубль\",\"url\":\"https://c.example/x\"}]";
+    bool too_many = false;
+    assert(omnia_radio_favorites_parse_playlist_merge(body, sizeof(body) - 1U,
+                                                       &favorites, &too_many));
+    assert(!too_many);
+    assert(favorites.count == 3U);
+    assert(strcmp(favorites.items[0].name, "Моя A") == 0);
+    assert(favorites.items[0].starred == true);
+    assert(strcmp(favorites.items[1].name, "B") == 0);
+    assert(strcmp(favorites.items[2].name, "C") == 0);
+    assert(favorites.items[2].starred == true);
+
+    /* Импорт только из дубликатов успешен и ничего не добавляет. */
+    const char dups[] = "[{\"name\":\"A\",\"url\":\"https://a.example/x\"}]";
+    assert(omnia_radio_favorites_parse_playlist_merge(dups, sizeof(dups) - 1U,
+                                                       &favorites, &too_many));
+    assert(favorites.count == 3U && !too_many);
+
+    /* Переполнение ёмкости в merge-режиме: новый URL при полном списке. */
+    memset(&favorites, 0, sizeof(favorites));
+    char many[OMNIA_RADIO_FAVORITES_MAX * 64U];
+    size_t used = 0U;
+    for (unsigned i = 0U; i < OMNIA_RADIO_FAVORITES_MAX; ++i) {
+        const int n = snprintf(many + used, sizeof(many) - used,
+                               "{\"name\":\"S%u\",\"url\":\"https://s%u.example/x\"}%s",
+                               i, i, (i + 1U < OMNIA_RADIO_FAVORITES_MAX) ? "," : "");
+        assert(n > 0 && (size_t)n < sizeof(many) - used);
+        used += (size_t)n;
+    }
+    char full_body[OMNIA_RADIO_FAVORITES_MAX * 64U + 64U];
+    const int wrapped = snprintf(full_body, sizeof(full_body), "[%s]", many);
+    assert(wrapped > 0 && (size_t)wrapped < sizeof(full_body));
+    assert(omnia_radio_favorites_parse_playlist(full_body, (size_t)wrapped,
+                                                 &favorites, &too_many));
+    assert(favorites.count == OMNIA_RADIO_FAVORITES_MAX);
+    const char extra[] = "[{\"name\":\"New\",\"url\":\"https://new.example/x\"}]";
+    assert(!omnia_radio_favorites_parse_playlist_merge(extra, sizeof(extra) - 1U,
+                                                        &favorites, &too_many));
+    assert(too_many && favorites.count == OMNIA_RADIO_FAVORITES_MAX);
+    puts("[OK] Playlist merge import: append без дублей, имя/★ сохранены, лимит 512");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -318,5 +373,6 @@ int main(void)
     test_playlist_json_batch_import();
     test_playlist_star_levels();
     test_playlist_csv_batch_import();
+    test_playlist_merge_import();
     return 0;
 }

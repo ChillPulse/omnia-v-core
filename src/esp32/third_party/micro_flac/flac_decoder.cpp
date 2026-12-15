@@ -256,6 +256,53 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
         return FLAC_DECODER_ERROR_INVALID_ARGUMENT;
     }
 
+#ifndef MICRO_FLAC_DISABLE_OGG
+    // OMNIA-PATCH (стабилизация 24/7, SECTOR Classical Ogg-FLAC): логический
+    // OggS EOS (header_type & 0x04) в живой HTTP-сессии — НЕ конец потока:
+    // за сегментом приходит новый OggS + fLaC того же канала, соединение
+    // открыто. Вместо END_OF_STREAM (который ронял сессию) сбрасываем
+    // декодер и ждём следующую страницу: reset() чистит ogg_eos_seen_,
+    // decode_phase_ возвращается в DETECT_CONTAINER, BOS/HEADER нового
+    // сегмента разбираются заново (плагин в frame-режиме терпит повторный
+    // HEADER_READY). НЕ трогаем, пока ogg_stash_ не пуст: хвостовые пакеты
+    // сегмента обязаны доработаться пустым входом (decode_ogg сначала
+    // читает stash) — иначе финальные кадры сегмента теряются. Не нашли
+    // OggS в окне — съедаем всё, кроме хвостового префикса магии (страница
+    // рвётся между окнами кольца), и ждём свежих байтов; флаг остаётся.
+    if (this->ogg_eos_seen_ && this->ogg_stash_.empty()) {
+        size_t sync = 0;
+        bool found = false;
+        while (sync + 4 <= input_len) {
+            if (input[sync] == 'O' && input[sync + 1] == 'g' &&
+                input[sync + 2] == 'g' && input[sync + 3] == 'S') {
+                found = true;
+                break;
+            }
+            ++sync;
+        }
+        if (found) {
+            this->reset();
+            bytes_consumed = sync;   // DETECT продолжает ровно с OggS
+        } else {
+            static const char magic[4] = {'O', 'g', 'g', 'S'};
+            const size_t tail = (input_len < 3U) ? input_len : 3U;
+            size_t keep = 0;
+            for (size_t k = 1; k <= tail; ++k) {
+                bool prefix = true;
+                for (size_t j = 0; j < k; ++j) {
+                    if (input[input_len - k + j] != magic[j]) {
+                        prefix = false;
+                        break;
+                    }
+                }
+                if (prefix) keep = k;
+            }
+            bytes_consumed = input_len - keep;
+            return FLAC_DECODER_NEED_MORE_DATA;
+        }
+    }
+#endif
+
     if (this->decode_phase_ == DecodePhase::DONE) {
         return FLAC_DECODER_END_OF_STREAM;
     }
@@ -605,7 +652,11 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
 
         if (state.result == micro_ogg::OGG_NEED_MORE_DATA) {
             if (this->ogg_eos_seen_) {
-                return FLAC_DECODER_END_OF_STREAM;
+                // OMNIA-PATCH (стабилизация 24/7): после логического EOS
+                // живой сессии НЕ возвращаем END_OF_STREAM — ждём следующий
+                // OggS (см. блок ogg_eos_seen_ в decode_impl): EOF ронял
+                // HTTP-сессию на сегментных рестартах Ogg-FLAC.
+                return FLAC_DECODER_NEED_MORE_DATA;
             }
             // IMPORTANT: do NOT force-consume bytes when the demuxer consumed nothing.
             // Returning NEED_MORE with bytes_consumed unchanged preserves sync at page boundaries.
