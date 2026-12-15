@@ -601,11 +601,16 @@ static esp_err_t h_state(httpd_req_t *req)
             return h_state_light(req);
         }
     }
-    char buf[2304];   /* sys-метрики OSD + wifi-детали + radio-идентичность (§7.2) */
-    if (omnia_web_build_state(buf, sizeof(buf)) != ESP_OK) {
+    /* Стабилизация 24/7: JSON состояния (2304 Б, буфер PR #46) живёт в
+     * статике Octal PSRAM, а не на стеке httpd-задачи — прежний локальный
+     * char buf[2304] вместе с вызываемым snprintf вылезал за стек и
+     * расходовал внутреннюю SRAM (дефицит 19 КБ). Зеркало WS-пуша
+     * (omnia_ws.c: s_state_json): httpd сериализует запросы, статик безопасен. */
+    static EXT_RAM_BSS_ATTR char s_state_buf[2304];
+    if (omnia_web_build_state(s_state_buf, sizeof(s_state_buf)) != ESP_OK) {
         return send_err(req, OMNIA_WEB_ERR_AT32);
     }
-    return send_json(req, 200, buf);
+    return send_json(req, 200, s_state_buf);
 }
 
 static esp_err_t h_info(httpd_req_t *req)
@@ -1293,8 +1298,21 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
 static esp_err_t h_radio_favorites_import(httpd_req_t *req)
 {
     if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
-    if (!omnia_radio_favorites_store_get())
+    const omnia_radio_favorites_t *current = omnia_radio_favorites_store_get();
+    if (!current)
         return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
+
+    /* Режим импорта (Б6): ?mode=append — новые станции дописываются к
+     * текущему плейлисту (дедупликация по URL, имя/★ сохранённых не
+     * меняются); ?mode=replace либо без параметра (обратная совместимость)
+     * — текущий список заменяется целиком. */
+    bool append = false;
+    char query[32] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char mode[12] = {0};
+        if (httpd_query_key_value(query, "mode", mode, sizeof(mode)) == ESP_OK)
+            append = strcmp(mode, "append") == 0;
+    }
 
     char *body = s_radio_favorites_post_body;
     const int n = read_body(req, body, OMNIA_RADIO_FAVORITES_JSON_MAX + 1U);
@@ -1309,11 +1327,34 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
      * на Flash — никаких циклов по станциям с их таймаутами. */
     bool too_many = false;
     memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
-    if (!omnia_radio_favorites_parse_playlist(body, (size_t)n,
-                                              &s_radio_favorites_work, &too_many)) {
+    size_t before = 0U;
+    bool parsed;
+    if (append) {
+        /* База merge-импорта — сохранённый плейлист (parse_playlist_merge
+         * не сбрасывает список и добавляет только отсутствующие URL). */
+        s_radio_favorites_work = *current;
+        before = current->count;
+        parsed = omnia_radio_favorites_parse_playlist_merge(
+            body, (size_t)n, &s_radio_favorites_work, &too_many);
+    } else {
+        parsed = omnia_radio_favorites_parse_playlist(body, (size_t)n,
+                                                      &s_radio_favorites_work,
+                                                      &too_many);
+    }
+    if (!parsed) {
         return too_many
             ? send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}")
             : send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_JSON\"}");
+    }
+    if (radio_favorites_equal(current, &s_radio_favorites_work)) {
+        /* Нечего сохранять (импорт только дубликатов): отвечаем без записи. */
+        char response[72];
+        const int response_len = snprintf(response, sizeof(response),
+                                          "{\"ok\":true,\"count\":%u,\"added\":%u}",
+                                          (unsigned)s_radio_favorites_work.count, 0U);
+        return response_len > 0 && (size_t)response_len < sizeof(response)
+            ? send_json(req, 200, response)
+            : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     }
     const esp_err_t err = omnia_radio_favorites_store_save(&s_radio_favorites_work);
     if (err != ESP_OK) {
@@ -1322,8 +1363,9 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
     }
     char response[72];
     const int response_len = snprintf(response, sizeof(response),
-                                      "{\"ok\":true,\"count\":%u}",
-                                      (unsigned)s_radio_favorites_work.count);
+                                      "{\"ok\":true,\"count\":%u,\"added\":%u}",
+                                      (unsigned)s_radio_favorites_work.count,
+                                      (unsigned)(s_radio_favorites_work.count - before));
     return response_len > 0 && (size_t)response_len < sizeof(response)
         ? send_json(req, 200, response)
         : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");

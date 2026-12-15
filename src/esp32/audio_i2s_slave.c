@@ -73,14 +73,15 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
         /* Never splice a short PCM tail into a DMA block of silence: that
          * produces an audible tempo/phase hiccup. Preserve every queued frame,
          * send a complete silent block, and resume only at the raised threshold. */
-        /* Хотфикс стабилизации: пока в PSRAM-кольце есть готовые фреймы
-         * (≥ OMNIA_PCM_PREBUFFER_KEEP_FRAMES ≈ 1024 ≈ 23 мс), короткое
-         * чтение — микро-задержка шины MSPI (Flash/PSRAM), а НЕ голодание:
-         * гейт не закрываем (без«буферизация…» на 2750 мс), кольцо
-         * сохраняется, фидер шлёт один невой DMA-набор и продолжает.
-         * Длинный rebuffering включается только при реальном опустошении
-         * кольца: used_frames < 1024. */
-        if (avail_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES) {
+        /* Стабилизация 24/7 («пулемёт» 23 мс убран): короткое чтение —
+         * микро-задержка шины MSPI (Flash/PSRAM), пока в PSRAM-кольце ХОТЬ
+         * ЧТО-ТО есть. Гейт закрывается только при РЕАЛЬНОМ опустошении
+         * (avail_frames == 0): тогда note_underrun включает полную
+         * перебуферизацию (восстановительная цель 2750 мс ≥ 600-800 мс
+         * полноценной подушки) — и до неё гейт молчит, без чередования
+         * «зырь-зырь» по 23 мс. used_frames > 0 при закрытом гейте
+         * сюда не попадает: try_start его не пустит. */
+        if (avail_frames > 0U) {
             xSemaphoreGive(g_ring_lock);
             return 0U;
         }
@@ -288,9 +289,12 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     g_pcm_write_enabled = false;
     omnia_pcm_prebuffer_init(&g_pcm_prebuffer, initial_fs_hz);
 
-    /* Хотфикс стабилизации: 8 дескрипторов по 1280 стереофреймов (32-bit L+R)
-     * = 80 КБ Internal DMA SRAM (~213-232 мс): короткий 24-КБ DMA проседал
-     * при 64-мс задержке шины MSPI, и фидер уходил в ложную буферизацию. */
+    /* Стабилизация 24/7: 13 дескрипторов по 512 стереофреймов (32-bit L+R)
+     * = 52 КБ Internal DMA SRAM (~139-151 мс автономного запаса DMA при
+     * окне «140-160 мс»): освобожденные ~28 КБ внутренней SRAM ушли стекам
+     * задач и буферам, число дескрипторов выросло, чтобы короткие подачи
+     * не съедали латентность. Раньше 8 × 1280 = 80 КБ держали дефицит
+     * внутренней SRAM при избыточной автономности. */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_SLAVE);
     chan_cfg.dma_desc_num  = OMNIA_DMA_DESC_COUNT;
     chan_cfg.dma_frame_num = OMNIA_DMA_FRAMES_PER_DESC;

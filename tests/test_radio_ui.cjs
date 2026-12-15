@@ -77,6 +77,13 @@ vm.runInContext(html.slice(rpStart, rpEnd), context);
  * mock-элементы HTML не парсят. */
 assert(html.includes('id="radioExportCsv"'), 'CSV export button exists');
 assert(html.includes('.csv'), 'import input accepts .csv files');
+/* Б6: явный режим импорта — «Добавить к текущему» по умолчанию. */
+assert(html.includes('id="radioImportMode"'), 'import mode select exists');
+assert(html.includes('<option value="append">Добавить к текущему</option>'),
+  'append is the default import mode');
+assert(html.includes('<option value="replace">Заменить текущий</option>'),
+  'replace mode offered explicitly');
+assert(html.includes('"?mode=" + mode'), 'import request carries ?mode=');
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -94,6 +101,9 @@ vm.runInContext(`(async () => {
   assert.equal(getPlays(), 0, '+ must not bubble to playback');
   assert.equal(radioFavorites.length, 1);
   assert.equal(radioFavorites[0].starred, false);
+  /* Б7: немедленное обновление вкладки «Плейлист» после сохранения из Поиска. */
+  assert.equal($('radioFavorites').children.length, 1,
+    'Playlist tab must show the station right after add');
   row = $('radioResults').children[0];
   assert.equal(row.children[1].textContent, '✓');
   assert.equal(row.children[1].disabled, true);
@@ -124,6 +134,19 @@ vm.runInContext(`(async () => {
   await $('radioNowAdd').click();
   assert.equal(radioFavorites.length, 1, 'now-playing + adds current station');
   assert.equal(getPlays(), 1);
+  /* Б7: «Сейчас играет» — настоящий тумблер: ✓ с акцентом (aria-pressed),
+   * повторное нажатие снимает станцию, третье — возвращает; не играет. */
+  assert.equal($('radioNowAdd').textContent, '✓');
+  assert.equal($('radioNowAdd').attributes['aria-pressed'], 'true');
+  assert.equal($('radioNowAdd').disabled, false, 'saved state must stay clickable');
+  await $('radioNowAdd').click();
+  assert.equal(radioFavorites.length, 0, 'toggle: second press removes');
+  assert.equal($('radioNowAdd').textContent, '+');
+  assert.equal($('radioNowAdd').attributes['aria-pressed'], 'false');
+  await $('radioNowAdd').click();
+  assert.equal(radioFavorites.length, 1, 'toggle: third press re-adds');
+  assert.equal($('radioNowAdd').textContent, '✓');
+  assert.equal(getPlays(), 1, 'toggle must not trigger playback');
   /* Стабильный station_id (аудит §7.2): FNV-1a 64 — те же векторы, что в
    * tests/test_station_id.c у прошивки; алгоритм менять можно только синхронно. */
   assert.equal(stationIdFor(''), 'cbf29ce484222325');
@@ -212,6 +235,17 @@ vm.runInContext(`(async () => {
   renderPlayer();
   assert.equal($('pCodec').textContent, 'FLAC • 24-BIT • 96.0 КГЦ');
   assert.equal($('pFs').classList.contains('hide'), true, 'pFs hidden during radio (rate inside badge)');
+  /* Б8: реальный битрейт FLAC в бейдже, когда прошивка его посчитала. */
+  radioData = {state:'playing', station:'X', title:'', codec:'FLAC',
+    bits_per_sample:16, bitrate_kbps:1150, sample_rate_hz:44100};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'FLAC • 16-BIT • 44.1 КГЦ • ~1150 KBPS',
+    'lossless badge carries real kbps');
+  /* Б8: до захвата кодека — нейтральный поток, без ложного «МР3». */
+  radioData = {state:'connecting', station:'Q', title:'', codec:'', bitrate_kbps:0};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'поток • ожидание фрейма...',
+    'pre-lock badge must be codec-neutral');
   radioData = {state:'playing', station:'Y', title:'', codec:'AAC',
     bits_per_sample:16, bitrate_kbps:320, sample_rate_hz:48000};
   renderPlayer();

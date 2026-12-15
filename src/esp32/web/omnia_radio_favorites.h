@@ -78,6 +78,14 @@ bool omnia_radio_favorites_parse_playlist(const char *body, size_t len,
                                           omnia_radio_favorites_t *items,
                                           bool *too_many);
 
+/* Режим импорта «Добавить к текущему» (Б6): items должен содержать КОПИЮ
+ * сохранённого плейлиста — список не сбрасывается, уже существующие URL
+ * пропускаются (имя и ★ не меняются), новые станции дописываются в конец
+ * без дублей. Прочие правила разбора (M3U/JSON/CSV, too_many) те же. */
+bool omnia_radio_favorites_parse_playlist_merge(const char *body, size_t len,
+                                                omnia_radio_favorites_t *items,
+                                                bool *too_many);
+
 #ifdef __cplusplus
 }
 #endif

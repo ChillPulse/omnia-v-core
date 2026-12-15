@@ -379,13 +379,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('compressed_ring_write', audio_path)
         self.assertNotIn('mp3dec_decode_frame', event)
         self.assertNotIn('decode_available', event)
-        # Изоляция ядер (аудит §3.2, пересмотрен хотфиксом стабилизации):
-        # Core 1 — только I2S feeder (prio 22); decode → Core 0 рядом с
-        # radio_task (TLS/сеть) — декодер не конкурирует с фидером за шину.
+        # Изоляция ядер (стабилизация 24/7, живой стенд IDLE0 TWDT):
+        # decode возвращён на Core 1 рядом с I2S-feeder'ом (prio 22 > 7 —
+        # feeder главнее); radio_task (TLS/сеть) и Wi-Fi остаются на Core 0.
         self.assertIn('xTaskCreatePinnedToCore(radio_decoder_task', radio)
         self.assertIn('xTaskCreatePinnedToCore(radio_task', radio)
-        self.assertIn('&s_decoder_task, 0)', radio)
-        self.assertNotIn('&s_decoder_task, 1)', radio)
+        self.assertIn('&s_decoder_task, 1)', radio)
+        self.assertNotIn('&s_decoder_task, 0)', radio)
         self.assertIn('NULL, 0) != pdPASS', radio)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', radio)
         self.assertIn('pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES', radio)
@@ -1187,8 +1187,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('new WebSocket(', ui)
         self.assertIn('if (wsConnected) return;', ui)
         self.assertIn('setInterval(tick, 1000);', ui)
-        # один сборщик состояния для HTTP и WS
-        self.assertIn('omnia_web_build_state(buf, sizeof(buf))', web)
+        # один сборщик состояния для HTTP и WS (HTTP — статик PSRAM, см.
+        # стабилизацию 24/7: буфер 2304 Б больше не живёт на стеке)
+        self.assertIn('omnia_web_build_state(s_state_buf, sizeof(s_state_buf))', web)
         self.assertIn('omnia_ws_notify();', web)
         self.assertIn('location.host + "/ws"', ui)
 
@@ -1697,8 +1698,10 @@ class ProjectContract(unittest.TestCase):
             self.assertNotIn(heavy, web)
         # Буфер состояния обязан вмещать JSON с sys-полями, radio-идентичностью
         # (§7.2) и полями битности/битрейта (Этап 2.1) — иначе обрезка на
-        # /api/state и в WS-пуше.
-        self.assertIn('char buf[2304];', web)
+        # /api/state и в WS-пуше. Стабилизация 24/7: 2304 Б живут в статике
+        # Octal PSRAM, а НЕ на стеке httpd-задачи (дефицит внутренней SRAM).
+        self.assertIn('static EXT_RAM_BSS_ATTR char s_state_buf[2304];', web)
+        self.assertNotIn('char buf[2304];', web)
         ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
         self.assertIn('#define OMNIA_WS_TX_MAX          2304U', ws)
         # esp_driver_tsens подключается только если он есть в дереве IDF:
@@ -1759,7 +1762,7 @@ class ProjectContract(unittest.TestCase):
 
         # --- 2) task_wdt на Core 1: уступка каждые ≥10 мс активной работы.
         self.assertRegex(radio, r'#define RADIO_DECODER_YIELD_INTERVAL_US')
-        self.assertIn('yield_now_us - last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US',
+        self.assertIn('now_us - *last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US',
                       radio)
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
 
@@ -1859,41 +1862,100 @@ class ProjectContract(unittest.TestCase):
                         'переключатель автозапуска должен быть выше первой карточки «Экран»')
         self.assertEqual(ui.count('id="autoplaySw"'), 1)
 
-    def test_stabilization_hotfix_rebuffer_dma_core0_oggflac(self):
-        """Финальный стабилизационный хотфикс (живой стенд): длинный
-        rebuffering (2750 мс) только при реальном опустошении PCM-кольца
-        (KEEP ≥1024 фреймов) с ранним выходом при готовых фреймах; DMA I2S
-        80 КБ (~213-232 мс) против 64-мс задержек шины MSPI; декодер на
-        Core 0 (Core 1 — только I2S feeder); Ogg-FLAC (audio/ogg) без ложного
-        отказа «требуется MP3» и с накоплением ≥128 байт до решения о кодеке."""
+    def test_stabilization_24_7_machinegun_dma52_core1_ogg_eos(self):
+        """Стабилизация 24/7 по итогам полного прогона всех форматов
+        (MP3/AAC 320k, FLAC 16/24 44.1-192 кГц, Ogg-FLAC):
+
+        1) Tmr Svc (stack overflow) и дефицит внутренней SRAM: стек таймера
+           4096, буфер состояния 2304 Б из стека — в статик PSRAM;
+        2) 23-мс «пулемёт» на пачковых потоках убран: ранний выход по
+           KEEP_FRAMES удалён, гейт закрывается только при used == 0;
+        3) DMA I2S 13 × 512 = 52 КБ (~140-160 мс) вместо 80 КБ;
+        4) декодер возвращён на Core 1 (IDLE0 TWDT), yield-хелпер во всех
+           ветках цикла включая поиск кадра;
+        5) MIME audio/aac/aacp → AAC-декодер (никогда minimp3), ID3
+           v2.3/v2.4 детектируется и пропускается;
+        6) логический OggS EOS живой сессии не даёт EOF — сегментный
+           рестарт Ogg-FLAC;
+        7) импорт плейлиста ?mode=append|replace;
+        8) тумблер «Сейчас играет» (+/✓-акцент, повторное нажатие снимает),
+           нейтральный бейдж до захвата кодека, реальный KBPS у FLAC;
+        9) кнопка ↑ в дневной теме — светлая карточка со стрелкой.
+        """
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         gate_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
         gate_c = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
         esp32 = (ROOT / 'src/esp32/include/omnia_esp32.h').read_text()
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
+        flac = (ROOT / 'src/esp32/third_party/micro_flac/flac_decoder.cpp').read_text()
+        fav_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
+        flac_test = (ROOT / 'tests/test_flac_decoder.cpp').read_text()
 
-        # 1) Готовые фреймы ≥1024: закрытие гейта и ранний выход из
-        #    долгого rebuffering; стартовый порог 600 мс не затронут.
-        self.assertIn('#define OMNIA_PCM_PREBUFFER_KEEP_FRAMES 1024U', gate_h)
-        self.assertIn('avail_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES', audio)
-        self.assertIn('gate->target_ms > OMNIA_PCM_PREBUFFER_MIN_MS', gate_c)
-        self.assertIn('available_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES',
-                      gate_c)
+        # --- 1) Tmr Svc + внутренняя SRAM.
+        self.assertIn('CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096', sdkconfig)
+        self.assertIn('Аудит колбэков программных таймеров FreeRTOS', wifi)
+        self.assertIn('static EXT_RAM_BSS_ATTR char s_state_buf[2304];', web)
+        self.assertNotIn('char buf[2304];', web)
+
+        # --- 2) Анти-«пулемёт»: без KEEP_FRAMES; used == 0 → полная подушка.
+        self.assertNotIn('OMNIA_PCM_PREBUFFER_KEEP_FRAMES', gate_h)
+        self.assertNotIn('KEEP_FRAMES', gate_c)
+        self.assertNotIn('KEEP_FRAMES', audio)
+        self.assertIn('if (avail_frames > 0U)', audio)      # used > 0: гейт не закрывать
+        self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', audio)
         self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U', gate_h)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U', gate_h)
+        # Стартовый порог и двойной склон без раннего выхода.
+        self.assertIn('return false;', gate_c)
 
-        # 2) Аппаратный DMA I2S Slave TX: 8 × 1280 × 8 Б = 80 КБ
-        #    внутренней SRAM (~232 мс @44,1 / ~213 мс @48 кГц).
-        self.assertIn('#define OMNIA_DMA_DESC_COUNT            8U', esp32)
-        self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       1280U', esp32)
+        # --- 3) DMA: 13 × 512 × 8 Б = 52 КБ (~139-151 мс автономности).
+        self.assertIn('#define OMNIA_DMA_DESC_COUNT            13U', esp32)
+        self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       512U', esp32)
 
-        # 3) Декодер закреплён за Core 0 рядом с radio_task; Core 1 —
-        #    только I2S feeder (prio 22), приоритет декодера 7 < 22.
-        self.assertIn('&s_decoder_task, 0)', radio)
-        self.assertNotIn('&s_decoder_task, 1)', radio)
+        # --- 4) Декодер на Core 1, yield-хелпер во всех ветках.
+        self.assertIn('&s_decoder_task, 1)', radio)
+        self.assertNotIn('&s_decoder_task, 0)', radio)
+        self.assertIn('static void decoder_yield_if_due(int64_t *last_yield_us)',
+                      radio)
+        self.assertGreaterEqual(radio.count('decoder_yield_if_due(&last_yield_us)'),
+                                3, 'вершина цикла + после mp3dec + no-sync discard')
+        self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
 
-        # 4) Ogg-FLAC: audio/ogg проходит content-type-гейт (отказ
-        #    «требуется MP3» убран), решение о кодеке — не раньше 128 байт
-        #    (OggS + fLaC в BOS-пакете, даже без .flac в URL).
+        # --- 5) AAC по MIME; ID3 v2.3/v2.4; детекция ждёт конца тега.
+        self.assertIn('const bool content_aac', radio)
+        self.assertIn('if (content_aac) return SESSION_AAC;', radio)
+        self.assertIn('(b[3] == 3U || b[3] == 4U)', radio)
+        self.assertNotIn('b[3] == 0x04U + 0x03U', radio)
+        self.assertIn('id3_skip_remaining == 0U', radio)
+
+        # --- 6) Ogg-FLAC: логический EOS не рвёт живую сессию.
+        self.assertIn('this->ogg_eos_seen_ && this->ogg_stash_.empty()', flac)
+        self.assertIn('НЕ возвращаем END_OF_STREAM', flac)
+        self.assertIn('test_ogg_eos_segment_restart', flac_test)
+
+        # --- 7) Импорт: ?mode=append|replace + merge-парсер.
+        self.assertIn('httpd_query_key_value(query, "mode"', web)
+        self.assertIn('omnia_radio_favorites_parse_playlist_merge', web)
+        self.assertIn('omnia_radio_favorites_parse_playlist_merge', fav_h)
+
+        # --- 8/9) UI: тумблер, бейджи, режим импорта, дневная кнопка ↑.
+        self.assertIn('id="radioImportMode"', ui)
+        self.assertIn('<option value="append">Добавить к текущему</option>', ui)
+        self.assertIn('"?mode=" + mode', ui)
+        self.assertIn('now.setAttribute("aria-pressed"', ui)
+        self.assertIn('#radioNowAdd[aria-pressed="true"]', ui)
+        self.assertIn('await radioFavoriteRemove(saved.url)', ui)
+        self.assertIn('radioClip(name, 95)', ui)
+        self.assertIn('radioClip(url, 1023)', ui)
+        self.assertIn('"~" + kbps + " KBPS"', ui)
+        self.assertIn('"поток • ожидание фрейма..."', ui)
+        self.assertIn('body[data-persona="daylight"] #toTop', ui)
+
+        # Ogg-FLAC content-type-гейт и накопление ≥128 байт — не тронуты.
         self.assertIn('!text_contains_ci(content_type, "ogg")', radio)
         self.assertIn('if (content_type_is_unsupported(s_parser.content_type))',
                       radio)

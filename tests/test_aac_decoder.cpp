@@ -180,6 +180,31 @@ static void test_corrupt_tolerated(void)
            base * sizeof(int32_t));
 }
 
+/* А4 (стабилизация 24/7, Naim Radio / Radio Caprice): ID3v2-префикс перед
+ * ADTS — AAC-плагин сжигает тег/метаданные до первого валидного ADTS-
+ * заголовка и декодирует поток без потерь. */
+static void test_id3_prefix_tolerated(void)
+{
+    const auto plain = read_file("tests/fixtures/tone_44k1_lc.aac");
+    CHECK(!plain.empty(), "фикстура LC для ID3-префикса");
+    /* Валидный ID3v2.3: 'ID3' 03 00 00 + syncsafe-размер 256 + 256 Б тега. */
+    std::vector<uint8_t> data;
+    const uint8_t hdr[10] = {'I', 'D', '3', 0x03, 0x00, 0x00,
+                             0x00, 0x00, 0x02, 0x00};
+    data.insert(data.end(), hdr, hdr + 10);
+    data.insert(data.end(), 256, 0x42);   /* тело тега без ADTS-синхров */
+    data.insert(data.end(), plain.begin(), plain.end());
+    const DecodeRun base = run_stream(omnia_aac_ops(), plain);
+    const DecodeRun run = run_stream(omnia_aac_ops(), data);
+    CHECK(!run.saw_error, "ID3: без ERROR");
+    CHECK(run.saw_format_changed, "ID3: FORMAT_CHANGED после тега");
+    CHECK(run.pcm.size() == base.pcm.size(),
+          "ID3: декодировано ровно столько же, сколько без тега");
+    check_pcm_sanity(run, "ID3");
+    printf("  ID3-префикс: %zu кадров, %zu Б съедено\n",
+           run.pcm.size() / 2, run.consumed_total);
+}
+
 static void test_probe_and_reset(void)
 {
     const uint8_t adts[] = {0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0x01};
@@ -213,6 +238,7 @@ int main(void)
     test_he_44k1();
     test_he_48k();
     test_corrupt_tolerated();
+    test_id3_prefix_tolerated();
     if (failures) {
         fprintf(stderr, "test_aac_decoder: %d провалов\n", failures);
         return 1;

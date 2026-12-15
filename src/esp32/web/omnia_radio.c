@@ -727,21 +727,35 @@ static session_codec_t detect_session_codec(const char *content_type,
             }
             return SESSION_UNKNOWN;
         }
+        const bool content_aac = content_type != NULL &&
+            text_contains_ci(content_type, "aac");
         if (b[0] == 0xFFU && (b[1] & 0xE0U) == 0xE0U) {
             /* ADTS: sync 11111111 11111xxx + layer == 00 (AAC). Слой
-             * 01/10/11 — MPEG audio (Layer III/II/I) -> minimp3. */
+             * 01/10/11 — MPEG audio (Layer III/II/I): для MIME audio/aac/
+             * aacp (Naim Radio, Radio Caprice) ВСЁ ЖЕ AAC — поток никогда
+             * не уходит в minimp3, а AAC-плагин дожидается первого
+             * валидного ADTS-заголовка. Без aac-MIME — как раньше MP3. */
             if ((b[1] & 0x06U) == 0U) return SESSION_AAC;
+            if (content_aac) return SESSION_AAC;
             return SESSION_MP3;
         }
-        if (b[0] == 'I' && b[1] == 'D' && b[2] == '3' && b[3] == 0x04U + 0x03U) {
-            /* ID3v2: по умолчанию MP3; FLAC/AAC с префиксным тегом —
-             * редкость, откат на MIME (см. ниже). */
+        if (b[0] == 'I' && b[1] == 'D' && b[2] == '3' &&
+            (b[3] == 3U || b[3] == 4U)) {
+            /* ID3v2.3/2.4 (раньше версия сравнивалась с 7 — константа
+             * 0x04U+0x03U — и никогда не совпадала с 3/4: тег уходил в
+             * no-sync discard вместо точного пропуска).
+             * По умолчанию MP3; FLAC/AAC с префиксным тегом — сессия
+             * остаётся UNKNOWN: контроллер пропустит тег точно по размеру
+             * (omnia_mp3_id3v2_size) и детекция повторится на байтах после
+             * тега, где MIME audio/aac/aacp даст SESSION_AAC. */
             if (content_type &&
-                (text_contains_ci(content_type, "flac") ||
-                 text_contains_ci(content_type, "aac")))
+                (text_contains_ci(content_type, "flac") || content_aac))
                 return SESSION_UNKNOWN;
             return SESSION_MP3;
         }
+        /* MIME audio/aac/aacp с метаданными/мусором до первого ADTS —
+         * всё равно AAC (не MP3): плагин сожжёт мусор до синхра. */
+        if (content_aac) return SESSION_AAC;
         return SESSION_UNKNOWN;
     }
     if (content_type) {
@@ -752,6 +766,22 @@ static session_codec_t detect_session_codec(const char *content_type,
             return SESSION_MP3;
     }
     return SESSION_UNKNOWN;
+}
+
+/* Уступка Core-1 задачам (IDLE1 сбрасывает task_wdt за 5 с): сплошная
+ * работа декодера не должна держать ядро дольше 250 мс. Хелпер ВЫЗЫВАЕТСЯ
+ * из всех веток цикла — на вершине, после mp3dec_decode_frame (поиск
+ * кадра/сброс мусора) и в ветке no-sync discard — чтобы ни одна ветка
+ * не могла пропустить yield при сплошном переборе байтов. 1 тик
+ * pdMS_TO_TICKS(1) при HZ=1000 равен 1 мс; частые паузы недопустимы —
+ * они отнимали ~50 % ядра, поэтому интервал держим 250 мс (доля пауз ≤4 %). */
+static void decoder_yield_if_due(int64_t *last_yield_us)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - *last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        *last_yield_us = esp_timer_get_time();
+    }
 }
 
 static void radio_decoder_task(void *arg)
@@ -810,15 +840,11 @@ static void radio_decoder_task(void *arg)
         }
 
         /* Этап 2.1-хотфикс (защита task_wdt без потери производительности):
-         * сплошная работа не должна держать Core 1 занятой дольше 250 мс —
-         * IDLE1 сбрасывает watchdog за 5 с, то есть здесь 20-кратный запас.
-         * 1 тик pdMS_TO_TICKS(1) при HZ=100 равен 10 мс, поэтому частые
-         * паузы (раньше каждые 10 мс) недопустимы — они отнимали ~50 % Core 1. */
-        const int64_t yield_now_us = esp_timer_get_time();
-        if (yield_now_us - last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US) {
-            vTaskDelay(pdMS_TO_TICKS(1));
-            last_yield_us = esp_timer_get_time();
-        }
+         * сплошная работа не должна держать ядро занятой дольше 250 мс —
+         * IDLE сбрасывает watchdog за 5 с, то есть здесь 20-кратный запас.
+         * Вызов есть на вершине цикла и ВНУТРИ тяжёлых веток (см.
+         * decoder_yield_if_due) — включая поиск кадра/mp3d_find_frame. */
+        decoder_yield_if_due(&last_yield_us);
 
         bool eof = false;
         const size_t available = compressed_ring_peek(
@@ -956,8 +982,13 @@ static void radio_decoder_task(void *arg)
         }
 
         /* Stage-2 §5.1a: байтовая детекция кодека на первом окне сессии;
-         * MP3 уходит в прежний minimp3-путь ниже (без изменений). */
-        if (s_session_codec == SESSION_UNKNOWN && available > 0U) {
+         * MP3 уходит в прежний minimp3-путь ниже (без изменений).
+         * Пока идёт точный пропуск ID3 (id3_skip_remaining > 0) детекция
+         * СТОИТ: середина тега не должна определить кодек по мусорным
+         * байтам (APIC-картинка), а после тега MIME audio/aac/aacp даст
+         * SESSION_AAC — AAC-плагин дождётся первого валидного ADTS. */
+        if (s_session_codec == SESSION_UNKNOWN && available > 0U &&
+            id3_skip_remaining == 0U) {
             s_session_codec = detect_session_codec(s_parser.content_type,
                                                    s_decode_window, available);
             if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
@@ -1088,6 +1119,10 @@ static void radio_decoder_task(void *arg)
         const int samples = mp3dec_decode_frame(&s_mp3, s_decode_window,
                                                  (int)available, s_decoded, &info);
         if (current_stream_generation() != generation) continue;
+        /* После каждого разбора кадра (ветка поиска синхрослова в
+         * mp3d_find_frame в том числе) — гарантированная уступка ядру,
+         * даже если дальше цикл пойдёт по коротким веткам continue. */
+        decoder_yield_if_due(&last_yield_us);
 
         if (info.frame_bytes > 0 && (info.hz > 0 || samples > 0)) {
             const size_t consumed = (size_t)info.frame_bytes;
@@ -1129,6 +1164,9 @@ static void radio_decoder_task(void *arg)
              * не дожидаясь заполнения окна: иначе битый префикс съедает
              * лимит «MP3 lock» и роняет валидный эфир (аудит §7.1). */
             if (available > RADIO_MP3_SYNC_RETAIN_BYTES) {
+                /* Ветка дискретизации мусора: yield обязателен и здесь —
+                 * сплошной no-sync discard не должен держать ядро. */
+                decoder_yield_if_due(&last_yield_us);
                 (void)compressed_ring_consume(
                     omnia_mp3_no_sync_discard(available, false), generation);
                 continue;
@@ -1860,15 +1898,16 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
 
-    /* Хотфикс стабилизации (живой стенд, аудит §3.2 пересмотрен): Core 1
-     * отдан ИСКЛЮЧИТЕЛЬНО отдаче I2S DMA (feeder, prio 22) — decode
-     * (minimp3/FLAC + PSRAM-окно) закреплён за Core 0 рядом с radio_task
-     * (prio 7 > 6; приоритет декодера ниже, чем у I2S-feeder'а 22). Декодер
-     * больше не конкурирует с фидером за ядро и шину PSRAM на тяжёлых
-     * потоках MP3 320k / FLAC 44.1-96 кГц; TLS/сеть остаются на Core 0. */
+    /* Стабилизация 24/7 (живой стенд: IDLE0 TWDT на Core 0): декодер
+     * возвращён на Core 1 рядом с I2S-feeder'ом (prio 22 > 7 — feeder
+     * всегда главнее, decode уступает ему ядро). Core 0 остаётся под
+     * radio_task (prio 6) и Wi-Fi/TLS; IDLE0 получает свой тик, а
+     * декодер больше не душит IDLE0 своим 7-м приоритетом. Тяжёлые
+     * потоки MP3 320k / FLAC 44.1-192 кГц делят Core 1 с фидером, но
+     * уступают ему по приоритету и раз в 250 мс уступают yield'ом. */
     if (xTaskCreatePinnedToCore(radio_decoder_task, "omnia_decode",
                     RADIO_DECODER_TASK_STACK_BYTES, NULL, 7U,
-                    &s_decoder_task, 0) != pdPASS) {
+                    &s_decoder_task, 1) != pdPASS) {
         goto task_create_failed;
     }
     /* TLS remains isolated on the larger network task; MP3 decode can now
