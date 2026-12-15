@@ -379,10 +379,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('compressed_ring_write', audio_path)
         self.assertNotIn('mp3dec_decode_frame', event)
         self.assertNotIn('decode_available', event)
-        # Изоляция ядер (аудит §3.2, P1): decode → Core 1, TLS/сеть → Core 0.
+        # Изоляция ядер (аудит §3.2, пересмотрен хотфиксом стабилизации):
+        # Core 1 — только I2S feeder (prio 22); decode → Core 0 рядом с
+        # radio_task (TLS/сеть) — декодер не конкурирует с фидером за шину.
         self.assertIn('xTaskCreatePinnedToCore(radio_decoder_task', radio)
         self.assertIn('xTaskCreatePinnedToCore(radio_task', radio)
-        self.assertIn('&s_decoder_task, 1)', radio)
+        self.assertIn('&s_decoder_task, 0)', radio)
+        self.assertNotIn('&s_decoder_task, 1)', radio)
         self.assertIn('NULL, 0) != pdPASS', radio)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', radio)
         self.assertIn('pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES', radio)
@@ -1855,6 +1858,49 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(settings.index('id="autoplaySw"'), settings.index('id="bl"'),
                         'переключатель автозапуска должен быть выше первой карточки «Экран»')
         self.assertEqual(ui.count('id="autoplaySw"'), 1)
+
+    def test_stabilization_hotfix_rebuffer_dma_core0_oggflac(self):
+        """Финальный стабилизационный хотфикс (живой стенд): длинный
+        rebuffering (2750 мс) только при реальном опустошении PCM-кольца
+        (KEEP ≥1024 фреймов) с ранним выходом при готовых фреймах; DMA I2S
+        80 КБ (~213-232 мс) против 64-мс задержек шины MSPI; декодер на
+        Core 0 (Core 1 — только I2S feeder); Ogg-FLAC (audio/ogg) без ложного
+        отказа «требуется MP3» и с накоплением ≥128 байт до решения о кодеке."""
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        gate_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        gate_c = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
+        esp32 = (ROOT / 'src/esp32/include/omnia_esp32.h').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+
+        # 1) Готовые фреймы ≥1024: закрытие гейта и ранний выход из
+        #    долгого rebuffering; стартовый порог 600 мс не затронут.
+        self.assertIn('#define OMNIA_PCM_PREBUFFER_KEEP_FRAMES 1024U', gate_h)
+        self.assertIn('avail_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES', audio)
+        self.assertIn('gate->target_ms > OMNIA_PCM_PREBUFFER_MIN_MS', gate_c)
+        self.assertIn('available_frames >= OMNIA_PCM_PREBUFFER_KEEP_FRAMES',
+                      gate_c)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U', gate_h)
+
+        # 2) Аппаратный DMA I2S Slave TX: 8 × 1280 × 8 Б = 80 КБ
+        #    внутренней SRAM (~232 мс @44,1 / ~213 мс @48 кГц).
+        self.assertIn('#define OMNIA_DMA_DESC_COUNT            8U', esp32)
+        self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       1280U', esp32)
+
+        # 3) Декодер закреплён за Core 0 рядом с radio_task; Core 1 —
+        #    только I2S feeder (prio 22), приоритет декодера 7 < 22.
+        self.assertIn('&s_decoder_task, 0)', radio)
+        self.assertNotIn('&s_decoder_task, 1)', radio)
+
+        # 4) Ogg-FLAC: audio/ogg проходит content-type-гейт (отказ
+        #    «требуется MP3» убран), решение о кодеке — не раньше 128 байт
+        #    (OggS + fLaC в BOS-пакете, даже без .flac в URL).
+        self.assertIn('!text_contains_ci(content_type, "ogg")', radio)
+        self.assertIn('if (content_type_is_unsupported(s_parser.content_type))',
+                      radio)
+        self.assertIn('#define RADIO_CODEC_DETECT_MIN_BYTES   128U', radio)
+        self.assertIn('available < RADIO_CODEC_DETECT_MIN_BYTES && !eof', radio)
+        # Сигнатура OggS + fLaC внутри первых 512 байт — детекция цела.
+        self.assertIn("'fLaC'", radio)
 
 
 if __name__ == '__main__':

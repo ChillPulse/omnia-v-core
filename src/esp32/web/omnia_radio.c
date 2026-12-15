@@ -75,6 +75,12 @@ static const char *TAG = "omnia_radio";
 /* Аудит §7.1 (P1): BUFFERING без прогресса дольше 6 с после MP3 lock —
  * watchdog с диагностикой этапов вместо вечного BUFFERING. */
 #define RADIO_BUFFERING_WATCHDOG_US   (6LL * 1000000LL)
+/* Хотфикс стабилизации: первое решение о кодеке сессии — не раньше 128 байт
+ * в окне детекции (диапазон 64-256 по ТЗ живого стенда). OggS + fLaC лежит
+ * во внутреннем BOS-пакете (~28-40 байт), но до этого окна minimp3-путь
+ * мог успеть съесть сигнатуру no-sync-сбросом, а решение «по 4 баям» было
+ * неверным для Ogg-FLAC станций (SECTOR). */
+#define RADIO_CODEC_DETECT_MIN_BYTES   128U
 /* Этап 2.1 (защита task_wdt): радио-декодер на Core 1 уступает ядру не чаще
  * 1 раза в 250 мс — этого с 20-кратным запасом хватает для сброса task_wdt
  * на IDLE1 с порогом 5 с. Пауза НЕ чаще 250 мс критична: при
@@ -525,16 +531,24 @@ static bool content_type_is_unsupported(const char *content_type)
     if (text_starts_ci(content_type, "audio/")) {
         /* Stage-2 (§5.1a): MP3 + AAC/HE-AAC + FLAC проходят; остальное
          * (opus, webm, прочее audio-*) отсекается до чтения тела. */
+        /* Хотфикс: audio/ogg — так Icecast отдаёт Ogg-FLAC (SECTOR Space /
+         * Progressive / Classical): старый отказ «требуется MP3» на нём был
+         * ложным. Контейнер подтверждает байтовая детекция OggS + fLaC
+         * (см. RADIO_CODEC_DETECT_MIN_BYTES); прочий Ogg (Vorbis/Opus)
+         * отсекается там же по отсутствию сигнатуры fLaC. */
         return !text_contains_ci(content_type, "mpeg") &&
                !text_contains_ci(content_type, "mp3") &&
                !text_contains_ci(content_type, "mpg") &&
                !text_contains_ci(content_type, "flac") &&
-               !text_contains_ci(content_type, "aac");
+               !text_contains_ci(content_type, "aac") &&
+               !text_contains_ci(content_type, "ogg");
     }
     if (text_contains_ci(content_type, "video/") ||
         text_contains_ci(content_type, "application/opus")) return true;
     /* application/ogg (Ogg-FLAC), application/aac, application/flac —
-     * контейнер подтверждает байтовая детекция в задаче декодера. */
+     * контейнер подтверждает байтовая детекция в задаче декодера.
+     * Хотфикс: audio/ogg (см. ветку audio/ выше) проходит так же —
+     * отказ «требуется MP3» для Ogg/FLAC-станций убран. */
     return false;
 }
 
@@ -927,6 +941,17 @@ static void radio_decoder_task(void *arg)
                 id3_skip_remaining = 0U;  /* тег оборван на EOF — не тащим дальше */
             }
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+            continue;
+        }
+
+        /* Хотфикс стабилизации: накапливаем ≥ RADIO_CODEC_DETECT_MIN_BYTES
+         * байтов ДО любого решения о кодеке и до того, как minimp3-путь ниже
+         * (no-sync-сброс) съест сигнатуру. Так OggS + fLaC распознаётся
+         * точно даже без .flac в URL и без помощи Content-Type; поток,
+         * кончившийся раньше (eof), решаем по тому, что есть. */
+        if (s_session_codec == SESSION_UNKNOWN &&
+            available < RADIO_CODEC_DETECT_MIN_BYTES && !eof) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
         }
 
@@ -1835,12 +1860,15 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
 
-    /* Аудит §3.2 (P1): жёсткая изоляция ядер — decode (minimp3 + PSRAM-окно)
-     * на Core 1 рядом с I2S-feeder'ом (prio 22 перехватывает декодер только
-     * на границе DMA-набора), TLS/сеть — на Core 0, вдали от аудио-пути. */
+    /* Хотфикс стабилизации (живой стенд, аудит §3.2 пересмотрен): Core 1
+     * отдан ИСКЛЮЧИТЕЛЬНО отдаче I2S DMA (feeder, prio 22) — decode
+     * (minimp3/FLAC + PSRAM-окно) закреплён за Core 0 рядом с radio_task
+     * (prio 7 > 6; приоритет декодера ниже, чем у I2S-feeder'а 22). Декодер
+     * больше не конкурирует с фидером за ядро и шину PSRAM на тяжёлых
+     * потоках MP3 320k / FLAC 44.1-96 кГц; TLS/сеть остаются на Core 0. */
     if (xTaskCreatePinnedToCore(radio_decoder_task, "omnia_decode",
                     RADIO_DECODER_TASK_STACK_BYTES, NULL, 7U,
-                    &s_decoder_task, 1) != pdPASS) {
+                    &s_decoder_task, 0) != pdPASS) {
         goto task_create_failed;
     }
     /* TLS remains isolated on the larger network task; MP3 decode can now
