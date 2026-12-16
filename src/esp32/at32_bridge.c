@@ -284,8 +284,15 @@ esp_err_t omnia_at32_bridge_init(omnia_vbus_event_cb_t vbus_cb)
                                  UART_PIN_NO_CHANGE,
                                  UART_PIN_NO_CHANGE));
 
-    /* Привязываем приёмник протокола к Core 0 (ядро управления и UI) */
-    if (xTaskCreatePinnedToCore(uart_rx_task, "at32_uart_rx", 4096, NULL, 12, NULL, 0) != pdPASS) {
+    /* Привязываем приёмник протокола к Core 0 (ядро управления и UI).
+     * Стек в Octal PSRAM (EXT_RAM_BSS_ATTR): задача не обращается к NVS/flash
+     * (только uart_read_bytes, мьютекс, ws_notify и callback VBUS) — это
+     * экономит 4 КиБ внутренней DMA-SRAM под будущий ST7789 + LVGL 60 FPS. */
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_uart_rx_stack[4096];
+    static StaticTask_t s_uart_rx_tcb;
+    if (!xTaskCreateStaticPinnedToCore(uart_rx_task, "at32_uart_rx",
+                                       sizeof(s_uart_rx_stack) / sizeof(StackType_t),
+                                       NULL, 12, s_uart_rx_stack, &s_uart_rx_tcb, 0)) {
         ESP_LOGE(TAG, "Не удалось создать задачу UART RX");
         return ESP_ERR_NO_MEM;
     }

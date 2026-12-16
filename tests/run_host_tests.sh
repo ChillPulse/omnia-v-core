@@ -216,22 +216,23 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -Isrc/esp32/web tests/test_bitrate.c -o /tmp/omnia-test-bitrate-san
 /tmp/omnia-test-bitrate-san
 
-echo "== Host: FLAC-плагин (native/Ogg, 16/24 бит, терпимый пропуск) =="
-g++ -O1 -Wall -Wextra -Isrc/esp32/web \
+echo "== Host: FLAC плагин (native 16/24-bit + Ogg-FLAC, ASan/UBSan, PSRAM) =="
+g++ -std=gnu++17 -O2 -g -fno-exceptions -fno-rtti -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Wall -Wextra -Werror -Isrc/esp32/web -Isrc/esp32/include -Isrc/esp32/third_party \
   tests/test_flac_decoder.cpp src/esp32/web/omnia_flac_decoder.cpp \
-  src/esp32/third_party/micro_flac/*.cpp \
-  src/esp32/third_party/micro_flac/micro_ogg/*.cpp \
+  src/esp32/third_party/flac_decoder/flac_decoder.cpp \
+  src/esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp \
   -o /tmp/omnia-test-flac
 /tmp/omnia-test-flac
 
-echo "== Host: Ogg-FLAC main-loop FLAC_DECODER_END_OF_STREAM (unit, без EOF) =="
-rm -rf /tmp/omnia-flac-eos-mock
-mkdir -p /tmp/omnia-flac-eos-mock/web /tmp/omnia-flac-eos-mock/third_party/micro_flac
-cp src/esp32/web/omnia_flac_decoder.cpp /tmp/omnia-flac-eos-mock/web/
-cp tests/stubs/flac_eos/flac_decoder.h /tmp/omnia-flac-eos-mock/third_party/micro_flac/
-g++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-exceptions -fno-rtti \
-  -Wall -Wextra -Werror -I/tmp/omnia-flac-eos-mock/web -Isrc/esp32/web \
-  tests/test_flac_ogg_eos_unit.cpp -o /tmp/omnia-test-flac-eos-unit
+echo "== Host: Ogg-FLAC EOS / cross-codec BOS / PSRAM-hook (0 утечек, 192/24 LPC) =="
+g++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -fno-exceptions -fno-rtti -DOMNIA_PSRAM_TEST_HOOK \
+  -Wall -Wextra -Werror -Isrc/esp32/web -Isrc/esp32/include -Isrc/esp32/third_party \
+  tests/test_flac_ogg_eos_unit.cpp src/esp32/web/omnia_flac_decoder.cpp \
+  src/esp32/third_party/flac_decoder/flac_decoder.cpp \
+  src/esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp \
+  -o /tmp/omnia-test-flac-eos-unit
 /tmp/omnia-test-flac-eos-unit
 
 echo "== Host: Ogg Opus и Ogg Vorbis плагины (ASan/UBSan, строго PSRAM, 0 утечек) =="

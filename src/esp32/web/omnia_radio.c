@@ -48,16 +48,12 @@ static const char *TAG = "omnia_radio";
  * идёт подряд, без искусственных пауз, пока в сжатом кольце 1.5 МиБ есть
  * место (backpressure даёт сам compressed_ring_write). */
 #define RADIO_HTTP_READ_BYTES          16384U
-/* Порог свободного места сжатого кольца (25 % от 1.5 МиБ = 384 КиБ), ниже
- * которого включается плавный pacing чтения сокета (шаг 1 мс, до 4 КиБ) —
- * без резкого удара в полное кольцо и без пауз TCP ZeroWindow. */
-#define RADIO_HTTP_PACE_HIGH_FREE_BYTES (OMNIA_COMPRESSED_RING_BYTES / 4U)
 #define RADIO_HTTP_TIMEOUT_MS          12000U
 /* Poll slice of the non-blocking open/fetch/read loop in run_station(): every
  * blocking esp_http_client call is bounded by this timeout, so Play/Stop and
  * station switches are observed within one slice without ever calling the
  * client API from a foreign task. */
-#define RADIO_HTTP_READ_TIMEOUT_MS     200U
+#define RADIO_HTTP_READ_TIMEOUT_MS     1000U
 #define RADIO_HTTP_BUFFER_BYTES        16384
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
 /* Stage-2 (§5.4): жёсткий потолок старта и окно прогресса живут в
@@ -130,6 +126,7 @@ typedef struct {
     char url[OMNIA_RADIO_URL_CAP];
     char station[OMNIA_RADIO_STATION_CAP];
     char next_url[OMNIA_RADIO_URL_CAP];
+    char prev_redirect_url[OMNIA_RADIO_URL_CAP];
     uint8_t audio_chunk[RADIO_HTTP_CHUNK_BYTES];
     uint8_t http_read_scratch[RADIO_HTTP_READ_BYTES];
     int http_status;
@@ -184,7 +181,7 @@ EXT_RAM_BSS_ATTR static mp3dec_t s_mp3;
 typedef enum {
     SESSION_UNKNOWN = 0,  /* сигнатура ещё не увидена */
     SESSION_MP3,          /* minimp3-путь (без изменений) */
-    SESSION_FLAC,         /* плагин micro_flac */
+    SESSION_FLAC,         /* плагин flac_decoder (PSRAM) + micro_ogg */
     SESSION_AAC,          /* плагин libfaad2 */
     SESSION_OPUS,         /* плагин Ogg Opus (SILK/CELT/Hybrid, PSRAM) */
     SESSION_VORBIS        /* плагин Ogg Vorbis (Tremor, PSRAM) */
@@ -1765,6 +1762,7 @@ static void check_new_connection_frames(uint32_t generation,
         }
         *retries = 0U;
         *redirect_hops = 0U;
+        s_worker.prev_redirect_url[0] = '\0';
     }
 }
 
@@ -1855,6 +1853,7 @@ static void run_station(const radio_cmd_t *cmd)
     s_worker.generation = cmd->generation;
     copy_text(s_worker.url, sizeof(s_worker.url), cmd->url);
     copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
+    s_worker.prev_redirect_url[0] = '\0';
     s_worker.audio_started = false;
     s_worker.content_type_logged = false;
     s_last_gapless_reconnect_us = 0;
@@ -1906,8 +1905,11 @@ static void run_station(const radio_cmd_t *cmd)
             (void)esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0");
             (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
             (void)esp_http_client_set_header(client, "Pragma", "no-cache");
-            (void)esp_http_client_set_header(client, "Accept",
-                                             "audio/flac,audio/ogg,audio/opus,audio/vorbis,audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
+            /* Accept: */* (вместе с Icy-MetaData: 1) обязателен на каждом
+             * запросе и после каждого редиректа: AzuraCast/reverse-proxy
+             * (например Mother Earth Radio) при приоритетном web/списочном
+             * Accept уводит поток в цикл 301 https <-> http. */
+            (void)esp_http_client_set_header(client, "Accept", "*/*");
 
             /* Non-blocking session: esp_http_client_open() +
              * fetch_headers() + read() instead of a blocking perform().
@@ -1967,16 +1969,13 @@ static void run_station(const radio_cmd_t *cmd)
                         watchdog_reconnect = true;
                         break;
                     }
-                    /* Плавный pacing чтения сокета (по мотивам Audio.cpp):
-                     * пока в сжатом кольце свободно ≥ 25 % (384 КиБ), читаем
-                     * полными пачками RADIO_HTTP_READ_BYTES (16 КиБ) без пауз
-                     * для быстрого старта и догона. При заполнении ≥ 75 %
-                     * ограничиваем порцию до min(4 КиБ, ring_free) с шагом
-                     * 1 мс (HZ=1000) — сокет вычитывается регулярно, не
-                     * блокируется в HTTP_EVENT_ON_DATA и не уводит TCP в
-                     * многосекундный ZeroWindow. */
+                    /* Читаем полными пачками RADIO_HTTP_READ_BYTES (16384 Б)
+                     * без дробления на 4 КБ и без искусственных пауз, пока в
+                     * сжатом кольце 1.5 МиБ свободно >= 16384 Б (ускоряет
+                     * вычитывание 320k MP3 и Hi-Res FLAC, особенно при 16 КиБ
+                     * TLS-записях). В самом хвосте (< 16384 Б) читаем ровно
+                     * ring_free; при < 1024 Б отдаём 1 мс декодеру. */
                     size_t read_len = sizeof(s_worker.http_read_scratch);
-                    bool paced = false;
                     if (ok_status && s_parser.audio_mode &&
                         !s_parser.playlist_mode && !s_parser.text_plain_pending) {
                         size_t ring_free = 0U;
@@ -1986,8 +1985,7 @@ static void run_station(const radio_cmd_t *cmd)
                             continue;
                         }
                         read_len = omnia_radio_pace_read_len(
-                            ring_free, RADIO_HTTP_PACE_HIGH_FREE_BYTES,
-                            sizeof(s_worker.http_read_scratch), &paced);
+                            ring_free, sizeof(s_worker.http_read_scratch));
                         if (read_len == 0U) {
                             /* Кольцо заполнено почти полностью: отдаём тик 1 мс
                              * декодеру и не засчитываем это как тишину сервера. */
@@ -1996,6 +1994,7 @@ static void run_station(const radio_cmd_t *cmd)
                                 if (note_playback_health(&healthy_since_us,
                                                          &reconnect_retries)) {
                                     redirect_hops = 0U;
+                                    s_worker.prev_redirect_url[0] = '\0';
                                     s_last_gapless_reconnect_us = 0;
                                 }
                                 check_new_connection_frames(
@@ -2015,14 +2014,16 @@ static void run_station(const radio_cmd_t *cmd)
                         client, (char *)s_worker.http_read_scratch,
                         (int)read_len);
                     if (n == -ESP_ERR_HTTP_EAGAIN) {
-                        /* Аудит §3.6 (P1): короткий таймаут 200 мс (пауза
-                         * сервера или полное PSRAM-кольцо) — рабочее состояние
-                         * чтения, НЕ сетевая ошибка. Фатально только молчание
-                         * дольше 8 с подряд; в это окно считается здоровье,
-                         * только если новое 2xx-соединение уже отдало байты. */
+                        /* Аудит §3.6 (P1): таймаут чтения 1000 мс (пауза
+                         * сервера/TLS-фрагментация) — рабочее состояние чтения,
+                         * НЕ сетевая ошибка. Фатально только молчание дольше
+                         * 8 с подряд (и 10 с start-watchdog до первого звука);
+                         * в это окно считается здоровье, только если новое
+                         * 2xx-соединение уже отдало байты. */
                         if (ok_status && received_data) {
                             if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                                 redirect_hops = 0U;
+                                s_worker.prev_redirect_url[0] = '\0';
                                 s_last_gapless_reconnect_us = 0;
                             }
                             check_new_connection_frames(
@@ -2044,13 +2045,13 @@ static void run_station(const radio_cmd_t *cmd)
                         if (ok_status) {
                             if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                                 redirect_hops = 0U;
+                                s_worker.prev_redirect_url[0] = '\0';
                                 s_last_gapless_reconnect_us = 0;
                             }
                             check_new_connection_frames(
                                 cmd->generation, &conn_confirm,
                                 &reconnect_retries, &redirect_hops);
                         }
-                        if (paced) vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
                         continue;
                     }
                     /* Перед выходом по FIN/разрыву засчитываем накопленные ≥3 с
@@ -2059,6 +2060,7 @@ static void run_station(const radio_cmd_t *cmd)
                     if (ok_status && received_data) {
                         if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                             redirect_hops = 0U;
+                            s_worker.prev_redirect_url[0] = '\0';
                             s_last_gapless_reconnect_us = 0;
                         }
                         check_new_connection_frames(
@@ -2103,6 +2105,15 @@ static void run_station(const radio_cmd_t *cmd)
                     store_error(cmd->generation, "некорректный URL HTTP-перенаправления");
                     return;
                 }
+                if (omnia_radio_is_redirect_loop(s_worker.prev_redirect_url,
+                                                 s_worker.url, resolved_url)) {
+                    ESP_LOGW(TAG, "Radio HTTP %d redirect loop detected: %s -> %s",
+                             status, s_worker.url, resolved_url);
+                    store_error(cmd->generation, "цикл HTTP-перенаправлений");
+                    return;
+                }
+                copy_text(s_worker.prev_redirect_url,
+                          sizeof(s_worker.prev_redirect_url), s_worker.url);
                 copy_text(s_worker.url, sizeof(s_worker.url), resolved_url);
                 ++redirect_hops;
                 ESP_LOGI(TAG, "Radio HTTP %d redirect (%u/%u) -> %s",
@@ -2133,6 +2144,8 @@ static void run_station(const radio_cmd_t *cmd)
                     return;
                 }
                 copy_text(s_worker.url, sizeof(s_worker.url), s_worker.next_url);
+                s_worker.prev_redirect_url[0] = '\0';
+                redirect_hops = 0U;
                 reconnect_retries = 0U;
                 ++playlist_depth;
                 followed_playlist = true;
