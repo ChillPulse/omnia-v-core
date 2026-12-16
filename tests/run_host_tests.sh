@@ -200,6 +200,14 @@ gcc -O1 -g -fsanitize=address,undefined -std=c11 -Isrc/esp32/web \
   tests/test_start_watchdog.c -o /tmp/omnia-test-start-wd-san
 /tmp/omnia-test-start-wd-san
 
+echo "== Host: pacing сокета радио и подтверждение кадров Auto-Heal =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_radio_pacing.c -o /tmp/omnia-test-radio-pacing
+/tmp/omnia-test-radio-pacing
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 -Isrc/esp32/web \
+  tests/test_radio_pacing.c -o /tmp/omnia-test-radio-pacing-san
+/tmp/omnia-test-radio-pacing-san
+
 echo "== Host: стабильный битрейт (CBR MP3 / icy-br AAC / 5-с окно VBR и FLAC) =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_bitrate.c -o /tmp/omnia-test-bitrate

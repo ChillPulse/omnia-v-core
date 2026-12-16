@@ -187,7 +187,8 @@ void omnia_audio_set_prebuffer_ms(uint32_t ms)
     g_prebuffer_base_ms = clamped;
     omnia_pcm_prebuffer_set_base_ms(&g_pcm_prebuffer, clamped);
     xSemaphoreGive(g_ring_lock);
-    ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс", (unsigned long)clamped);
+    ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс (быстрый старт %u мс)",
+             (unsigned long)clamped, (unsigned)OMNIA_PCM_PREBUFFER_START_MS);
 }
 
 uint32_t omnia_audio_get_prebuffer_ms(void)
@@ -285,7 +286,7 @@ static void core1_i2s_feeder_task(void *arg)
                                     pdMS_TO_TICKS(100));
             xSemaphoreGive(g_i2s_lock);
             offset += bytes_written;
-            if (bytes_written == 0U) vTaskDelay(pdMS_TO_TICKS(5));
+            if (bytes_written == 0U) vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
 }

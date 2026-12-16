@@ -4,21 +4,35 @@
 
 static void test_default_and_presets(uint32_t rate)
 {
+    const size_t fast_f = rate * 600U / 1000U;
+    const size_t bal_f = rate * 1500U / 1000U;
+    const size_t strong_f = rate * 2500U / 1000U;
+
     omnia_pcm_prebuffer_t gate;
     omnia_pcm_prebuffer_init(&gate, rate);
-    /* По умолчанию — «Сбалансированный» (1.5 с = 1500 мс). */
-    assert(gate.buffering);
-    assert(gate.base_ms == 1500U && gate.target_ms == 1500U);
-    const size_t bal_f = rate * 1500U / 1000U;
-    assert(omnia_pcm_prebuffer_target_frames(&gate) == bal_f);
+    /* По умолчанию пресет — «Сбалансированный» (1500 мс), но первичный старт
+     * всегда открывает звук по безопасному минимуму 600 мс. */
+    assert(gate.buffering && gate.initial_start);
+    assert(gate.base_ms == 1500U && gate.target_ms == 600U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == fast_f);
+    assert(!omnia_pcm_prebuffer_try_start(&gate, fast_f - 1U));
+    assert(omnia_pcm_prebuffer_try_start(&gate, fast_f));
+    assert(!gate.buffering && !gate.initial_start);
+
+    /* Во время устойчивого PLAYING после быстрого старта note_success не
+     * завышает target_ms до base_ms: первый underrun должен вернуть ровно 1500. */
+    omnia_pcm_prebuffer_note_success(&gate, rate * 120U);
+    assert(gate.target_ms == 600U && !gate.buffering);
+
+    /* Первый underrun после быстрого старта поднимает порог до базы 1500 мс;
+     * дальнейшая адаптация: 1500 -> 1550 -> 1600 (потолок +100 мс). */
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.buffering && !gate.initial_start &&
+           gate.target_ms == 1500U && gate.underruns == 1U);
     assert(!omnia_pcm_prebuffer_try_start(&gate, bal_f - 1U));
     assert(omnia_pcm_prebuffer_try_start(&gate, bal_f));
-    assert(!gate.buffering);
-
-    /* Адаптация на «Сбалансированном»: 1500 -> 1550 -> 1600 (потолок +100 мс). */
     omnia_pcm_prebuffer_note_underrun(&gate);
-    assert(gate.buffering && gate.target_ms == 1550U && gate.underruns == 1U);
-    assert(!omnia_pcm_prebuffer_try_start(&gate, 1024U));
+    assert(gate.target_ms == 1550U && gate.underruns == 2U);
     assert(omnia_pcm_prebuffer_try_start(&gate, rate * 1550U / 1000U));
     omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.target_ms == 1600U);
@@ -39,8 +53,7 @@ static void test_default_and_presets(uint32_t rate)
     omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_FAST_MS);
     assert(!gate.buffering && gate.base_ms == 600U && gate.target_ms == 600U);
     omnia_pcm_prebuffer_reset(&gate);
-    assert(gate.buffering && gate.target_ms == 600U);
-    const size_t fast_f = rate * 600U / 1000U;
+    assert(gate.buffering && gate.initial_start && gate.target_ms == 600U);
     assert(!omnia_pcm_prebuffer_try_start(&gate, fast_f - 1U));
     assert(omnia_pcm_prebuffer_try_start(&gate, fast_f));
     omnia_pcm_prebuffer_note_underrun(&gate);
@@ -52,10 +65,11 @@ static void test_default_and_presets(uint32_t rate)
     omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.target_ms == 700U);
 
-    /* Смена на «Усиленный» (2.5 с) во время buffering обновляет порог сразу. */
+    /* Смена на «Усиленный» (2.5 с) во время ВОССТАНОВЛЕНИЯ (!initial_start &&
+     * buffering) обновляет порог немедленно до 2500 мс. */
     omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_STRONG_MS);
-    assert(gate.buffering && gate.base_ms == 2500U && gate.target_ms == 2500U);
-    const size_t strong_f = rate * 2500U / 1000U;
+    assert(gate.buffering && !gate.initial_start &&
+           gate.base_ms == 2500U && gate.target_ms == 2500U);
     assert(strong_f * 8U <= 2560U * 1024U);
     assert(!omnia_pcm_prebuffer_try_start(&gate, strong_f - 1U));
     assert(omnia_pcm_prebuffer_try_start(&gate, strong_f));
@@ -63,16 +77,42 @@ static void test_default_and_presets(uint32_t rate)
     omnia_pcm_prebuffer_note_underrun(&gate);
     assert(gate.target_ms == 2500U);
 
-    /* reset сохраняет выбранную пользователем базу. */
+    /* reset сохраняет выбранную базу 2500 мс, но снова включает быстрый старт 600 мс. */
     omnia_pcm_prebuffer_reset(&gate);
-    assert(gate.base_ms == 2500U && gate.target_ms == 2500U && gate.buffering);
+    assert(gate.base_ms == 2500U && gate.target_ms == 600U &&
+           gate.buffering && gate.initial_start && gate.underruns == 0U);
+    /* Повышение пресета прямо во время первичной буферизации не тормозит старт. */
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_BALANCED_MS);
+    assert(gate.base_ms == 1500U && gate.target_ms == 600U);
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_STRONG_MS);
+    assert(gate.base_ms == 2500U && gate.target_ms == 600U);
+    assert(omnia_pcm_prebuffer_try_start(&gate, fast_f));
+    assert(!gate.buffering && !gate.initial_start);
+    /* Первый underrun после быстрого старта с базой 2500 мс сразу даёт 2500 мс. */
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.buffering && gate.target_ms == 2500U);
+
+    /* Смена пресета вверх во время PLAYING (600 -> 1500) не закрывает гейт и
+     * применяется на следующем underrun ровно как 1500 мс (без +50 мс). */
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_FAST_MS);
+    assert(gate.target_ms == 600U);
+    assert(omnia_pcm_prebuffer_try_start(&gate, fast_f));
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_BALANCED_MS);
+    assert(!gate.buffering && gate.base_ms == 1500U && gate.target_ms == 600U);
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.buffering && gate.target_ms == 1500U);
+
+    /* Смена частоты + reset сохраняет базу и возвращает быстрый старт 600 мс. */
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_STRONG_MS);
     omnia_pcm_prebuffer_set_rate(&gate, rate == 44100U ? 48000U : 44100U);
     omnia_pcm_prebuffer_reset(&gate);
-    assert(gate.base_ms == 2500U && gate.target_ms == 2500U && gate.stable_frames == 0U);
+    assert(gate.base_ms == 2500U && gate.target_ms == 600U &&
+           gate.initial_start && gate.stable_frames == 0U);
 }
 
 int main(void)
 {
+    assert(OMNIA_PCM_PREBUFFER_START_MS == 600U);
     assert(omnia_pcm_prebuffer_valid_preset_ms(600U));
     assert(omnia_pcm_prebuffer_valid_preset_ms(1500U));
     assert(omnia_pcm_prebuffer_valid_preset_ms(2500U));
@@ -88,7 +128,9 @@ int main(void)
 
     omnia_pcm_prebuffer_t gate;
     omnia_pcm_prebuffer_init(&gate, 0U);
-    assert(gate.sample_rate_hz == 48000U && gate.base_ms == 1500U);
+    assert(gate.sample_rate_hz == 48000U && gate.base_ms == 1500U &&
+           gate.target_ms == 600U && gate.initial_start);
     assert(!omnia_pcm_prebuffer_try_start(NULL, 0U));
-    puts("[OK] Configurable PCM prebuffer: 600 / 1500 (default) / 2500 ms + adaptive +100 ms");
+    puts("[OK] PCM prebuffer: 600 ms fast start + 600/1500/2500 ms recovery + adaptive +100 ms");
+    return 0;
 }

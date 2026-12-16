@@ -17,6 +17,12 @@ extern "C" {
  * Вместимость PCM-кольца: 2.5 МиБ (327 680 стерео-кадров = ~6.83 с @ 48 кГц /
  * ~7.43 с @ 44.1 кГц), поэтому 2.5 с оставляют > 4 с свободного запаса. */
 #define OMNIA_PCM_PREBUFFER_MIN_MS          600U
+/* Первоначальный старт (!start_completed) всегда открывает звук по безопасному
+ * минимуму 600 мс — даже для тяжёлых 24-bit / 192 kHz TLS-потоков в пределах
+ * 10-секундного стартового капа; выбранный пользователем пресет (1500/2500 мс)
+ * накапливается в фоне уже после старта и применяется при восстановлении
+ * после underrun. */
+#define OMNIA_PCM_PREBUFFER_START_MS        OMNIA_PCM_PREBUFFER_MIN_MS
 #define OMNIA_PCM_PREBUFFER_FAST_MS         600U
 #define OMNIA_PCM_PREBUFFER_BALANCED_MS     1500U
 #define OMNIA_PCM_PREBUFFER_DEFAULT_MS      1500U
@@ -33,10 +39,11 @@ extern "C" {
 typedef struct {
     uint32_t sample_rate_hz;
     uint32_t base_ms;       /* выбранный пользователем пресет (600/1500/2500) */
-    uint32_t target_ms;     /* текущий порог с учётом мягкой адаптации */
+    uint32_t target_ms;     /* текущий порог (600 мс на старте, далее base_ms + адаптация) */
     uint32_t stable_frames;
     uint32_t underruns;
     bool     buffering;
+    bool     initial_start; /* true до первого открытия звука после init/reset */
 } omnia_pcm_prebuffer_t;
 
 /* Зажимает произвольное значение в допустимый диапазон [MIN_MS, MAX_MS]. */

@@ -25,8 +25,14 @@
 #include "omnia_decoder_plugins.h"   /* Stage-2: FLAC/AAC ops */
 #include "omnia_bitrate.h"           /* стабильный KBPS (CBR/icy-br/5s окно) */
 #include "omnia_pcm_prebuffer.h"
+#include "omnia_radio_pacing.h"      /* плавный pacing сокета и сброс Auto-Heal */
 #include "omnia_resample.h"          /* Stage-2: выход44,1/48 из любой Fs */
 #include "omnia_start_watchdog.h"    /* Stage-2: кап10 с / окно 6 с */
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+_Static_assert(CONFIG_FREERTOS_HZ == 1000,
+               "CONFIG_FREERTOS_HZ must be 1000 (delete stale sdkconfig/sdkconfig.esp32s3_omnia and rebuild from sdkconfig.defaults)");
+#endif
 /* The decoder task is the exclusive minimp3 owner. Its large frame scratch is
  * static PSRAM BSS rather than a 17 KiB internal task-stack allocation. */
 #define MINIMP3_STATIC_SCRATCH
@@ -42,6 +48,10 @@ static const char *TAG = "omnia_radio";
  * идёт подряд, без искусственных пауз, пока в сжатом кольце 1.5 МиБ есть
  * место (backpressure даёт сам compressed_ring_write). */
 #define RADIO_HTTP_READ_BYTES          16384U
+/* Порог свободного места сжатого кольца (25 % от 1.5 МиБ = 384 КиБ), ниже
+ * которого включается плавный pacing чтения сокета (шаг 1 мс, до 4 КиБ) —
+ * без резкого удара в полное кольцо и без пауз TCP ZeroWindow. */
+#define RADIO_HTTP_PACE_HIGH_FREE_BYTES (OMNIA_COMPRESSED_RING_BYTES / 4U)
 #define RADIO_HTTP_TIMEOUT_MS          12000U
 /* Poll slice of the non-blocking open/fetch/read loop in run_station(): every
  * blocking esp_http_client call is bounded by this timeout, so Play/Stop and
@@ -64,7 +74,7 @@ static const char *TAG = "omnia_radio";
 #define RADIO_PLUGIN_STALL_CYCLES    8U
 #define RADIO_NETWORK_TASK_STACK_BYTES 24576U
 #define RADIO_DECODER_TASK_STACK_BYTES 16384U
-#define RADIO_MAX_REDIRECT_HOPS        6U
+#define RADIO_MAX_REDIRECT_HOPS        12U
 #define RADIO_AUTO_HEAL_MAX_RETRIES    5U
 #define RADIO_AUTO_HEAL_DELAY_MS       500U
 /* Мгновенный фоновый реконнект (0 мс) при закрытии сокета сервером во время
@@ -83,9 +93,11 @@ static const char *TAG = "omnia_radio";
  * сокете — реальный обрыв сессии. Короткий таймаут esp_http_client_read()
  * (200 мс при паузе сервера или полном PSRAM-кольце) фатальным НЕ считается. */
 #define RADIO_HTTP_STALL_TIMEOUT_US    (8LL * 1000000LL)
-/* Аудит §3.6 (P1): 10 с непрерывно здорового воспроизведения сбрасывают
- * счётчик переподключений — autoheal лечит сессию «бесконечно» (24/7). */
-#define RADIO_AUTO_HEAL_HEALTHY_RESET_US (10LL * 1000000LL)
+/* 3 с непрерывно здорового воспроизведения (либо получение новых валидных
+ * декодированных аудиофреймов после реконнекта) сбрасывают счётчик Auto-Heal
+ * в 0/5 — потоки с коротким циклом сегментов (SECTOR/GGRN 24-bit) не обрываются
+ * на 5-м реконнекте (24/7). */
+#define RADIO_AUTO_HEAL_HEALTHY_RESET_US (3LL * 1000000LL)
 /* Аудит §7.1 (P1): BUFFERING без прогресса дольше 6 с после MP3 lock —
  * watchdog с диагностикой этапов вместо вечного BUFFERING. */
 #define RADIO_BUFFERING_WATCHDOG_US   (6LL * 1000000LL)
@@ -98,13 +110,10 @@ static const char *TAG = "omnia_radio";
 /* Максимальная глубина сканирования первых страниц OggS (fLaC / OpusHead /
  * \x01vorbis): при 255 сегментах в таблице BOS-заголовок может достигать 282 Б. */
 #define RADIO_OGG_DETECT_MAX_BYTES     512U
-/* Этап 2.1 (защита task_wdt): радио-декодер на Core 1 уступает ядру не чаще
- * 1 раза в 250 мс — этого с 20-кратным запасом хватает для сброса task_wdt
- * на IDLE1 с порогом 5 с. Пауза НЕ чаще 250 мс критична: при
- * CONFIG_FREERTOS_HZ=100 один тик pdMS_TO_TICKS(1) = 10 мс, и более частые
- * vTaskDelay(1) вытесняли бы декодер примерно на половину времени Core 1
- * (просадка старта и провалы MP3 320k/FLAC в буферизацию). При интервале
- * 250 мс доля пауз ≤4 % — Core 1 сохраняет >96 % мощности. */
+/* Защита task_wdt: радио-декодер на Core 1 уступает ядру не чаще 1 раза в
+ * 250 мс — этого с 20-кратным запасом хватает для сброса task_wdt на IDLE1
+ * (порог 5 с). При CONFIG_FREERTOS_HZ=1000 тик pdMS_TO_TICKS(1) = 1 мс,
+ * доля пауз ≤ 0.4 % — Core 1 сохраняет > 99 % мощности. */
 #define RADIO_DECODER_YIELD_INTERVAL_US (250LL * 1000LL)
 
 typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
@@ -160,6 +169,9 @@ static uint32_t s_stream_generation;
 static uint32_t s_decoder_ack_generation;
 static uint32_t s_compressed_generation; /* protected by s_compressed_lock */
 static bool s_compressed_eof;             /* protected by s_compressed_lock */
+static uint64_t s_compressed_written_bytes;  /* protected by s_compressed_lock */
+static uint64_t s_compressed_consumed_bytes; /* protected by s_compressed_lock */
+static uint32_t s_decoded_frame_seq;         /* protected by s_state_mux */
 static omnia_byte_ring_t s_compressed_ring;
 EXT_RAM_BSS_ATTR static uint8_t s_decode_window[RADIO_DECODE_WINDOW_BYTES];
 EXT_RAM_BSS_ATTR static uint8_t s_plugin_window[RADIO_PLUGIN_WINDOW_BYTES];
@@ -287,6 +299,8 @@ static void compressed_ring_reset(uint32_t generation)
     omnia_byte_ring_clear(&s_compressed_ring);
     s_compressed_generation = generation;
     s_compressed_eof = false;
+    s_compressed_written_bytes = 0U;
+    s_compressed_consumed_bytes = 0U;
     xSemaphoreGive(s_compressed_lock);
     if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
 }
@@ -320,12 +334,13 @@ static bool compressed_ring_write(const uint8_t *data, size_t len,
 
     size_t offset = 0U;
     while (offset < len) {
-        if (!stream_active(generation)) return false;
+        if (!stream_active(generation) || s_watchdog_reconnect) return false;
         if (xSemaphoreTake(s_compressed_lock, portMAX_DELAY) != pdTRUE) return false;
         size_t written = 0U;
         if (s_compressed_generation == generation && stream_active(generation)) {
             written = omnia_byte_ring_write(&s_compressed_ring, data + offset,
                                             len - offset);
+            s_compressed_written_bytes += written;
         }
         xSemaphoreGive(s_compressed_lock);
         if (written > 0U) {
@@ -333,9 +348,9 @@ static bool compressed_ring_write(const uint8_t *data, size_t len,
             if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
             continue;
         }
-        if (!stream_active(generation)) return false;
-        /* The compressed PSRAM ring is full: pause the HTTP callback until the
-         * independent decoder frees space, preserving TCP backpressure. */
+        if (!stream_active(generation) || s_watchdog_reconnect) return false;
+        /* Fallback when a callback delivers more bytes than currently free:
+         * yield in 1-ms ticks (HZ=1000) while preserving TCP backpressure. */
         if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
         vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -364,8 +379,24 @@ static bool compressed_ring_consume(size_t len, uint32_t generation)
     const bool same_stream = s_compressed_generation == generation;
     const size_t consumed = same_stream
         ? omnia_byte_ring_consume(&s_compressed_ring, len) : 0U;
+    s_compressed_consumed_bytes += consumed;
     xSemaphoreGive(s_compressed_lock);
     return same_stream && consumed == len;
+}
+
+static void note_decoded_frame_accepted(void)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    ++s_decoded_frame_seq;
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+static uint32_t current_decoded_frame_seq(void)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    const uint32_t seq = s_decoded_frame_seq;
+    portEXIT_CRITICAL(&s_state_mux);
+    return seq;
 }
 
 static bool wait_for_decoder_reset(uint32_t generation)
@@ -729,8 +760,9 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
                                                           frames - offset);
             offset += written;
             if (offset < frames && stream_active(generation))
-                vTaskDelay(pdMS_TO_TICKS(3));
+                vTaskDelay(pdMS_TO_TICKS(1));
         }
+        if (offset > 0U) note_decoded_frame_accepted();
         return;
     }
 
@@ -742,6 +774,7 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
      * влезал в s_resample_out (см. контракт omnia_resample_process). */
     const size_t out_cap = RADIO_PLUGIN_MAX_FRAMES;
     size_t in_off = 0U;
+    size_t total_written = 0U;
     while (in_off < frames && !s_paused && stream_active(generation)) {
         size_t chunk = frames - in_off;
         const size_t max_chunk = (out_cap - 2U) * native_hz / hz;
@@ -753,11 +786,13 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
             const size_t written = omnia_audio_pcm_write(&s_resample_out[woff * 2U],
                                                           produced - woff);
             woff += written;
+            total_written += written;
             if (woff < produced && stream_active(generation))
-                vTaskDelay(pdMS_TO_TICKS(3));
+                vTaskDelay(pdMS_TO_TICKS(1));
         }
         in_off += chunk;
     }
+    if (total_written > 0U) note_decoded_frame_accepted();
 }
 
 /* Детекция кодека сессии (Stage-2 §5.1a): байтовые сигнатуры главнее
@@ -897,6 +932,9 @@ static void radio_decoder_task(void *arg)
             omnia_start_wd_restart_after_success(&s_start_wd);
             omnia_bitrate_reset(&bitrate);
             published_kbps = 0U;
+            portENTER_CRITICAL(&s_state_mux);
+            s_decoded_frame_seq = 0U;
+            portEXIT_CRITICAL(&s_state_mux);
             plugin_zero_progress = 0U;
             plugin_drain_pending = false;
             last_yield_us = esp_timer_get_time();
@@ -942,7 +980,9 @@ static void radio_decoder_task(void *arg)
             stream_active(generation) && !omnia_audio_pcm_is_buffering()) {
             omnia_start_wd_started(&s_start_wd);
             ESP_LOGI(TAG, "Эфир вышел на устойчивый PLAYING — стартовый watchdog снят "
-                     "(INTERNAL=%u КБ, DMA=%u КБ, PSRAM=%u КБ)",
+                     "(старт=%u мс, цель=%lu мс, INTERNAL=%u КБ, DMA=%u КБ, PSRAM=%u КБ)",
+                     (unsigned)OMNIA_PCM_PREBUFFER_START_MS,
+                     (unsigned long)omnia_audio_get_prebuffer_ms(),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
@@ -1355,7 +1395,7 @@ static bool audio_bytes(const uint8_t *data, size_t len)
         return false;
     }
     if (!compressed_ring_write(data, len, s_worker.generation)) {
-        if (stream_active(s_worker.generation))
+        if (stream_active(s_worker.generation) && !s_watchdog_reconnect)
             (void)record_stream_error(s_worker.generation,
                                       "radio compressed ring write failed");
         return false;
@@ -1397,7 +1437,8 @@ static bool audio_stream_bytes(const uint8_t *data, size_t len)
 
 static bool http_status_is_redirect(int status)
 {
-    return status == 301 || status == 302 || status == 307 || status == 308;
+    return status == 301 || status == 302 || status == 303 ||
+           status == 307 || status == 308;
 }
 
 static bool header_name_is(const char *header, const char *expected)
@@ -1612,6 +1653,20 @@ static size_t compressed_ring_used(void)
     return used;
 }
 
+static bool compressed_ring_stats(uint32_t generation, size_t *free_bytes,
+                                  uint64_t *written_total,
+                                  uint64_t *consumed_total)
+{
+    if (!s_compressed_lock) return false;
+    if (xSemaphoreTake(s_compressed_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    const bool same = (s_compressed_generation == generation);
+    if (free_bytes) *free_bytes = same ? omnia_byte_ring_free(&s_compressed_ring) : 0U;
+    if (written_total) *written_total = same ? s_compressed_written_bytes : 0U;
+    if (consumed_total) *consumed_total = same ? s_compressed_consumed_bytes : 0U;
+    xSemaphoreGive(s_compressed_lock);
+    return same;
+}
+
 /* Аудит §3.6 (P1): здоровое воспроизведение = сессия активна, не на паузе и
  * PCM прошёл порог старта (prebuffer вышел из buffering). */
 static bool playback_healthy(void)
@@ -1658,7 +1713,7 @@ static unsigned gapless_reconnect_delay(void)
     return delay_ms;
 }
 
-/* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US (10 с)
+/* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US (3 с)
  * гарантированно сбрасывает счётчик Auto-Heal в 0/5: лимит 5 попыток
  * действует только на подряд идущие ошибки, а плановые переподключения
  * Icecast за много часов работы никогда не останавливают эфир (24/7). */
@@ -1685,6 +1740,32 @@ static bool note_playback_health(int64_t *healthy_since_us, unsigned *retries)
         return true;
     }
     return false;
+}
+
+/* Дополнительно к 3-секундному окну здоровья: как только декодер потребил
+ * байты строго нового HTTP-соединения и выдал валидные декодированные
+ * аудиофреймы (уже после первичного старта), сразу сбрасываем счётчик
+ * Auto-Heal в 0/5 и redirect_hops — потоки с короткими сегментами (например,
+ * SECTOR/GGRN 24-bit) могут переподключаться бесконечно без остановки на 5/5. */
+static void check_new_connection_frames(uint32_t generation,
+                                        omnia_radio_conn_confirm_t *confirm,
+                                        unsigned *retries,
+                                        unsigned *redirect_hops)
+{
+    if (!confirm || confirm->confirmed || !s_start_wd.start_completed) return;
+    uint64_t consumed = 0U;
+    if (!compressed_ring_stats(generation, NULL, NULL, &consumed)) return;
+    const bool active = radio_active() && !s_paused;
+    if (omnia_radio_conn_confirm_step(confirm, consumed,
+                                      current_decoded_frame_seq(), active)) {
+        if (*retries != 0U) {
+            ESP_LOGI(TAG, "Radio Auto-Heal: получены валидные аудиофреймы нового "
+                     "соединения — счётчик сброшен (%u -> 0/%u)",
+                     *retries, RADIO_AUTO_HEAL_MAX_RETRIES);
+        }
+        *retries = 0U;
+        *redirect_hops = 0U;
+    }
 }
 
 static bool autoheal_wait(uint32_t generation, unsigned *retries,
@@ -1809,7 +1890,7 @@ static void run_station(const radio_cmd_t *cmd)
                 .buffer_size = RADIO_HTTP_BUFFER_BYTES,
                 .buffer_size_tx = 512,
                 .crt_bundle_attach = esp_crt_bundle_attach,
-                .user_agent = "VLC/3.0.21 LibVLC/3.0.21",
+                .user_agent = "Lavf/60.16.100",
                 .disable_auto_redirect = true,
                 .keep_alive_enable = true,
             };
@@ -1870,8 +1951,13 @@ static void run_station(const radio_cmd_t *cmd)
                 const bool ok_status = (status >= 200 && status < 300) ||
                     (status == 0 && s_worker.http_status >= 200 && s_worker.http_status < 300);
                 bool received_data = false;
+                bool wait_notified = false;
                 int64_t last_data_us = esp_timer_get_time();
                 int64_t healthy_since_us = 0;
+                uint64_t connect_written = 0U;
+                (void)compressed_ring_stats(cmd->generation, NULL, &connect_written, NULL);
+                omnia_radio_conn_confirm_t conn_confirm;
+                omnia_radio_conn_confirm_init(&conn_confirm, connect_written);
                 for (;;) {
                     if (!stream_active(cmd->generation)) break;
                     if (s_watchdog_reconnect) {
@@ -1881,23 +1967,67 @@ static void run_station(const radio_cmd_t *cmd)
                         watchdog_reconnect = true;
                         break;
                     }
-                    /* Этап 2.1: читаем пачками RADIO_HTTP_READ_BYTES (16 КиБ,
-                     * PSRAM) без пауз между вызовами — пока сжатое кольцо
-                     * принимает байты, вычитываем всё доступное из TLS. Мелкие
-                     * 2048 Б не успевали за FLAC ~1000 kbps / AAC 320 kbps. */
+                    /* Плавный pacing чтения сокета (по мотивам Audio.cpp):
+                     * пока в сжатом кольце свободно ≥ 25 % (384 КиБ), читаем
+                     * полными пачками RADIO_HTTP_READ_BYTES (16 КиБ) без пауз
+                     * для быстрого старта и догона. При заполнении ≥ 75 %
+                     * ограничиваем порцию до min(4 КиБ, ring_free) с шагом
+                     * 1 мс (HZ=1000) — сокет вычитывается регулярно, не
+                     * блокируется в HTTP_EVENT_ON_DATA и не уводит TCP в
+                     * многосекундный ZeroWindow. */
+                    size_t read_len = sizeof(s_worker.http_read_scratch);
+                    bool paced = false;
+                    if (ok_status && s_parser.audio_mode &&
+                        !s_parser.playlist_mode && !s_parser.text_plain_pending) {
+                        size_t ring_free = 0U;
+                        if (!compressed_ring_stats(cmd->generation, &ring_free,
+                                                   NULL, NULL)) {
+                            vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
+                            continue;
+                        }
+                        read_len = omnia_radio_pace_read_len(
+                            ring_free, RADIO_HTTP_PACE_HIGH_FREE_BYTES,
+                            sizeof(s_worker.http_read_scratch), &paced);
+                        if (read_len == 0U) {
+                            /* Кольцо заполнено почти полностью: отдаём тик 1 мс
+                             * декодеру и не засчитываем это как тишину сервера. */
+                            last_data_us = esp_timer_get_time();
+                            if (received_data) {
+                                if (note_playback_health(&healthy_since_us,
+                                                         &reconnect_retries)) {
+                                    redirect_hops = 0U;
+                                    s_last_gapless_reconnect_us = 0;
+                                }
+                                check_new_connection_frames(
+                                    cmd->generation, &conn_confirm,
+                                    &reconnect_retries, &redirect_hops);
+                            }
+                            if (!wait_notified && s_decoder_task) {
+                                xTaskNotifyGive(s_decoder_task);
+                                wait_notified = true;
+                            }
+                            vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
+                            continue;
+                        }
+                        wait_notified = false;
+                    }
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
-                        (int)sizeof(s_worker.http_read_scratch));
+                        (int)read_len);
                     if (n == -ESP_ERR_HTTP_EAGAIN) {
                         /* Аудит §3.6 (P1): короткий таймаут 200 мс (пауза
                          * сервера или полное PSRAM-кольцо) — рабочее состояние
                          * чтения, НЕ сетевая ошибка. Фатально только молчание
                          * дольше 8 с подряд; в это окно считается здоровье,
                          * только если новое 2xx-соединение уже отдало байты. */
-                        if (ok_status && received_data &&
-                            note_playback_health(&healthy_since_us, &reconnect_retries)) {
-                            redirect_hops = 0U;
-                            s_last_gapless_reconnect_us = 0;
+                        if (ok_status && received_data) {
+                            if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                                redirect_hops = 0U;
+                                s_last_gapless_reconnect_us = 0;
+                            }
+                            check_new_connection_frames(
+                                cmd->generation, &conn_confirm,
+                                &reconnect_retries, &redirect_hops);
                         }
                         if (esp_timer_get_time() - last_data_us >=
                             RADIO_HTTP_STALL_TIMEOUT_US) {
@@ -1911,19 +2041,29 @@ static void run_station(const radio_cmd_t *cmd)
                     if (n > 0) {
                         received_data = true;
                         last_data_us = esp_timer_get_time();
-                        if (ok_status &&
-                            note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                        if (ok_status) {
+                            if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                                redirect_hops = 0U;
+                                s_last_gapless_reconnect_us = 0;
+                            }
+                            check_new_connection_frames(
+                                cmd->generation, &conn_confirm,
+                                &reconnect_retries, &redirect_hops);
+                        }
+                        if (paced) vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
+                        continue;
+                    }
+                    /* Перед выходом по FIN/разрыву засчитываем накопленные ≥3 с
+                     * стабильного звука или подтверждённые новые аудиофреймы,
+                     * чтобы счётчик обнулился в 0/5 до autoheal_wait. */
+                    if (ok_status && received_data) {
+                        if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                             redirect_hops = 0U;
                             s_last_gapless_reconnect_us = 0;
                         }
-                        continue;
-                    }
-                    /* Перед выходом по FIN/разрыву засчитываем накопленные ≥10 с
-                     * стабильного звука, чтобы счётчик обнулился в 0/5 до autoheal_wait. */
-                    if (ok_status && received_data &&
-                        note_playback_health(&healthy_since_us, &reconnect_retries)) {
-                        redirect_hops = 0U;
-                        s_last_gapless_reconnect_us = 0;
+                        check_new_connection_frames(
+                            cmd->generation, &conn_confirm,
+                            &reconnect_retries, &redirect_hops);
                     }
                     /* n == 0: реальное закрытие сокета сервером (FIN). */
                     if (n < 0) body_result = n;
@@ -1965,6 +2105,9 @@ static void run_station(const radio_cmd_t *cmd)
                 }
                 copy_text(s_worker.url, sizeof(s_worker.url), resolved_url);
                 ++redirect_hops;
+                ESP_LOGI(TAG, "Radio HTTP %d redirect (%u/%u) -> %s",
+                         status, redirect_hops, (unsigned)RADIO_MAX_REDIRECT_HOPS,
+                         resolved_url);
                 compressed_ring_reopen(cmd->generation);
                 continue;
             }
@@ -2145,11 +2288,13 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
         goto task_create_failed;
     }
 
-    ESP_LOGI(TAG, "Radio workers ready (compressed=%u KiB, PCM=%u KiB, prebuffer=%u-%u ms)",
+    ESP_LOGI(TAG, "Radio workers ready (compressed=%u KiB, PCM=%u KiB, "
+             "prebuffer=%u-%u ms, tick=%u Hz)",
              (unsigned)(pools->compressed_size / 1024U),
              (unsigned)(pools->pcm_size / 1024U),
              (unsigned)OMNIA_PCM_PREBUFFER_MIN_MS,
-             (unsigned)OMNIA_PCM_PREBUFFER_MAX_MS);
+             (unsigned)OMNIA_PCM_PREBUFFER_MAX_MS,
+             (unsigned)configTICK_RATE_HZ);
     return ESP_OK;
 
 task_create_failed:
