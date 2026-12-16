@@ -434,7 +434,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('.disable_auto_redirect = true', run)
         for status in ('301', '302', '307', '308'):
             self.assertIn(f'status == {status}', radio)
-        self.assertIn('RADIO_MAX_REDIRECT_HOPS        6U', radio)
+        self.assertIn('RADIO_MAX_REDIRECT_HOPS        12U', radio)
         self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
         self.assertIn('RADIO_AUTO_HEAL_DELAY_MS       500U', radio)
         # Неблокирующая сессия: open -> fetch_headers -> read; cleanup строго
@@ -569,7 +569,7 @@ class ProjectContract(unittest.TestCase):
                 self.assertNotIn('WIFI_PS_MIN_MODEM', source.read_text())
                 self.assertNotIn('WIFI_PS_MAX_MODEM', source.read_text())
         run = radio[radio.index('static void run_station('):radio.index('static void radio_task(')]
-        self.assertIn('.user_agent = "VLC/3.0.21 LibVLC/3.0.21"', run)
+        self.assertIn('.user_agent = "Lavf/60.16.100"', run)
         self.assertIn('esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0")', run)
         self.assertLess(run.index('"Accept-Encoding"'), run.index('esp_http_client_open(client, 0)'))
         self.assertIn('RADIO_MP3_DECODE_MIN_BYTES', radio)
@@ -814,14 +814,15 @@ class ProjectContract(unittest.TestCase):
 
     def test_radio_autoheal_stall_budget_and_health_reset(self):
         """Аудит §3.6/P1: короткий таймаут read(200 мс) не фатален; >8 с без
-        входных данных — обрыв сессии; 10 с здоровья обнуляют autoheal (24/7)."""
+        входных данных — обрыв сессии; 3 с здоровья или новые валидные кадры
+        обнуляют autoheal (24/7)."""
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
         run = radio[radio.index('static void run_station('):
                     radio.index('static void radio_task(')]
         self.assertIn('RADIO_HTTP_STALL_TIMEOUT_US', radio)
         self.assertIn('(8LL * 1000000LL)', radio)
         self.assertIn('RADIO_AUTO_HEAL_HEALTHY_RESET_US', radio)
-        self.assertIn('(10LL * 1000000LL)', radio)
+        self.assertIn('(3LL * 1000000LL)', radio)
         self.assertIn('RADIO_AUTO_HEAL_MAX_RETRIES    5U', radio)
         self.assertIn('note_playback_health', run)
         self.assertIn('playback_healthy', radio)
@@ -1825,7 +1826,7 @@ class ProjectContract(unittest.TestCase):
     def test_stage2_1_hotfix_tab_csv_yield250_gapless_autoplay_top(self):
         """Хотфикс по живым логам с d7f6e56: настоящие .csv ё-радио с
         табуляцией «Название\\tURL\\t0»; снятие ~50 % потери CPU декодера
-        (HZ=100: vTaskDelay(1) = 10 мс — yield теперь раз в 250 мс) при
+        (исторически при HZ=100; сейчас HZ=1000, yield раз в 250 мс) при
         неизменном 10-секундном стартовом капе и 600 мс быстрого старте;
         gapless Auto-Heal: при FIN во время PLAYING PCM-кольцо не сбрасывается
         и I2S не глушится, пока подушка готового звука цела; Autoplay —
@@ -1843,8 +1844,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('function radioCsvHasUrlColumn', ui)
         self.assertIn("[';', ',', '\\t']", ui)
 
-        # 2) Yield декодера раз в 250 мс: HZ=100 → 1 тик = 10 мс, доля пауз
-        # ≤4 %, запас до порога task_wdt (5 с) — 20×.
+        # 2) Yield декодера раз в 250 мс: при HZ=1000 1 тик = 1 мс, доля пауз
+        # ≤ 0.4 %, запас до порога task_wdt (5 с) — 20×.
         self.assertRegex(radio,
                          r'#define RADIO_DECODER_YIELD_INTERVAL_US \(250LL \* 1000LL\)')
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
@@ -2146,6 +2147,43 @@ class ProjectContract(unittest.TestCase):
         ):
             self.assertIn(src, cmake)
 
+    def test_radio_final_stabilization_contract(self):
+        """Финальная стабилизация радио: FreeRTOS 1000 Гц, плавный pacing
+        чтения сокета (без TCP ZeroWindow), сброс Auto-Heal за 3 с и по новым
+        валидным кадрам, 12 редиректов + Lavf UA, быстрый первичный старт 600 мс."""
+        sdk = (ROOT / 'sdkconfig.defaults').read_text()
+        self.assertRegex(sdk, r'(?m)^CONFIG_FREERTOS_HZ=1000$')
+
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        self.assertIn('_Static_assert(CONFIG_FREERTOS_HZ == 1000', radio)
+        self.assertIn('#include "omnia_radio_pacing.h"', radio)
+        self.assertIn('RADIO_HTTP_PACE_HIGH_FREE_BYTES', radio)
+        self.assertIn('omnia_radio_pace_read_len(', radio)
+        self.assertIn('OMNIA_RADIO_PACE_DELAY_MS', radio)
+        self.assertIn('check_new_connection_frames(', radio)
+        self.assertIn('s_compressed_written_bytes += written;', radio)
+        self.assertIn('s_compressed_consumed_bytes += consumed;', radio)
+        self.assertIn('note_decoded_frame_accepted()', radio)
+        self.assertIn('RADIO_AUTO_HEAL_HEALTHY_RESET_US (3LL * 1000000LL)', radio)
+        self.assertIn('RADIO_MAX_REDIRECT_HOPS        12U', radio)
+        self.assertIn('status == 303', radio)
+        self.assertIn('.user_agent = "Lavf/60.16.100"', radio)
+        self.assertNotIn('vTaskDelay(pdMS_TO_TICKS(3))', radio)
+        self.assertIn('!s_watchdog_reconnect', radio)
+
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        self.assertNotIn('vTaskDelay(pdMS_TO_TICKS(5))', audio)
+        self.assertIn('if (bytes_written == 0U) vTaskDelay(pdMS_TO_TICKS(1));', audio)
+
+        pb_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        pb_c = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
+        self.assertRegex(pb_h, r'#define OMNIA_PCM_PREBUFFER_START_MS\s+OMNIA_PCM_PREBUFFER_MIN_MS')
+        self.assertIn('bool     initial_start;', pb_h)
+        self.assertIn('gate->target_ms = OMNIA_PCM_PREBUFFER_START_MS;', pb_c)
+        self.assertIn('gate->initial_start = false;', pb_c)
+
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+        self.assertIn('tests/test_radio_pacing.c', run_sh)
 
 
 if __name__ == '__main__':
