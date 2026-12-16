@@ -486,9 +486,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('s_stream_generation == generation', record_error)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', record_error)
         self.assertIn('record_stream_error(generation, message)', fail_stream)
-        # Кооперативный выход: каждый виток чтения ограничен коротким таймаутом
-        # и проверяет поколение потока (смена станции/STOP видны за один виток).
-        self.assertIn('RADIO_HTTP_READ_TIMEOUT_MS     200U', radio)
+        # Кооперативный выход: каждый виток чтения ограничен таймаутом 1000 мс
+        # (при сохранённых 10 с start-watchdog и 8 с stall-watchdog) и проверяет
+        # поколение потока (смена станции/STOP видны за один виток).
+        self.assertIn('RADIO_HTTP_READ_TIMEOUT_MS     1000U', radio)
         self.assertIn('esp_http_client_set_timeout_ms(', radio)
         run = radio[radio.index('static void run_station('):
                     radio.index('static void radio_task(')]
@@ -1898,7 +1899,7 @@ class ProjectContract(unittest.TestCase):
         wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
-        flac = (ROOT / 'src/esp32/third_party/micro_flac/flac_decoder.cpp').read_text()
+        flac = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
         fav_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
         flac_test = (ROOT / 'tests/test_flac_decoder.cpp').read_text()
 
@@ -1941,8 +1942,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id3_skip_remaining == 0U', radio)
 
         # --- 6) Ogg-FLAC: логический EOS не рвёт живую сессию.
-        self.assertIn('this->ogg_eos_seen_ && this->ogg_stash_.empty()', flac)
-        self.assertIn('НЕ возвращаем END_OF_STREAM', flac)
+        self.assertIn('if (pkt.is_eos)', flac)
+        self.assertIn('soft_reset_logical_stream();', flac)
         self.assertIn('test_ogg_eos_segment_restart', flac_test)
 
         # --- 7) Импорт: ?mode=append|replace + merge-парсер.
@@ -1992,13 +1993,17 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', lcd)
         self.assertIn('s_dma_strip = heap_caps_malloc(LCD_STRIP_BYTES', lcd)
 
-        alloc_h = (ROOT / 'src/esp32/third_party/micro_flac/alloc.h').read_text()
-        alloc_code = '\n'.join(
-            line for line in alloc_h.splitlines()
-            if not line.lstrip().startswith('//')
+        psram_h = (ROOT / 'src/esp32/third_party/psram_compat.hpp').read_text()
+        self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', psram_h)
+        flac_core = re.sub(
+            r'/\*.*?\*/|//[^\n]*', '',
+            (ROOT / 'src/esp32/third_party/flac_decoder/flac_decoder.cpp').read_text(),
+            flags=re.S,
         )
-        self.assertNotIn('MALLOC_CAP_32BIT', alloc_code)
-        self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', alloc_code)
+        self.assertNotIn('std::malloc', flac_core)
+        self.assertNotIn('MALLOC_CAP_INTERNAL', flac_core)
+        self.assertNotIn('std::vector', flac_core)
+        self.assertIn('ps_ptr<int32_t>', flac_core)
 
         aac = (ROOT / 'src/esp32/web/omnia_aac_decoder.cpp').read_text()
         self.assertIn('OMNIA_AAC_EXT_BSS int16_t g_pcm16[4096 + 64];', aac)
@@ -2026,7 +2031,7 @@ class ProjectContract(unittest.TestCase):
         paused_code = re.sub(r'/\*.*?\*/', '', paused_fn, flags=re.S)
         self.assertNotIn('omnia_radio_status_t', paused_code)
 
-        # 7 проверенных non-flash/non-NVS задач со стеками в PSRAM.
+        # 8 проверенных non-flash/non-NVS задач со стеками в PSRAM.
         for path, name in (
             ('src/esp32/web/omnia_radio.c', 'omnia_radio'),
             ('src/esp32/web/omnia_radio.c', 'omnia_decode'),
@@ -2034,6 +2039,7 @@ class ProjectContract(unittest.TestCase):
             ('src/esp32/web/omnia_web.c', 'omnia_tone_start'),
             ('src/esp32/web/omnia_ws.c', 'omnia_ws_push'),
             ('src/esp32/rgb_lubdub.c', 'omnia_rgb'),
+            ('src/esp32/at32_bridge.c', 'at32_uart_rx'),
             ('src/esp32/at32_bridge.c', 'at32_keepalive'),
         ):
             src = (ROOT / path).read_text()
@@ -2078,8 +2084,8 @@ class ProjectContract(unittest.TestCase):
            и гарантированный сброс Auto-Heal в 0/5 после 10 с здорового звука;
         3) Ogg Opus и Ogg Vorbis через omnia_decoder.h строго в PSRAM."""
         flac_cpp = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
-        self.assertIn('if (r == micro_flac::FLAC_DECODER_END_OF_STREAM)', flac_cpp)
-        self.assertGreaterEqual(flac_cpp.count('g_flac.reset()'), 4)
+        self.assertIn('if (pkt.is_eos)', flac_cpp)
+        self.assertIn('soft_reset_logical_stream();', flac_cpp)
         self.assertIn('g_header_ready = false;', flac_cpp)
         self.assertIn('OMNIA_DECODER_NEED_INPUT', flac_cpp)
 
@@ -2122,7 +2128,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', psram_hpp)
         self.assertLess(psram_hpp.index('#include "esp_attr.h"'),
                         psram_hpp.index('#ifndef IRAM_ATTR'))
-        for plugin in ('omnia_opus_decoder.cpp', 'omnia_vorbis_decoder.cpp'):
+        for plugin in ('omnia_flac_decoder.cpp', 'omnia_opus_decoder.cpp', 'omnia_vorbis_decoder.cpp'):
             src = (ROOT / 'src/esp32/web' / plugin).read_text()
             self.assertIn('EXT_RAM_BSS_ATTR', src)
             self.assertNotIn('std::malloc', src)
@@ -2148,18 +2154,26 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(src, cmake)
 
     def test_radio_final_stabilization_contract(self):
-        """Финальная стабилизация радио: FreeRTOS 1000 Гц, плавный pacing
-        чтения сокета (без TCP ZeroWindow), сброс Auto-Heal за 3 с и по новым
-        валидным кадрам, 12 редиректов + Lavf UA, быстрый первичный старт 600 мс."""
+        """Финальная стабилизация радио: FreeRTOS 1000 Гц, полные 16 КиБ чтения
+        сокета без дробления на 4 КБ, таймаут чтения 1000 мс, Accept: */* и
+        Icy-MetaData: 1, детекция цикла редиректов A->B->A, быстрый целочисленный
+        FLAC-декодер в Octal PSRAM (IRAM_ATTR только на горячих циклах), сброс
+        Auto-Heal за 3 с и по новым валидным кадрам, 12 редиректов + Lavf UA,
+        быстрый первичный старт 600 мс."""
         sdk = (ROOT / 'sdkconfig.defaults').read_text()
         self.assertRegex(sdk, r'(?m)^CONFIG_FREERTOS_HZ=1000$')
 
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
         self.assertIn('_Static_assert(CONFIG_FREERTOS_HZ == 1000', radio)
         self.assertIn('#include "omnia_radio_pacing.h"', radio)
-        self.assertIn('RADIO_HTTP_PACE_HIGH_FREE_BYTES', radio)
+        self.assertNotIn('RADIO_HTTP_PACE_HIGH_FREE_BYTES', radio)
         self.assertIn('omnia_radio_pace_read_len(', radio)
         self.assertIn('OMNIA_RADIO_PACE_DELAY_MS', radio)
+        self.assertIn('RADIO_HTTP_READ_TIMEOUT_MS     1000U', radio)
+        self.assertIn('esp_http_client_set_header(client, "Icy-MetaData", "1")', radio)
+        self.assertIn('esp_http_client_set_header(client, "Accept", "*/*")', radio)
+        self.assertIn('omnia_radio_is_redirect_loop(', radio)
+        self.assertIn('prev_redirect_url', radio)
         self.assertIn('check_new_connection_frames(', radio)
         self.assertIn('s_compressed_written_bytes += written;', radio)
         self.assertIn('s_compressed_consumed_bytes += consumed;', radio)
@@ -2170,6 +2184,21 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('.user_agent = "Lavf/60.16.100"', radio)
         self.assertNotIn('vTaskDelay(pdMS_TO_TICKS(3))', radio)
         self.assertIn('!s_watchdog_reconnect', radio)
+
+        pacing = (ROOT / 'src/esp32/web/omnia_radio_pacing.h').read_text()
+        self.assertNotIn('OMNIA_RADIO_PACE_CHUNK_BYTES', pacing)
+        self.assertIn('omnia_radio_is_redirect_loop', pacing)
+
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        self.assertIn('esp32/third_party/flac_decoder/flac_decoder.cpp', cmake)
+        self.assertNotIn('esp32/third_party/micro_flac/flac_decoder.cpp', cmake)
+        self.assertIn('esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp', cmake)
+
+        flac_core = (ROOT / 'src/esp32/third_party/flac_decoder/flac_decoder.cpp').read_text()
+        for fn in ('decode_rice_partition', 'restore_lpc_32', 'restore_lpc_64'):
+            self.assertIn(f'static IRAM_ATTR', flac_core)
+            self.assertIn(fn, flac_core)
+        self.assertNotIn('micro_flac/flac_decoder', (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text())
 
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         self.assertNotIn('vTaskDelay(pdMS_TO_TICKS(5))', audio)

@@ -23,9 +23,10 @@ idf_component_register(
 # Оптимизация приложения; LTO задаётся в корневом CMakeLists.txt для всего образа.
 target_compile_options(${COMPONENT_LIB} PRIVATE -O3)
 
-# Вендорные декодеры Opus/Vorbis (Xiph.Org/schreibfaul1): глушим только
+# Вендорные декодеры FLAC/Opus/Vorbis (schreibfaul1/Xiph.Org): глушим только
 # безобидные предупреждения стороннего кода, сохраняя строгие флаги для OMNIA.
 set_source_files_properties(
+    esp32/third_party/flac_decoder/flac_decoder.cpp
     esp32/third_party/opus_decoder/opus_decoder.cpp
     esp32/third_party/opus_decoder/celt.cpp
     esp32/third_party/opus_decoder/silk.cpp

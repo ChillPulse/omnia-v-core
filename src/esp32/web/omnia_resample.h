@@ -137,14 +137,26 @@ static inline size_t omnia_resample_process(omnia_resample_t *s,
     if (s->mode == OMNIA_RESAMPLE_BOX) {
         size_t i = 0U;
         size_t o = 0U;
-        const int64_t k = (int64_t)s->box_k;
+        const uint32_t ku = s->box_k;
+        const int64_t k = (int64_t)ku;
+        /* Для 96->48 (k=2), 192->48 (k=4), 384->48 (k=8) заменяем runtime
+         * int64-деление (__divdi3 на Xtensa) побитово точным сдвигом. */
+        const unsigned shift = (ku == 2U) ? 1U : (ku == 4U) ? 2U : (ku == 8U) ? 3U : 0U;
+        const int64_t neg_bias = (shift != 0U) ? (k - 1) : 0;
         while (i < in_frames && o < out_cap) {
             s->box_sum_l += in[i * 2U];
             s->box_sum_r += in[i * 2U + 1U];
             ++i;
             if (--s->box_left == 0U) {
-                out[o * 2U] = (int32_t)(s->box_sum_l / k);
-                out[o * 2U + 1U] = (int32_t)(s->box_sum_r / k);
+                if (shift != 0U) {
+                    const int64_t sl = s->box_sum_l;
+                    const int64_t sr = s->box_sum_r;
+                    out[o * 2U] = (int32_t)((sl + (sl < 0 ? neg_bias : 0)) >> shift);
+                    out[o * 2U + 1U] = (int32_t)((sr + (sr < 0 ? neg_bias : 0)) >> shift);
+                } else {
+                    out[o * 2U] = (int32_t)(s->box_sum_l / k);
+                    out[o * 2U + 1U] = (int32_t)(s->box_sum_r / k);
+                }
                 ++o;
                 s->box_sum_l = 0;
                 s->box_sum_r = 0;

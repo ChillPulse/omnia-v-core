@@ -1,7 +1,12 @@
 /*
- * omnia_radio_pacing.h — чистая (host-testable) логика плавного pacing'а
- * чтения HTTP/TLS-сокета и подтверждения валидных декодированных аудиофреймов
- * нового соединения после реконнекта (защита от TCP ZeroWindow и сброс Auto-Heal).
+ * omnia_radio_pacing.h — чистая (host-testable) логика:
+ *   1) выбора размера чтения HTTP/TLS-сокета (полные 16 КиБ пачки без
+ *      дробления на 4 КБ и без искусственных пауз, пока в сжатом кольце
+ *      свободно >= max_read_bytes);
+ *   2) детекции 1- и 2-шагового цикла HTTP-редиректов (A -> A, A -> B -> A,
+ *      например https <-> http);
+ *   3) подтверждения валидных декодированных аудиофреймов нового соединения
+ *      после реконнекта (сброс счётчика Auto-Heal).
  */
 #ifndef OMNIA_RADIO_PACING_H
 #define OMNIA_RADIO_PACING_H
@@ -9,43 +14,44 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Минимальное свободное место в сжатом кольце перед чтением сокета:
- * сопоставимо с 1 кадром MP3 320 kbps (~1045 Б / ~26 мс), чтобы сокет
- * вычитывался часто и регулярно без блокировки внутри HTTP_EVENT_ON_DATA
- * и без дробления на однобайтовые чтения. */
+ * при меньшем остатке отдаём тик 1 мс декодеру, чтобы не блокироваться
+ * внутри HTTP_EVENT_ON_DATA и не дробить чтение на однобайтовые вызовы. */
 #define OMNIA_RADIO_PACE_MIN_BYTES        1024U
-/* Размер порции чтения в режиме плавного pacing'а (когда кольцо заполнено
- * ≥ 75 %): ~1–3 TCP MSS, при шаге 1 мс (HZ=1000) даёт до ~4 МБ/с — с большим
- * запасом даже для 24/192 FLAC, не упираясь резко в стенку полного кольца. */
-#define OMNIA_RADIO_PACE_CHUNK_BYTES      4096U
 #define OMNIA_RADIO_PACE_DELAY_MS         1U
 
 /* Возвращает размер порции байт для esp_http_client_read() (0 = подождать
- * OMNIA_RADIO_PACE_DELAY_MS мс). При ring_free < high_free_bytes выставляет
- * *paced = true, чтобы цикл выдерживал короткий 1-мс шаг между чтениями. */
+ * OMNIA_RADIO_PACE_DELAY_MS мс). Пока ring_free >= max_read_bytes (16384 Б),
+ * всегда возвращает полные max_read_bytes без дробления и без пауз. В хвосте
+ * перед полным заполнением (MIN_BYTES <= ring_free < max_read_bytes) читает
+ * ровно ring_free, чтобы HTTP_EVENT_ON_DATA не блокировался. */
 static inline size_t omnia_radio_pace_read_len(size_t ring_free,
-                                               size_t high_free_bytes,
-                                               size_t max_read_bytes,
-                                               bool *paced)
+                                               size_t max_read_bytes)
 {
-    if (paced) *paced = false;
     if (max_read_bytes == 0U || ring_free < OMNIA_RADIO_PACE_MIN_BYTES) {
         return 0U;
     }
-    size_t len = max_read_bytes;
-    if (ring_free < high_free_bytes) {
-        if (len > OMNIA_RADIO_PACE_CHUNK_BYTES) {
-            len = OMNIA_RADIO_PACE_CHUNK_BYTES;
-        }
-        if (paced) *paced = true;
+    return (ring_free >= max_read_bytes) ? max_read_bytes : ring_free;
+}
+
+/* Возвращает true, если переход current_url -> next_url образует 1-шаговый
+ * (A -> A) или 2-шаговый (A -> B -> A, например https <-> http) цикл. */
+static inline bool omnia_radio_is_redirect_loop(const char *prev_url,
+                                                const char *current_url,
+                                                const char *next_url)
+{
+    if (!next_url || next_url[0] == '\0') return false;
+    if (current_url && strcmp(next_url, current_url) == 0) return true;
+    if (prev_url && prev_url[0] != '\0' && strcmp(next_url, prev_url) == 0) {
+        return true;
     }
-    if (len > ring_free) len = ring_free;
-    return len;
+    return false;
 }
 
 /* Отслеживание валидных декодированных аудиофреймов именно из НОВОГО

@@ -45,19 +45,12 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_opus_decoder.cpp
     esp32/web/omnia_vorbis_decoder.cpp
     esp32/third_party/faad2/neaacdec.cpp
+    esp32/third_party/flac_decoder/flac_decoder.cpp
     esp32/third_party/opus_decoder/opus_decoder.cpp
     esp32/third_party/opus_decoder/celt.cpp
     esp32/third_party/opus_decoder/silk.cpp
     esp32/third_party/vorbis_decoder/vorbis_decoder.cpp
-    esp32/third_party/micro_flac/flac_decoder.cpp
-    esp32/third_party/micro_flac/frame_header.cpp
-    esp32/third_party/micro_flac/decorrelation.cpp
-    esp32/third_party/micro_flac/lpc.cpp
-    esp32/third_party/micro_flac/pcm_packing.cpp
-    esp32/third_party/micro_flac/crc.cpp
     esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp
-    esp32/third_party/micro_flac/xtensa/lpc_32_xtensa.S
-    esp32/third_party/micro_flac/xtensa/lpc_64_xtensa.S
 )
 
 # Публичные заголовки компонента

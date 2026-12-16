@@ -3,7 +3,7 @@
  * FLAC/AAC-плагинов (Stage-2, §5.1a).
  *
  * Плагины лежат рядом с контроллером (src/esp32/web/), но собраны как
- * C++ (vendored micro_flac / libfaad2). Контроллер (C) получает указатели
+ * C++ (vendored flac_decoder / opus_decoder / vorbis_decoder / libfaad2). Контроллер (C) получает указатели
  * через extern "C"-доступники: один плагин на сессию, состояние живёт
  * в плагине до reset()/смены поколения.
  */
@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-/* FLAC: native fLaC и Ogg-FLAC, 16/24 бит (micro_flac, Apache-2.0). */
+/* FLAC: native fLaC и Ogg-FLAC, 16/24 бит (flac_decoder + micro_ogg, PSRAM). */
 const omnia_decoder_ops_t *omnia_flac_ops(void);
 
 /* AAC / HE-AAC ADTS (libfaad2, GPLv2): 16 бит, SBR/PS-частота из кадра. */
