@@ -216,6 +216,51 @@ g++ -O1 -Wall -Wextra -Isrc/esp32/web \
   -o /tmp/omnia-test-flac
 /tmp/omnia-test-flac
 
+echo "== Host: Ogg-FLAC main-loop FLAC_DECODER_END_OF_STREAM (unit, без EOF) =="
+rm -rf /tmp/omnia-flac-eos-mock
+mkdir -p /tmp/omnia-flac-eos-mock/web /tmp/omnia-flac-eos-mock/third_party/micro_flac
+cp src/esp32/web/omnia_flac_decoder.cpp /tmp/omnia-flac-eos-mock/web/
+cp tests/stubs/flac_eos/flac_decoder.h /tmp/omnia-flac-eos-mock/third_party/micro_flac/
+g++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-exceptions -fno-rtti \
+  -Wall -Wextra -Werror -I/tmp/omnia-flac-eos-mock/web -Isrc/esp32/web \
+  tests/test_flac_ogg_eos_unit.cpp -o /tmp/omnia-test-flac-eos-unit
+/tmp/omnia-test-flac-eos-unit
+
+echo "== Host: Ogg Opus и Ogg Vorbis плагины (ASan/UBSan, строго PSRAM, 0 утечек) =="
+OV_FLAGS="-std=gnu++17 -O1 -g -fno-exceptions -fno-rtti -fsanitize=address,undefined -fno-sanitize-recover=all -DOMNIA_PSRAM_TEST_HOOK -Isrc/esp32/web -Isrc/esp32/include -Isrc/esp32/third_party"
+g++ $OV_FLAGS -Wall -Wextra -Werror \
+  -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-type-limits \
+  -Wno-missing-field-initializers -Wno-implicit-fallthrough -Wno-narrowing \
+  -Wno-unused-but-set-variable -Wno-unused-variable -Wno-maybe-uninitialized \
+  -Wno-array-bounds -Wno-shift-negative-value -Wno-parentheses -Wno-strict-aliasing \
+  -c src/esp32/third_party/opus_decoder/opus_decoder.cpp -o /tmp/omnia-opus-core.o
+g++ $OV_FLAGS -Wall -Wextra -Werror \
+  -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-type-limits \
+  -Wno-missing-field-initializers -Wno-implicit-fallthrough -Wno-narrowing \
+  -Wno-unused-but-set-variable -Wno-unused-variable -Wno-maybe-uninitialized \
+  -Wno-array-bounds -Wno-shift-negative-value -Wno-parentheses -Wno-strict-aliasing \
+  -c src/esp32/third_party/opus_decoder/celt.cpp -o /tmp/omnia-opus-celt.o
+g++ $OV_FLAGS -Wall -Wextra -Werror \
+  -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-type-limits \
+  -Wno-missing-field-initializers -Wno-implicit-fallthrough -Wno-narrowing \
+  -Wno-unused-but-set-variable -Wno-unused-variable -Wno-maybe-uninitialized \
+  -Wno-array-bounds -Wno-shift-negative-value -Wno-parentheses -Wno-strict-aliasing \
+  -c src/esp32/third_party/opus_decoder/silk.cpp -o /tmp/omnia-opus-silk.o
+g++ $OV_FLAGS -Wall -Wextra -Werror \
+  -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-type-limits \
+  -Wno-missing-field-initializers -Wno-implicit-fallthrough -Wno-narrowing \
+  -Wno-unused-but-set-variable -Wno-unused-variable -Wno-maybe-uninitialized \
+  -Wno-array-bounds -Wno-shift-negative-value -Wno-parentheses -Wno-strict-aliasing \
+  -c src/esp32/third_party/vorbis_decoder/vorbis_decoder.cpp -o /tmp/omnia-vorbis-core.o
+g++ $OV_FLAGS -Wall -Wextra -Werror \
+  tests/test_opus_vorbis_decoders.cpp \
+  src/esp32/web/omnia_opus_decoder.cpp \
+  src/esp32/web/omnia_vorbis_decoder.cpp \
+  src/esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp \
+  /tmp/omnia-opus-core.o /tmp/omnia-opus-celt.o /tmp/omnia-opus-silk.o /tmp/omnia-vorbis-core.o \
+  -lm -o /tmp/omnia-test-opus-vorbis
+/tmp/omnia-test-opus-vorbis
+
 echo "== Host: AAC/HE-AAC плагин (ADTS, SBR-частоты 22.05→44.1 / 24→48) =="
 # libfaad2 (вендор) собирается отдельно с приглушёнными предупреждениями:
 # это сторонний код, его -Wall/-Werror не является контрактом проекта.

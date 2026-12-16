@@ -85,6 +85,10 @@ assert(html.includes('<option value="append">Добавить к текущем�
 assert(html.includes('<option value="replace">Заменить текущий</option>'),
   'replace mode offered explicitly');
 assert(html.includes('"?mode=" + mode'), 'import request carries ?mode=');
+assert(html.includes('<option value="opus">Opus</option>'), 'Opus filter option exists');
+assert(html.includes('<option value="vorbis">Vorbis</option>'), 'Vorbis filter option exists');
+assert(html.includes('id="radioBufferSel"'), 'radioBufferSel select exists');
+assert(html.includes('value="1500" selected'), '1500 ms balanced preset is default');
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -255,6 +259,14 @@ vm.runInContext(`(async () => {
     bits_per_sample:16, bitrate_kbps:320, sample_rate_hz:44100};
   renderPlayer();
   assert.equal($('pCodec').textContent, 'MP3 • 320 KBPS • 44.1 КГЦ');
+  radioData = {state:'playing', station:'Opus FM', title:'', codec:'OPUS',
+    bits_per_sample:16, bitrate_kbps:128, sample_rate_hz:48000};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'OPUS • 128 KBPS • 48.0 КГЦ');
+  radioData = {state:'playing', station:'Vorbis FM', title:'', codec:'VORBIS',
+    bits_per_sample:16, bitrate_kbps:192, sample_rate_hz:44100};
+  renderPlayer();
+  assert.equal($('pCodec').textContent, 'VORBIS • 192 KBPS • 44.1 КГЦ');
   radioData = {state:'stopped', station:'', title:''};
   renderPlayer();
   assert.equal($('pCodec').textContent, 'PCM 24-bit');

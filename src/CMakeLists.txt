@@ -22,3 +22,14 @@ idf_component_register(
 
 # Оптимизация приложения; LTO задаётся в корневом CMakeLists.txt для всего образа.
 target_compile_options(${COMPONENT_LIB} PRIVATE -O3)
+
+# Вендорные декодеры Opus/Vorbis (Xiph.Org/schreibfaul1): глушим только
+# безобидные предупреждения стороннего кода, сохраняя строгие флаги для OMNIA.
+set_source_files_properties(
+    esp32/third_party/opus_decoder/opus_decoder.cpp
+    esp32/third_party/opus_decoder/celt.cpp
+    esp32/third_party/opus_decoder/silk.cpp
+    esp32/third_party/vorbis_decoder/vorbis_decoder.cpp
+    PROPERTIES COMPILE_OPTIONS
+    "-Wno-unused-parameter;-Wno-sign-compare;-Wno-unused-variable;-Wno-unused-function;-Wno-unused-but-set-variable;-Wno-maybe-uninitialized;-Wno-narrowing;-Wno-implicit-fallthrough;-Wno-switch;-Wno-class-memaccess;-Wno-format;-Wno-shift-negative-value;-Wno-parentheses;-Wno-type-limits;-Wno-array-bounds;-Wno-missing-field-initializers"
+)

@@ -22,6 +22,14 @@ const omnia_decoder_ops_t *omnia_flac_ops(void);
 /* AAC / HE-AAC ADTS (libfaad2, GPLv2): 16 бит, SBR/PS-частота из кадра. */
 const omnia_decoder_ops_t *omnia_aac_ops(void);
 
+/* Ogg Opus (OpusHead, SILK/CELT/Hybrid, BSD-3-Clause): 48 кГц в 24/32-бит PCM,
+ * все рабочие буферы — строго в Octal PSRAM. */
+const omnia_decoder_ops_t *omnia_opus_ops(void);
+
+/* Ogg Vorbis (\x01vorbis, fixed-point Tremor, BSD-3-Clause): 16-бит в int32 PCM,
+ * все рабочие буферы — строго в Octal PSRAM. */
+const omnia_decoder_ops_t *omnia_vorbis_ops(void);
+
 #ifdef __cplusplus
 }
 #endif

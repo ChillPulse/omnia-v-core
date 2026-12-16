@@ -339,6 +339,29 @@ static void test_ogg_midstream_bos_recovery(void)
     }
 }
 
+/* 6+ подряд сцеплённых треков Ogg-FLAC (SECTOR Classical): аудио-страница
+ * без EOS + отдельная пустая EOS-страница + новый serial. */
+static void test_ogg_six_tracks_separate_eos(void)
+{
+    const auto seg = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(!seg.empty(), "фикстура для 6 треков");
+    std::vector<uint8_t> data;
+    for (uint32_t t = 0; t < 6U; ++t) {
+        auto s = seg;
+        ogg_clear_eos(s);
+        ogg_patch_serial(s, 0xA0000001U + t);
+        const auto eos = ogg_make_empty_eos(0xA0000001U + t, 3U);
+        data.insert(data.end(), s.begin(), s.end());
+        data.insert(data.end(), eos.begin(), eos.end());
+    }
+    const DecodeRun run = run_stream(omnia_flac_ops(), data, 257U);
+    CHECK(!run.saw_eof, "6 треков Ogg-FLAC: без EOF");
+    CHECK(!run.saw_error, "6 треков Ogg-FLAC: без ERROR");
+    CHECK(run.pcm.size() == 6U * EXPECTED_TONE_44K1_16_OGG_LEN,
+          "6 треков Ogg-FLAC: PCM всех 6 треков");
+    printf("  Ogg-FLAC 6 треков с отдельным EOS: %zu фреймов\n", run.pcm.size() / 2);
+}
+
 static void test_rate_22050(void)
 {
     const auto data = read_file("tests/fixtures/tone_22k05_16.flac");
@@ -423,6 +446,7 @@ int main(void)
     test_ogg_eos_segment_restart();
     test_ogg_chained_new_serial_and_zero_eos();
     test_ogg_midstream_bos_recovery();
+    test_ogg_six_tracks_separate_eos();
     test_rate_22050();
     test_junk_prefix_rejected();
     test_corrupt_middle_tolerated();

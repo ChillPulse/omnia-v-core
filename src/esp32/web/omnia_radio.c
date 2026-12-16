@@ -95,6 +95,9 @@ static const char *TAG = "omnia_radio";
  * мог успеть съесть сигнатуру no-sync-сбросом, а решение «по 4 баям» было
  * неверным для Ogg-FLAC станций (SECTOR). */
 #define RADIO_CODEC_DETECT_MIN_BYTES   128U
+/* Максимальная глубина сканирования первых страниц OggS (fLaC / OpusHead /
+ * \x01vorbis): при 255 сегментах в таблице BOS-заголовок может достигать 282 Б. */
+#define RADIO_OGG_DETECT_MAX_BYTES     512U
 /* Этап 2.1 (защита task_wdt): радио-декодер на Core 1 уступает ядру не чаще
  * 1 раза в 250 мс — этого с 20-кратным запасом хватает для сброса task_wdt
  * на IDLE1 с порогом 5 с. Пауза НЕ чаще 250 мс критична: при
@@ -169,9 +172,43 @@ EXT_RAM_BSS_ATTR static mp3dec_t s_mp3;
 typedef enum {
     SESSION_UNKNOWN = 0,  /* сигнатура ещё не увидена */
     SESSION_MP3,          /* minimp3-путь (без изменений) */
-    SESSION_FLAC,          /* плагин micro_flac */
-    SESSION_AAC            /* плагин libfaad2 */
+    SESSION_FLAC,         /* плагин micro_flac */
+    SESSION_AAC,          /* плагин libfaad2 */
+    SESSION_OPUS,         /* плагин Ogg Opus (SILK/CELT/Hybrid, PSRAM) */
+    SESSION_VORBIS        /* плагин Ogg Vorbis (Tremor, PSRAM) */
 } session_codec_t;
+
+static inline bool session_is_ogg(session_codec_t c)
+{
+    return c == SESSION_FLAC || c == SESSION_OPUS || c == SESSION_VORBIS;
+}
+
+static inline bool session_is_plugin(session_codec_t c)
+{
+    return c == SESSION_FLAC || c == SESSION_AAC ||
+           c == SESSION_OPUS || c == SESSION_VORBIS;
+}
+
+static inline const char *session_codec_name(session_codec_t c)
+{
+    switch (c) {
+    case SESSION_MP3:    return "MP3";
+    case SESSION_FLAC:   return "FLAC";
+    case SESSION_AAC:    return "AAC";
+    case SESSION_OPUS:   return "OPUS";
+    case SESSION_VORBIS: return "VORBIS";
+    default:             return "UNKNOWN";
+    }
+}
+
+static inline void expand_mono_s32_inplace(int32_t *buf, size_t frames)
+{
+    for (size_t i = frames; i-- > 0U;) {
+        const int32_t s = buf[i];
+        buf[i * 2U] = s;
+        buf[i * 2U + 1U] = s;
+    }
+}
 static session_codec_t s_session_codec;
 static const omnia_decoder_ops_t *s_plugin_ops;
 static omnia_decoder_format_t s_plugin_format;
@@ -550,22 +587,18 @@ static bool content_type_is_unsupported(const char *content_type)
 {
     if (!content_type || !*content_type) return false;
     if (text_starts_ci(content_type, "audio/")) {
-        /* Stage-2 (§5.1a): MP3 + AAC/HE-AAC + FLAC проходят; остальное
-         * (opus, webm, прочее audio-*) отсекается до чтения тела. */
-        /* Хотфикс: audio/ogg — так Icecast отдаёт Ogg-FLAC (SECTOR Space /
-         * Progressive / Classical): старый отказ «требуется MP3» на нём был
-         * ложным. Контейнер подтверждает байтовая детекция OggS + fLaC
-         * (см. RADIO_CODEC_DETECT_MIN_BYTES); прочий Ogg (Vorbis/Opus)
-         * отсекается там же по отсутствию сигнатуры fLaC. */
+        /* Поддерживаем MP3, AAC/HE-AAC, FLAC, Ogg (FLAC/Opus/Vorbis), Opus и Vorbis;
+         * прочие экзотические audio-* (напр. webm) отсекаются до чтения тела. */
         return !text_contains_ci(content_type, "mpeg") &&
                !text_contains_ci(content_type, "mp3") &&
                !text_contains_ci(content_type, "mpg") &&
                !text_contains_ci(content_type, "flac") &&
                !text_contains_ci(content_type, "aac") &&
+               !text_contains_ci(content_type, "opus") &&
+               !text_contains_ci(content_type, "vorbis") &&
                !text_contains_ci(content_type, "ogg");
     }
-    if (text_contains_ci(content_type, "video/") ||
-        text_contains_ci(content_type, "application/opus")) return true;
+    if (text_contains_ci(content_type, "video/")) return true;
     /* application/ogg (Ogg-FLAC), application/aac, application/flac —
      * контейнер подтверждает байтовая детекция в задаче декодера.
      * Хотфикс: audio/ogg (см. ветку audio/ выше) проходит так же —
@@ -737,14 +770,21 @@ static session_codec_t detect_session_codec(const char *content_type,
         if (b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C')
             return SESSION_FLAC;
         if (b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S') {
-            /* Ogg-FLAC: 'fLaC' внутри первых512 байт (BOS-пакет маппинга).
-             * Прочий Ogg (Vorbis/Opus) не распознаётся — поток уйдёт в
-             * стартовый лимит с внятной причиной. */
-            const size_t lim = (n < 512U) ? n : 512U;
-            for (size_t i = 0; i + 4U <= lim; ++i) {
+            /* Различаем кодек внутри первых страниц OggS (до 512 Б):
+             *  - Ogg-FLAC:   'fLaC' (внутри BOS-пакета 0x7F 'F''L''A''C'… или raw)
+             *  - Ogg-Opus:   'OpusHead' (RFC 7845)
+             *  - Ogg-Vorbis: '\x01vorbis' (Vorbis I identification header) */
+            const size_t lim = (n < RADIO_OGG_DETECT_MAX_BYTES)
+                                   ? n : RADIO_OGG_DETECT_MAX_BYTES;
+            for (size_t i = 4U; i + 4U <= lim; ++i) {
                 if (b[i] == 'f' && b[i + 1] == 'L' && b[i + 2] == 'a' &&
                     b[i + 3] == 'C')
                     return SESSION_FLAC;
+                if (i + 8U <= lim && memcmp(b + i, "OpusHead", 8U) == 0)
+                    return SESSION_OPUS;
+                if (i + 7U <= lim && b[i] == 0x01U &&
+                    memcmp(b + i + 1U, "vorbis", 6U) == 0)
+                    return SESSION_VORBIS;
             }
             return SESSION_UNKNOWN;
         }
@@ -777,10 +817,16 @@ static session_codec_t detect_session_codec(const char *content_type,
         /* MIME audio/aac/aacp с метаданными/мусором до первого ADTS —
          * всё равно AAC (не MP3): плагин сожжёт мусор до синхра. */
         if (content_aac) return SESSION_AAC;
+        if (content_type) {
+            if (text_contains_ci(content_type, "opus")) return SESSION_OPUS;
+            if (text_contains_ci(content_type, "vorbis")) return SESSION_VORBIS;
+        }
         return SESSION_UNKNOWN;
     }
     if (content_type) {
         if (text_contains_ci(content_type, "flac")) return SESSION_FLAC;
+        if (text_contains_ci(content_type, "opus")) return SESSION_OPUS;
+        if (text_contains_ci(content_type, "vorbis")) return SESSION_VORBIS;
         if (text_contains_ci(content_type, "aac")) return SESSION_AAC;
         if (text_contains_ci(content_type, "mpeg") ||
             text_contains_ci(content_type, "mp3"))
@@ -843,6 +889,7 @@ static void radio_decoder_task(void *arg)
             pcm_frames_prev = 0;
             compressed_prev_used = 0;
             s_resample_in_hz = 0U;
+            if (s_plugin_ops) s_plugin_ops->reset(NULL);
             s_plugin_ops = NULL;
             s_session_codec = SESSION_UNKNOWN;
             memset(&s_plugin_format, 0, sizeof(s_plugin_format));
@@ -873,7 +920,7 @@ static void radio_decoder_task(void *arg)
         decoder_yield_if_due(&last_yield_us);
 
         bool eof = false;
-        const bool use_large_window = (s_session_codec == SESSION_FLAC);
+        const bool use_large_window = session_is_ogg(s_session_codec);
         uint8_t *const decode_window = use_large_window ? s_plugin_window : s_decode_window;
         const size_t window_cap = use_large_window
             ? sizeof(s_plugin_window) : sizeof(s_decode_window);
@@ -909,13 +956,12 @@ static void radio_decoder_task(void *arg)
             case OMNIA_WD_EXPIRED:
                 if (s_session_codec == SESSION_UNKNOWN) {
                     fail_stream(generation,
-                        "Неподдерживаемый кодек: радиопоток не распознан (MP3/AAC/FLAC)");
+                        "Неподдерживаемый кодек: радиопоток не распознан (MP3/AAC/FLAC/Opus/Vorbis)");
                 } else {
                     char fail_msg[128];
                     snprintf(fail_msg, sizeof(fail_msg),
                              "Старт эфира не удался: звук не пошёл за 10 с (кодек %s не вышел на порог)",
-                             s_session_codec == SESSION_MP3 ? "MP3" :
-                             (s_session_codec == SESSION_FLAC ? "FLAC" : "AAC"));
+                             session_codec_name(s_session_codec));
                     fail_stream(generation, fail_msg);
                 }
                 continue;
@@ -997,7 +1043,7 @@ static void radio_decoder_task(void *arg)
         if (available == 0U) {
             /* Дорабатываем хвост ogg_stash_ (в т.ч. финальный пакет перед EOS)
              * даже когда сжатое кольцо временно опустело. */
-            if (s_session_codec == SESSION_FLAC && s_plugin_ops && plugin_drain_pending) {
+            if (session_is_ogg(s_session_codec) && s_plugin_ops && plugin_drain_pending) {
                 size_t consumed = 0U;
                 size_t produced = 0U;
                 const omnia_decoder_result_t res = s_plugin_ops->decode_chunk(
@@ -1013,6 +1059,8 @@ static void radio_decoder_task(void *arg)
                     continue;
                 }
                 if (produced > 0U) {
+                    if (s_plugin_format.channels == 1U)
+                        expand_mono_s32_inplace(s_plugin_out, produced);
                     omnia_bitrate_add_stream(&bitrate, 0U, produced,
                                              s_plugin_format.sample_rate_hz);
                     write_pcm_s32(s_plugin_out, produced,
@@ -1026,7 +1074,7 @@ static void radio_decoder_task(void *arg)
              * when EOF followed an exact frame boundary with no tail bytes. */
             if (eof) {
                 mp3dec_init(&s_mp3);
-                if (s_session_codec == SESSION_FLAC && s_plugin_ops) {
+                if (session_is_ogg(s_session_codec) && s_plugin_ops) {
                     s_plugin_ops->reset(NULL);
                     plugin_drain_pending = false;
                 }
@@ -1057,9 +1105,11 @@ static void radio_decoder_task(void *arg)
             id3_skip_remaining == 0U) {
             s_session_codec = detect_session_codec(s_parser.content_type,
                                                    decode_window, available);
-            if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
-                s_plugin_ops = (s_session_codec == SESSION_FLAC)
-                    ? omnia_flac_ops() : omnia_aac_ops();
+            if (session_is_plugin(s_session_codec)) {
+                if (s_session_codec == SESSION_FLAC) s_plugin_ops = omnia_flac_ops();
+                else if (s_session_codec == SESSION_AAC) s_plugin_ops = omnia_aac_ops();
+                else if (s_session_codec == SESSION_OPUS) s_plugin_ops = omnia_opus_ops();
+                else s_plugin_ops = omnia_vorbis_ops();
                 s_plugin_ops->reset(NULL);
                 memset(&s_plugin_format, 0, sizeof(s_plugin_format));
                 omnia_bitrate_set_mode(&bitrate,
@@ -1071,10 +1121,17 @@ static void radio_decoder_task(void *arg)
             } else if (s_session_codec == SESSION_MP3) {
                 omnia_bitrate_set_mode(&bitrate, OMNIA_BR_MODE_MP3);
                 ESP_LOGI(TAG, "Кодек сессии: MP3 (minimp3)");
+            } else if (!eof && available >= 4U && available < RADIO_OGG_DETECT_MAX_BYTES &&
+                       decode_window[0] == 'O' && decode_window[1] == 'g' &&
+                       decode_window[2] == 'g' && decode_window[3] == 'S') {
+                /* Длинная BOS-страница OggS (до 282 Б заголовка): ждём до 512 Б,
+                 * чтобы minimp3 no-sync не откусил 'OggS' до прихода OpusHead/fLaC/vorbis. */
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+                continue;
             }
         }
 
-        if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
+        if (session_is_plugin(s_session_codec)) {
             size_t consumed = 0;
             size_t produced = 0;
             const omnia_decoder_result_t res = s_plugin_ops->decode_chunk(
@@ -1084,7 +1141,8 @@ static void radio_decoder_task(void *arg)
             decoder_yield_if_due(&last_yield_us);
             if (consumed > 0U && !compressed_ring_consume(consumed, generation))
                 continue;
-            plugin_drain_pending = (produced > 0U || res == OMNIA_DECODER_FORMAT_CHANGED);
+            plugin_drain_pending = (produced > 0U || res == OMNIA_DECODER_FORMAT_CHANGED ||
+                                    (s_session_codec == SESSION_OPUS && consumed > 0U));
             if (res == OMNIA_DECODER_FORMAT_CHANGED) {
                 ESP_LOGI(TAG, "Формат %s: %lu Гц, %u бит, %u ch",
                          s_plugin_ops->name,
@@ -1095,17 +1153,17 @@ static void radio_decoder_task(void *arg)
                 /* §5.6: полная нативная частота декодера — в статус/UI. */
                 s_state.sample_rate_hz = s_plugin_format.sample_rate_hz;
                 /* Этап 2.1: реальная входная битность из заголовка формата
-                 * (STREAMINFO FLAC / профиль AAC → 16 или 24 бит). */
+                 * (STREAMINFO FLAC / профиль AAC / Opus / Vorbis). */
                 s_state.bits_per_sample = (uint8_t)s_plugin_format.valid_bits;
                 copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
                 portEXIT_CRITICAL(&s_state_mux);
             }
-            /* Стабильный KBPS: AAC берёт точный icy-br (без перезаписи шумом),
-             * FLAC и AAC без icy-br — скользящее 5-с окно по длительности PCM
-             * (не wall-clock пачкам) с округлением до 5–10 kbps. Метаданные
-             * заголовка FLAC (FORMAT_CHANGED, напр. APIC) в битрейт не считаем. */
+            /* Стабильный KBPS: AAC/Opus/Vorbis берут точный icy-br (без шума),
+             * FLAC и потоки без icy-br — скользящее 5-с окно по длительности PCM
+             * с округлением до 5–10 kbps. Метаданные заголовков Ogg/FLAC в
+             * битрейт не считаем. */
             const bool count_bytes = (s_plugin_format.sample_rate_hz > 0U) &&
-                !(s_session_codec == SESSION_FLAC && res == OMNIA_DECODER_FORMAT_CHANGED);
+                !(session_is_ogg(s_session_codec) && res == OMNIA_DECODER_FORMAT_CHANGED);
             omnia_bitrate_add_stream(&bitrate, count_bytes ? consumed : 0U,
                                      produced, s_plugin_format.sample_rate_hz);
             const uint16_t est_kbps = omnia_bitrate_kbps(&bitrate);
@@ -1116,18 +1174,33 @@ static void radio_decoder_task(void *arg)
                 portEXIT_CRITICAL(&s_state_mux);
             }
             if (produced > 0U) {
+                if (s_plugin_format.channels == 1U)
+                    expand_mono_s32_inplace(s_plugin_out, produced);
                 write_pcm_s32(s_plugin_out, produced,
                               s_plugin_format.sample_rate_hz, generation,
                               &pcm_stream_ready);
                 if (!stream_active(generation)) continue;
             }
             switch (res) {
-            case OMNIA_DECODER_ERROR:
-                fail_stream(generation, (s_session_codec == SESSION_FLAC)
-                    ? "FLAC-поток повреждён или не декодируется"
-                    : "AAC-поток повреждён или не декодируется");
+            case OMNIA_DECODER_ERROR: {
+                char err_msg[96];
+                snprintf(err_msg, sizeof(err_msg),
+                         "%s-поток повреждён или не декодируется",
+                         session_codec_name(s_session_codec));
+                fail_stream(generation, err_msg);
                 continue;
+            }
             case OMNIA_DECODER_EOF:
+                if (session_is_ogg(s_session_codec)) {
+                    /* Межкодековый переход на границе OggS BOS (напр. Opus -> Vorbis
+                     * в одном HTTP-потоке): передетекция следующего сегмента без
+                     * разрыва соединения и сброса PCM-подушки. */
+                    s_plugin_ops->reset(NULL);
+                    s_plugin_ops = NULL;
+                    s_session_codec = SESSION_UNKNOWN;
+                    memset(&s_plugin_format, 0, sizeof(s_plugin_format));
+                    plugin_drain_pending = false;
+                }
                 continue;  /* конец потока: ждём закрытия/Auto-Heal */
             default:
                 break;
@@ -1468,7 +1541,7 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
                 }
                 if (content_type_is_unsupported(s_parser.content_type)) {
                     (void)record_stream_error(s_worker.generation,
-                                              "Кодек станции не поддерживается; требуется MP3");
+                                              "Кодек станции не поддерживается (MP3/AAC/FLAC/Opus/Vorbis)");
                     return ESP_ERR_NOT_SUPPORTED;
                 }
             }
@@ -1585,29 +1658,33 @@ static unsigned gapless_reconnect_delay(void)
     return delay_ms;
 }
 
-/* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US сбрасывает
- * счётчик autoheal: лимит 5 попыток действует только на подряд идущие ошибки,
- * а сессия с разовыми обрывами лечится бесконечно (autoheal 24/7). */
-static void note_playback_health(int64_t *healthy_since_us, unsigned *retries)
+/* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US (10 с)
+ * гарантированно сбрасывает счётчик Auto-Heal в 0/5: лимит 5 попыток
+ * действует только на подряд идущие ошибки, а плановые переподключения
+ * Icecast за много часов работы никогда не останавливают эфир (24/7). */
+static bool note_playback_health(int64_t *healthy_since_us, unsigned *retries)
 {
     const int64_t now = esp_timer_get_time();
     if (!playback_healthy()) {
         *healthy_since_us = 0;
-        return;
+        return false;
     }
     if (*healthy_since_us == 0) {
         *healthy_since_us = now;
-        return;
+        return false;
     }
     if (now - *healthy_since_us >= RADIO_AUTO_HEAL_HEALTHY_RESET_US) {
         if (*retries != 0U) {
             ESP_LOGI(TAG, "Radio Auto-Heal: %ld с здорового воспроизведения — "
-                     "счётчик переподключений сброшен",
-                     (long)((now - *healthy_since_us) / 1000000LL));
+                     "счётчик переподключений сброшен (%u -> 0/%u)",
+                     (long)((now - *healthy_since_us) / 1000000LL),
+                     *retries, RADIO_AUTO_HEAL_MAX_RETRIES);
         }
         *retries = 0U;
         *healthy_since_us = now;
+        return true;
     }
+    return false;
 }
 
 static bool autoheal_wait(uint32_t generation, unsigned *retries,
@@ -1749,7 +1826,7 @@ static void run_station(const radio_cmd_t *cmd)
             (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
             (void)esp_http_client_set_header(client, "Pragma", "no-cache");
             (void)esp_http_client_set_header(client, "Accept",
-                                             "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
+                                             "audio/flac,audio/ogg,audio/opus,audio/vorbis,audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
 
             /* Non-blocking session: esp_http_client_open() +
              * fetch_headers() + read() instead of a blocking perform().
@@ -1790,6 +1867,9 @@ static void run_station(const radio_cmd_t *cmd)
             }
             int status = esp_http_client_get_status_code(client);
             if (headers_done) {
+                const bool ok_status = (status >= 200 && status < 300) ||
+                    (status == 0 && s_worker.http_status >= 200 && s_worker.http_status < 300);
+                bool received_data = false;
                 int64_t last_data_us = esp_timer_get_time();
                 int64_t healthy_since_us = 0;
                 for (;;) {
@@ -1812,8 +1892,13 @@ static void run_station(const radio_cmd_t *cmd)
                         /* Аудит §3.6 (P1): короткий таймаут 200 мс (пауза
                          * сервера или полное PSRAM-кольцо) — рабочее состояние
                          * чтения, НЕ сетевая ошибка. Фатально только молчание
-                         * дольше 8 с подряд; в это окно считается здоровье. */
-                        note_playback_health(&healthy_since_us, &reconnect_retries);
+                         * дольше 8 с подряд; в это окно считается здоровье,
+                         * только если новое 2xx-соединение уже отдало байты. */
+                        if (ok_status && received_data &&
+                            note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                            redirect_hops = 0U;
+                            s_last_gapless_reconnect_us = 0;
+                        }
                         if (esp_timer_get_time() - last_data_us >=
                             RADIO_HTTP_STALL_TIMEOUT_US) {
                             body_result = -ESP_ERR_HTTP_EAGAIN;
@@ -1823,10 +1908,22 @@ static void run_station(const radio_cmd_t *cmd)
                         }
                         continue;
                     }
-                    note_playback_health(&healthy_since_us, &reconnect_retries);
                     if (n > 0) {
+                        received_data = true;
                         last_data_us = esp_timer_get_time();
+                        if (ok_status &&
+                            note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                            redirect_hops = 0U;
+                            s_last_gapless_reconnect_us = 0;
+                        }
                         continue;
+                    }
+                    /* Перед выходом по FIN/разрыву засчитываем накопленные ≥10 с
+                     * стабильного звука, чтобы счётчик обнулился в 0/5 до autoheal_wait. */
+                    if (ok_status && received_data &&
+                        note_playback_health(&healthy_since_us, &reconnect_retries)) {
+                        redirect_hops = 0U;
+                        s_last_gapless_reconnect_us = 0;
                     }
                     /* n == 0: реальное закрытие сокета сервером (FIN). */
                     if (n < 0) body_result = n;

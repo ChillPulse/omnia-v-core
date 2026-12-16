@@ -100,6 +100,9 @@ void      omnia_audio_pcm_stream_reset(bool accept_writes);
 bool      omnia_audio_pcm_is_buffering(void);
 /* Текущее заполнение PCM-кольца в стерео-кадрах (диагностика buffering-стадий). */
 size_t    omnia_audio_pcm_filled_frames(void);
+/* Настраиваемый стартовый/восстановительный порог PCM-буфера (600/1500/2500 мс). */
+void      omnia_audio_set_prebuffer_ms(uint32_t ms);
+uint32_t  omnia_audio_get_prebuffer_ms(void);
 
 /* ── Адресная подсветка 12x WS2812 и кардиоритм Standby «lub-dub» (RMT TX) ── */
 typedef enum {

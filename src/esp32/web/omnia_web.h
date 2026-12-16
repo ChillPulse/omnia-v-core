@@ -47,6 +47,11 @@ void omnia_web_set_autoplay(bool on);
 uint8_t omnia_web_last_source(void);
 void omnia_web_save_last_source(uint8_t src);
 
+/* Сетевой буфер радио (NVS omnia_cfg/radio_buf_ms): 600 / 1500 (дефолт) / 2500 мс.
+ * Вызывать только со стека во внутренней SRAM (app_main / httpd). */
+uint16_t omnia_web_radio_buffer_ms(void);
+esp_err_t omnia_web_set_radio_buffer_ms(uint16_t ms);
+
 /* Разрешён ли Origin для WebSocket: свой адрес (IP, omnia.local, mDNS-имя)
  * либо localhost. Чужие origin отбиваются — это CSRF-защита WS-канала. */
 bool omnia_web_origin_allowed(const char *origin);
