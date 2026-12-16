@@ -423,17 +423,20 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
      * обрезан до 320 Б (полная копия — в /api/radio): это fallback подсветки,
      * а авторитетный ключ — station_id (16 hex). Worst-case JSON state ≈1.7 КБ
      * < 2048 (иначе snprintf вернёт обрезку и state уйдёт в 503). */
-    static char radio_requested_raw[320];
-    static char radio_requested_json[640];
-    static char radio_station_id[OMNIA_STATION_ID_CAP];
+    static EXT_RAM_BSS_ATTR char radio_requested_raw[320];
+    static EXT_RAM_BSS_ATTR char radio_requested_json[640];
+    static EXT_RAM_BSS_ATTR char radio_station_id[OMNIA_STATION_ID_CAP];
     omnia_radio_get_identity(radio_requested_raw, sizeof(radio_requested_raw),
                              radio_station_id, sizeof(radio_station_id));
     json_escape(radio_requested_raw, radio_requested_json,
                 sizeof(radio_requested_json));
 
     /* Этап 2.1: битность/битрейт активного эфира для «Сейчас играет»
-     * и бейджа в полном статусе (малый срез light их не несёт). */
-    omnia_radio_status_t radio_status;
+     * и бейджа в полном статусе (малый срез light их не несёт). Буфер вынесен
+     * в статик PSRAM (omnia_web_build_state вызывается только из задачи httpd
+     * — напрямую в h_state и через httpd_queue_work в WS), чтобы не класть
+     * ~2.5 КБ omnia_radio_status_t на 8-КБ стек httpd. */
+    static EXT_RAM_BSS_ATTR omnia_radio_status_t radio_status;
     omnia_radio_get_status(&radio_status);
     const char *wifi_state = wifi_state_name(wifi.state);
     int n;
@@ -688,7 +691,7 @@ static esp_err_t h_fs(httpd_req_t *req)
      * бы локальную частоту радио с реальным Fs AT32 — декодер продолжал бы
      * писать кадры старой частоты в перестроенный тракт. Единый контроллер
      * частоты: пока радио держит сессию (включая паузу) — отклоняем. */
-    omnia_radio_status_t radio;
+    static EXT_RAM_BSS_ATTR omnia_radio_status_t radio;
     omnia_radio_get_status(&radio);
     switch (radio.state) {
     case OMNIA_RADIO_CONNECTING:
@@ -1456,7 +1459,11 @@ esp_err_t omnia_web_start(void)
     }
     static bool tone_worker_started = false;
     if (!tone_worker_started) {
-        if (xTaskCreate(tone_start_task, "omnia_tone_start", 4096, NULL, 4, NULL) != pdPASS) {
+        static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_tone_stack[4096];
+        static StaticTask_t s_tone_tcb;
+        if (!xTaskCreateStatic(tone_start_task, "omnia_tone_start",
+                               sizeof(s_tone_stack) / sizeof(StackType_t),
+                               NULL, 4, s_tone_stack, &s_tone_tcb)) {
             ESP_LOGE(TAG, "не удалось создать воркер тона");
             return ESP_ERR_NO_MEM;
         }

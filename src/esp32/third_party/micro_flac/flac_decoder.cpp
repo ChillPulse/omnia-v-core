@@ -593,10 +593,27 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             }
 
             if (r == FLAC_DECODER_NEED_MORE_DATA) {
+                if (this->ogg_eos_seen_) {
+                    // Logical EOS already received: no more packets belong to
+                    // this logical bitstream, so drop any truncated tail and
+                    // return so decode_impl resets cleanly for the next OggS.
+                    this->ogg_stash_.clear();
+                    return FLAC_DECODER_NEED_MORE_DATA;
+                }
                 // Need more bytes: fall through and pull more from ogg demuxer.
+            } else if (r == FLAC_DECODER_END_OF_STREAM && this->ogg_eos_seen_) {
+                this->ogg_stash_.clear();
+                return FLAC_DECODER_NEED_MORE_DATA;
             } else {
                 return r; // SUCCESS / HEADER_READY / END_OF_STREAM / error
             }
+        }
+
+        if (this->ogg_eos_seen_) {
+            // Logical OggS EOS completed and ogg_stash_ is empty: yield back to
+            // decode_impl so it runs reset() before ogg_demuxer_ inspects the
+            // next chained OggS BOS page / serial number.
+            return FLAC_DECODER_NEED_MORE_DATA;
         }
 
         auto state = this->ogg_demuxer_->get_next_packet(input + bytes_consumed, remaining);
@@ -622,6 +639,12 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             this->last_ogg_sequence_ = h.page_sequence;
             this->last_ogg_header_type_ = h.header_type;
             this->last_ogg_segment_count_ = h.segment_count;
+            if (h.segment_count == 0U && (h.header_type & 0x04U) != 0U &&
+                state.result != micro_ogg::OGG_OK) {
+                // Empty 0-segment EOS page emits no packet; record EOS here so
+                // decode_impl can reset into the next chained OggS segment.
+                this->ogg_eos_seen_ = true;
+            }
         }
         bytes_consumed += state.bytes_consumed;
 
@@ -691,6 +714,14 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
                 }
                 if (k + 3 < scan_limit) {
                     bytes_consumed += k;   // NOTE: may be 0 (valid!)
+                    // New logical Ogg bitstream (BOS bit 0x02) — chained stream
+                    // without EOS or gapless TCP reconnect: return to decode_impl
+                    // so reset() parses 0x7F 'F''L''A''C' + STREAMINFO cleanly.
+                    if (k + 5 < r && (p[k + 5] & 0x02U) != 0U) {
+                        this->ogg_stash_.clear();
+                        this->ogg_eos_seen_ = true;
+                        return FLAC_DECODER_NEED_MORE_DATA;
+                    }
                     continue;
                 }
 
@@ -705,6 +736,36 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
 
         this->last_ogg_is_end_of_packet_ = state.packet.is_end_of_packet ? 1 : 0;
+        if (state.packet.is_bos && this->ogg_bos_processed_) {
+            // Chained Ogg-FLAC BOS arrived without a preceding EOS (under
+            // relaxed_stream_checks, e.g. page-boundary reconnect or encoder
+            // restart). Reset Ogg-FLAC header/frame state while keeping
+            // ogg_demuxer_ intact so this BOS packet (0x7F 'F''L''A''C' +
+            // STREAMINFO) parses cleanly instead of feeding into decode_native.
+            this->ogg_stash_.clear();
+            this->ogg_bos_processed_ = false;
+            this->ogg_bos_prefix_consumed_ = 0;
+            this->ogg_mapping_minor_ = 0;
+            this->ogg_header_packets_total_ = 0;
+            this->ogg_header_packets_remaining_ = 0;
+            this->ogg_header_packets_known_ = false;
+            this->detect_buffer_len_ = 0;
+            this->detect_buffer_fed_ = false;
+            this->decode_phase_ = DecodePhase::HEADER;
+            this->stream_info_ = FLACStreamInfo{};
+            this->curr_frame_block_size_ = 0;
+            this->curr_frame_channel_assign_ = 0;
+            this->curr_frame_bits_per_sample_ = 0;
+            this->bit_buffer_ = 0;
+            this->bit_buffer_length_ = 0;
+            this->out_of_data_ = false;
+            this->frame_ = FrameState{};
+            this->subframe_ = SubframeState{};
+            this->lpc_ = LpcState{};
+            this->residual_ = ResidualState{};
+            this->rice_ = RiceState{};
+            this->header_parse_ = HeaderParseState{};
+        }
         if (state.packet.is_eos && state.packet.is_last_on_page) {
             this->ogg_eos_seen_ = true;
         }
@@ -726,6 +787,9 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
 
         if (body_len == 0) {
+            if (this->ogg_eos_seen_) {
+                return FLAC_DECODER_NEED_MORE_DATA;
+            }
             if (bytes_consumed < input_len) {
                 continue;
             }
@@ -821,6 +885,10 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             return this->set_fatal_error(r);
         }
 
+        if (r == FLAC_DECODER_END_OF_STREAM && this->ogg_eos_seen_) {
+            this->ogg_stash_.clear();
+            return FLAC_DECODER_NEED_MORE_DATA;
+        }
         return r; // SUCCESS / HEADER_READY / END_OF_STREAM
     }
 }

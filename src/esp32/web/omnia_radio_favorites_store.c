@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_spiffs.h"
@@ -20,7 +21,7 @@
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
 EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;
-static uint8_t s_partition_probe[1024];
+#define RADIO_PARTITION_PROBE_BYTES 1024U
 static bool s_storage_ready;
 static bool s_loaded;
 static uint32_t s_generation;
@@ -148,17 +149,29 @@ static bool storage_partition_is_erased(void)
         ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "storage");
     if (!partition) return false;
 
+    uint8_t *s_partition_probe = heap_caps_malloc(
+        RADIO_PARTITION_PROBE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_partition_probe) return false;
+
+    bool erased = true;
     for (size_t offset = 0U; offset < partition->size;) {
         size_t chunk = partition->size - offset;
-        if (chunk > sizeof(s_partition_probe)) chunk = sizeof(s_partition_probe);
-        if (esp_partition_read(partition, offset, s_partition_probe, chunk) != ESP_OK)
-            return false;
-        for (size_t i = 0U; i < chunk; ++i) {
-            if (s_partition_probe[i] != 0xffU) return false;
+        if (chunk > RADIO_PARTITION_PROBE_BYTES) chunk = RADIO_PARTITION_PROBE_BYTES;
+        if (esp_partition_read(partition, offset, s_partition_probe, chunk) != ESP_OK) {
+            erased = false;
+            break;
         }
+        for (size_t i = 0U; i < chunk; ++i) {
+            if (s_partition_probe[i] != 0xffU) {
+                erased = false;
+                break;
+            }
+        }
+        if (!erased) break;
         offset += chunk;
     }
-    return true;
+    heap_caps_free(s_partition_probe);
+    return erased;
 }
 
 esp_err_t omnia_radio_favorites_store_init(void)

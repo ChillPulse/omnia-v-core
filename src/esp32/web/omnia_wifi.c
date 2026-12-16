@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -69,7 +70,7 @@ static bool                g_events_registered;
 /* Результат последнего скана. Заполняется в обработчике WIFI_EVENT_SCAN_DONE
  * (задача Wi-Fi), читается из HTTP-задачи под спин-блокировкой: структура
  * маленькая, копирование занимает микросекунды. */
-static omnia_wifi_ap_t     g_scan[OMNIA_WIFI_SCAN_MAX];
+static EXT_RAM_BSS_ATTR omnia_wifi_ap_t g_scan[OMNIA_WIFI_SCAN_MAX];
 static uint8_t             g_scan_n;
 static volatile uint32_t   g_scan_done_tick;   /* 0 = результата ещё не было */
 static volatile uint32_t   g_scan_started_tick;
@@ -289,7 +290,7 @@ static void scan_collect(uint8_t status)
      * вызывать обязательно, иначе следующий скан не начнётся.
      * Буфер статический: 20 записей wifi_ap_record_t — это ~2.6 КБ, держать их
      * на стеке задачи незачем (именно этот массив в sys_evt и валил плату). */
-    static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
+    EXT_RAM_BSS_ATTR static wifi_ap_record_t recs[OMNIA_WIFI_SCAN_MAX];
     uint16_t got = OMNIA_WIFI_SCAN_MAX;
     const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&got, recs);
     if (rec_err != ESP_OK) {
@@ -321,7 +322,7 @@ static void scan_collect(uint8_t status)
         return;
     }
 
-    static omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];   /* только задача скана */
+    EXT_RAM_BSS_ATTR static omnia_wifi_scan_raw_t raw[OMNIA_WIFI_SCAN_MAX];   /* только задача скана */
     for (uint16_t i = 0; i < got && i < OMNIA_WIFI_SCAN_MAX; ++i) {
         memset(&raw[i], 0, sizeof(raw[i]));
         copy_ssid(raw[i].ssid, sizeof(raw[i].ssid), recs[i].ssid, sizeof(recs[i].ssid));
@@ -335,7 +336,7 @@ static void scan_collect(uint8_t status)
      * host-тестом: роутер и репитер вещают один SSID с разных BSSID, а в списке
      * нужна одна строка с сильнейшим уровнем. Работаем в локальном буфере, чтобы
      * не держать блокировку во время строковых операций. */
-    static omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];  /* только задача скана */
+    EXT_RAM_BSS_ATTR static omnia_wifi_scan_ap_t merged[OMNIA_WIFI_SCAN_MAX];  /* только задача скана */
     const uint8_t out_n = omnia_wifi_scan_merge(raw, got, merged, OMNIA_WIFI_SCAN_MAX);
 
     taskENTER_CRITICAL(&g_scan_mux);

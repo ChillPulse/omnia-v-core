@@ -57,6 +57,7 @@ const context = vm.createContext({
     }
     if (path === '/api/radio') {
       if (body && body.action === 'play') { ++plays; radio = {...body, state:'playing'}; }
+      if (body && body.action === 'stop') { radio = {...radio, state:'stopped'}; }
       return {...radio};
     }
     throw Error('Unexpected API ' + path);
@@ -258,5 +259,32 @@ vm.runInContext(`(async () => {
   renderPlayer();
   assert.equal($('pCodec').textContent, 'PCM 24-bit');
   assert.equal($('pFs').classList.contains('hide'), false, 'pFs visible outside radio');
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause selection, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж');
+  /* STOP с выбранной станцией сохраняет название, трек и параметры потока. */
+  radioData = {state:'stopped', station:'SomaFM Groove Salad', title:'Artist — Track',
+    url:'https://ice1.somafm.com/groovesalad-256-mp3',
+    requested_url:'https://ice1.somafm.com/groovesalad-256-mp3',
+    codec:'MP3', bits_per_sample:16, bitrate_kbps:256, sample_rate_hz:44100};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'Artist — Track');
+  assert.equal($('pArtist').textContent, 'SomaFM Groove Salad · остановлено');
+  assert.equal($('pCodec').textContent, 'MP3 • 256 KBPS • 44.1 КГЦ');
+  assert.equal($('pFs').classList.contains('hide'), true, 'pFs stays hidden when stopped codec badge includes rate');
+  assert.equal($('pDur').textContent, 'ОСТАНОВЛЕНО');
+  assert.equal($('pBar').style.width, '0%');
+  assert.equal($('pPlay').classList.contains('is-muted'), true, 'Play icon shown when stopped');
+  /* STOP для lossless FLAC также сохраняет бейдж с битностью и ~KBPS. */
+  radioData = {state:'stopped', station:'SECTOR Classical', title:'',
+    url:'https://sectorradio.ru/classical-flac', codec:'FLAC',
+    bits_per_sample:24, bitrate_kbps:950, sample_rate_hz:96000};
+  renderPlayer();
+  assert.equal($('pTrack').textContent, 'SECTOR Classical');
+  assert.equal($('pArtist').textContent, 'SECTOR Classical · остановлено');
+  assert.equal($('pCodec').textContent, 'FLAC • 24-BIT • 96.0 КГЦ • ~950 KBPS');
+  /* После STOP (и перезагрузки страницы) radioRefresh восстанавливает radioLastSelection. */
+  await radioControl('stop');
+  radioLastSelection = null;
+  await radioRefresh();
+  assert.ok(radioLastSelection && radioLastSelection.url,
+    'radioRefresh must hydrate radioLastSelection for stopped station relaunch');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

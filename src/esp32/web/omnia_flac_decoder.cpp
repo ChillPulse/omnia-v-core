@@ -29,6 +29,7 @@ using micro_flac::FLACDecoderResult;
 
 FLACDecoder g_flac;          /* состояние сессии (560 байт + куча) */
 bool g_header_ready = false;
+bool g_is_ogg = false;       /* контейнер Ogg-FLAC (resync по OggS, не 0xFFF8) */
 omnia_decoder_format_t g_format; /* актуальный формат сессии */
 
 /* Следующая точка синхронизации кадра FLAC: 0xFF, затем 111110x0
@@ -37,6 +38,17 @@ size_t flac_sync_scan(const uint8_t *b, size_t n)
 {
     for (size_t i = 0; i + 1 < n; ++i) {
         if (b[i] == 0xFFU && (b[i + 1] & 0xFEU) == 0xF8U) return i;
+    }
+    return n;
+}
+
+/* Следующая страница OggS (для resync в Ogg-FLAC без прыжка мимо BOS/EOS). */
+size_t ogg_sync_scan(const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i + 3 < n; ++i) {
+        if (b[i] == 'O' && b[i + 1] == 'g' && b[i + 2] == 'g' && b[i + 3] == 'S') {
+            return i;
+        }
     }
     return n;
 }
@@ -60,6 +72,7 @@ static void omnia_flac_reset(void *ctx)
     (void)ctx;
     g_flac.reset();
     g_header_ready = false;
+    g_is_ogg = false;
     memset(&g_format, 0, sizeof(g_format));
 }
 
@@ -85,6 +98,10 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
     size_t samples = 0;
 
     if (!g_header_ready) {
+        if (!g_is_ogg && in_len >= 4U &&
+            in[0] == 'O' && in[1] == 'g' && in[2] == 'g' && in[3] == 'S') {
+            g_is_ogg = true;
+        }
         /* До заголовка выход не нужен (output == nullptr допустим). */
         const FLACDecoderResult r =
             g_flac.decode(in, in_len, static_cast<int32_t *>(nullptr), 0, bytes, samples);
@@ -127,8 +144,9 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
         *produced = samples / ch;
         if (*produced > 0U) return OMNIA_DECODER_NEED_OUTPUT;
         if (bytes == 0U) {
-            /* Прогресса нет: ищем байт-синхронизацию и двигаемся к нему. */
-            const size_t off = flac_sync_scan(in, in_len);
+            /* Прогресса нет: ищем границу (OggS для Ogg-FLAC, 0xFFF8 для native). */
+            const size_t off = g_is_ogg ? ogg_sync_scan(in, in_len)
+                                        : flac_sync_scan(in, in_len);
             if (off == 0U || off >= in_len) return OMNIA_DECODER_NEED_INPUT;
             *consumed = off;
         }
@@ -165,6 +183,27 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
         return OMNIA_DECODER_ERROR;
     }
     {
+        if (g_is_ogg) {
+            const size_t off = ogg_sync_scan(in, in_len);
+            if (off < in_len) {
+                if (off + 5U < in_len && (in[off + 5U] & 0x02U) != 0U) {
+                    /* Новая логическая страница OggS BOS (сцепленный сегмент
+                     * или реконнект без EOS): сбрасываем декодер, чтобы
+                     * разобрать 0x7F 'F''L''A''C' + STREAMINFO заново. */
+                    g_flac.reset();
+                    *consumed = off;
+                    return OMNIA_DECODER_NEED_INPUT;
+                }
+                if (off > 0U) {
+                    *consumed = off;
+                    return OMNIA_DECODER_NEED_INPUT;
+                }
+                *consumed = (bytes > 0U) ? bytes : 1U;
+                return OMNIA_DECODER_NEED_INPUT;
+            }
+            if (bytes > 0U) *consumed = bytes;
+            return OMNIA_DECODER_NEED_INPUT;
+        }
         const size_t off = flac_sync_scan(in, in_len);
         if (off > 0U && off < in_len) {
             *consumed = off; /* прыжок к байту-синхронизации */

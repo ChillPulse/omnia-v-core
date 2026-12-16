@@ -46,13 +46,8 @@ bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available
         return true;
     }
     /* Стабилизация 24/7: ранний выход по «есть хоть 1024 фрейма (~23 мс)»
-     * УДАЛЁН — именно он гнал 23-мс «пулемёт» на пачковых потоках
-     * (SomaFM 320k, Radio Paradise FLAC, 1Zwolle FLAC): закрытый гейт
-     * открывался на 23 мс, кольцо тут же опустошалось, underrun снова
-     * закрывал гейт — цикл из коротких рывков и щелчков. Теперь из
-     * закрытого состояния выход ТОЛЬКО по полной адаптивной подушке
-     * (target: 600 мс на старте, 2750 мс после голодания — это и есть
-     * «полноценный запас минимум 600-800 мс» против пачковой подачи). */
+     * УДАЛЁН — он гнал 23-мс «пулемёт» на пачковых потоках. Из закрытого
+     * состояния выход ТОЛЬКО по полной подушке в плавном окне 600–700 мс. */
     return false;
 }
 
@@ -62,10 +57,14 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
     gate->buffering = true;
     gate->stable_frames = 0U;
     ++gate->underruns;
-    /* After one starvation event, prefer a full cushion over repeated short
-     * play/rebuffer cycles on bursty long-distance streams. Stable playback
-     * decays this target toward the 2.5 s recovery floor, never quick-start. */
-    gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;
+    /* Единый плавный порог 600–700 мс (без скачка на 2750 мс): каждое
+     * реальное опустошение (used == 0) мягко поднимает цель на 50 мс до
+     * потолка 700 мс; минута ровного эфира возвращает её назад к 600 мс. */
+    if (gate->target_ms + OMNIA_PCM_PREBUFFER_STEP_MS <= OMNIA_PCM_PREBUFFER_MAX_MS) {
+        gate->target_ms = (uint16_t)(gate->target_ms + OMNIA_PCM_PREBUFFER_STEP_MS);
+    } else {
+        gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;
+    }
 }
 
 void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames)

@@ -47,23 +47,26 @@
 
 #ifndef FLAC_MALLOC
 #if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32) // OMNIA-PATCH Log59
+// OMNIA-PATCH: byte buffers (ogg_stash_, demuxer, block workspaces) require
+// MALLOC_CAP_8BIT — MALLOC_CAP_32BIT allowed internal fallback into IRAM-only
+// 32-bit-only RAM (unaligned byte access fault).
 #if defined(MICRO_FLAC_MEMORY_PREFER_PSRAM)
 #define FLAC_MALLOC(sz)                                                  \
-    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT, \
-                            MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT)
+    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,  \
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #elif defined(MICRO_FLAC_MEMORY_PREFER_INTERNAL)
-#define FLAC_MALLOC(sz)                                                    \
-    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT, \
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT)
-#elif defined(MICRO_FLAC_MEMORY_PSRAM_ONLY)
-#define FLAC_MALLOC(sz) heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT)
-#elif defined(MICRO_FLAC_MEMORY_INTERNAL_ONLY)
-#define FLAC_MALLOC(sz) heap_caps_malloc(sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT)
-#else
-// Default: prefer PSRAM, fall back to internal
 #define FLAC_MALLOC(sz)                                                  \
-    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT, \
-                            MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT)
+    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,\
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#elif defined(MICRO_FLAC_MEMORY_PSRAM_ONLY)
+#define FLAC_MALLOC(sz) heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#elif defined(MICRO_FLAC_MEMORY_INTERNAL_ONLY)
+#define FLAC_MALLOC(sz) heap_caps_malloc(sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#else
+// Default: prefer PSRAM, fall back to internal 8-bit RAM
+#define FLAC_MALLOC(sz)                                                  \
+    heap_caps_malloc_prefer(sz, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,  \
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #endif
 #else
 #define FLAC_MALLOC(sz) malloc(sz)

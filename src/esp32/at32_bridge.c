@@ -10,6 +10,7 @@
 #include <string.h>
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -289,8 +290,12 @@ esp_err_t omnia_at32_bridge_init(omnia_vbus_event_cb_t vbus_cb)
         return ESP_ERR_NO_MEM;
     }
     /* Keepalive: без него AT32 глушит звук через 3 с тишины в UART. */
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_keepalive_stack[3072];
+    static StaticTask_t s_keepalive_tcb;
     g_keepalive_run = true;
-    if (xTaskCreatePinnedToCore(keepalive_task, "at32_keepalive", 3072, NULL, 5, NULL, 0) != pdPASS) {
+    if (!xTaskCreateStaticPinnedToCore(keepalive_task, "at32_keepalive",
+                                       sizeof(s_keepalive_stack) / sizeof(StackType_t),
+                                       NULL, 5, s_keepalive_stack, &s_keepalive_tcb, 0)) {
         g_keepalive_run = false;
         ESP_LOGE(TAG, "Не удалось создать задачу keepalive — AT32 будет глушить звук");
         return ESP_ERR_NO_MEM;

@@ -23,6 +23,7 @@
 
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
@@ -79,8 +80,8 @@ static void mdns_task(void *arg)
 
     ESP_LOGI(TAG, "mDNS слушает 5353: http://%s.local/", s_host);
 
-    static uint8_t rx[512];
-    static uint8_t tx[OMNIA_MDNS_RESP_MAX + 256];
+    static EXT_RAM_BSS_ATTR uint8_t rx[512];
+    static EXT_RAM_BSS_ATTR uint8_t tx[OMNIA_MDNS_RESP_MAX + 256];
     while (s_run) {
         struct sockaddr_in from;
         socklen_t flen = sizeof(from);
@@ -151,8 +152,12 @@ esp_err_t omnia_mdns_start(const char *host)
     s_host[sizeof(s_host) - 1U] = '\0';
     s_run = true;
 
-    if (xTaskCreate(mdns_task, "omnia_mdns", MDNS_TASK_STACK, NULL,
-                    MDNS_TASK_PRIO, &s_task) != pdPASS) {
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_mdns_stack[MDNS_TASK_STACK];
+    static StaticTask_t s_mdns_tcb;
+    s_task = xTaskCreateStatic(mdns_task, "omnia_mdns",
+                               sizeof(s_mdns_stack) / sizeof(StackType_t),
+                               NULL, MDNS_TASK_PRIO, s_mdns_stack, &s_mdns_tcb);
+    if (!s_task) {
         s_run = false;
         return ESP_ERR_NO_MEM;
     }
