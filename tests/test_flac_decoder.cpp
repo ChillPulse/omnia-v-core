@@ -201,6 +201,144 @@ static void test_ogg_eos_segment_restart(void)
            run.pcm.size() / 2);
 }
 
+static uint32_t ogg_crc32(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0U;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]) << 24;
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 0x80000000U) ? ((crc << 1) ^ 0x04C11DB7U) : (crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void ogg_patch_serial(std::vector<uint8_t> &ogg, uint32_t serial)
+{
+    size_t pos = 0;
+    while (pos + 27 <= ogg.size()) {
+        if (memcmp(ogg.data() + pos, "OggS", 4) != 0) break;
+        const size_t nsegs = ogg[pos + 26];
+        if (pos + 27 + nsegs > ogg.size()) break;
+        size_t body = 0;
+        for (size_t i = 0; i < nsegs; ++i) body += ogg[pos + 27 + i];
+        const size_t page_len = 27 + nsegs + body;
+        if (pos + page_len > ogg.size()) break;
+        ogg[pos + 14] = static_cast<uint8_t>(serial & 0xFFU);
+        ogg[pos + 15] = static_cast<uint8_t>((serial >> 8) & 0xFFU);
+        ogg[pos + 16] = static_cast<uint8_t>((serial >> 16) & 0xFFU);
+        ogg[pos + 17] = static_cast<uint8_t>((serial >> 24) & 0xFFU);
+        ogg[pos + 22] = ogg[pos + 23] = ogg[pos + 24] = ogg[pos + 25] = 0;
+        const uint32_t crc = ogg_crc32(ogg.data() + pos, page_len);
+        ogg[pos + 22] = static_cast<uint8_t>(crc & 0xFFU);
+        ogg[pos + 23] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+        ogg[pos + 24] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+        ogg[pos + 25] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+        pos += page_len;
+    }
+}
+
+static std::vector<uint8_t> ogg_make_empty_eos(uint32_t serial, uint32_t seq)
+{
+    std::vector<uint8_t> page(27, 0);
+    memcpy(page.data(), "OggS", 4);
+    page[5] = 0x04U; /* EOS */
+    page[14] = static_cast<uint8_t>(serial & 0xFFU);
+    page[15] = static_cast<uint8_t>((serial >> 8) & 0xFFU);
+    page[16] = static_cast<uint8_t>((serial >> 16) & 0xFFU);
+    page[17] = static_cast<uint8_t>((serial >> 24) & 0xFFU);
+    page[18] = static_cast<uint8_t>(seq & 0xFFU);
+    page[19] = static_cast<uint8_t>((seq >> 8) & 0xFFU);
+    page[20] = static_cast<uint8_t>((seq >> 16) & 0xFFU);
+    page[21] = static_cast<uint8_t>((seq >> 24) & 0xFFU);
+    const uint32_t crc = ogg_crc32(page.data(), page.size());
+    page[22] = static_cast<uint8_t>(crc & 0xFFU);
+    page[23] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+    page[24] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+    page[25] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+    return page;
+}
+
+static void test_ogg_chained_new_serial_and_zero_eos(void)
+{
+    const auto seg1 = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(!seg1.empty(), "фикстура для chained OggS");
+    auto seg2 = seg1;
+    ogg_patch_serial(seg2, 0xCAFEBABEU);
+    const auto eos = ogg_make_empty_eos(0xCAFEBABEU, 99U);
+    /* Сценарий SECTOR FLAC: seg1 (с EOS) + seg2 (новый serial) + пустая
+     * 0-сегментная EOS-страница + seg1 снова. */
+    std::vector<uint8_t> data = seg1;
+    data.insert(data.end(), seg2.begin(), seg2.end());
+    data.insert(data.end(), eos.begin(), eos.end());
+    data.insert(data.end(), seg1.begin(), seg1.end());
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(!run.saw_eof, "chained OggS: EOS не даёт EOF");
+    CHECK(!run.saw_error, "chained OggS: без ERROR");
+    CHECK(run.pcm.size() == 3U * EXPECTED_TONE_44K1_16_OGG_LEN,
+          "chained OggS: PCM всех 3 сегментов с новым serial");
+    printf("  Ogg-FLAC chained (новый serial + пустой EOS): %zu фреймов\n",
+           run.pcm.size() / 2);
+}
+
+static void ogg_clear_eos(std::vector<uint8_t> &ogg)
+{
+    size_t pos = 0;
+    while (pos + 27 <= ogg.size()) {
+        if (memcmp(ogg.data() + pos, "OggS", 4) != 0) break;
+        const size_t nsegs = ogg[pos + 26];
+        if (pos + 27 + nsegs > ogg.size()) break;
+        size_t body = 0;
+        for (size_t i = 0; i < nsegs; ++i) body += ogg[pos + 27 + i];
+        const size_t page_len = 27 + nsegs + body;
+        if (pos + page_len > ogg.size()) break;
+        ogg[pos + 5] &= static_cast<uint8_t>(~0x04U);
+        ogg[pos + 22] = ogg[pos + 23] = ogg[pos + 24] = ogg[pos + 25] = 0;
+        const uint32_t crc = ogg_crc32(ogg.data() + pos, page_len);
+        ogg[pos + 22] = static_cast<uint8_t>(crc & 0xFFU);
+        ogg[pos + 23] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+        ogg[pos + 24] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+        ogg[pos + 25] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+        pos += page_len;
+    }
+}
+
+static void test_ogg_midstream_bos_recovery(void)
+{
+    const auto seg = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(seg.size() > 128, "фикстура для mid-stream BOS");
+    auto seg_no_eos = seg;
+    ogg_clear_eos(seg_no_eos);
+    auto seg2 = seg;
+    ogg_patch_serial(seg2, 0x12345678U);
+
+    /* 1) Новый OggS BOS с другим serial сразу после страницы БЕЗ флага EOS
+     * (relaxed_stream_checks): декодер перезапускает разбор BOS + STREAMINFO. */
+    {
+        std::vector<uint8_t> data = seg_no_eos;
+        data.insert(data.end(), seg2.begin(), seg2.end());
+        const DecodeRun run = run_stream(omnia_flac_ops(), data);
+        CHECK(!run.saw_eof, "no-EOS chained BOS: без EOF");
+        CHECK(!run.saw_error, "no-EOS chained BOS: без ERROR");
+        CHECK(run.pcm.size() == 2U * EXPECTED_TONE_44K1_16_OGG_LEN,
+              "no-EOS chained BOS: PCM обоих сегментов (2x эталон)");
+    }
+
+    /* 2) Мусор между страницами + новый OggS BOS (soft-recovery по BOS-биту). */
+    {
+        std::vector<uint8_t> data = seg_no_eos;
+        const uint8_t junk[11] = {0x13, 0x37, 0xAA, 0x55, 0x00, 0xFE, 0xED, 0xFA, 0xCE, 0x42, 0x99};
+        data.insert(data.end(), junk, junk + sizeof(junk));
+        data.insert(data.end(), seg2.begin(), seg2.end());
+        const DecodeRun run = run_stream(omnia_flac_ops(), data);
+        CHECK(!run.saw_eof, "junk+BOS: без EOF");
+        CHECK(!run.saw_error, "junk+BOS: без ERROR");
+        CHECK(run.pcm.size() == 2U * EXPECTED_TONE_44K1_16_OGG_LEN,
+              "junk+BOS: PCM обоих сегментов после ресинхронизации");
+        printf("  Ogg-FLAC mid-stream BOS recovery: %zu фреймов\n", run.pcm.size() / 2);
+    }
+}
+
 static void test_rate_22050(void)
 {
     const auto data = read_file("tests/fixtures/tone_22k05_16.flac");
@@ -283,6 +421,8 @@ int main(void)
     test_native_24();
     test_ogg_flac();
     test_ogg_eos_segment_restart();
+    test_ogg_chained_new_serial_and_zero_eos();
+    test_ogg_midstream_bos_recovery();
     test_rate_22050();
     test_junk_prefix_rejected();
     test_corrupt_middle_tolerated();

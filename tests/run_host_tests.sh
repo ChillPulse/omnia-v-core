@@ -200,6 +200,14 @@ gcc -O1 -g -fsanitize=address,undefined -std=c11 -Isrc/esp32/web \
   tests/test_start_watchdog.c -o /tmp/omnia-test-start-wd-san
 /tmp/omnia-test-start-wd-san
 
+echo "== Host: стабильный битрейт (CBR MP3 / icy-br AAC / 5-с окно VBR и FLAC) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_bitrate.c -o /tmp/omnia-test-bitrate
+/tmp/omnia-test-bitrate
+gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web tests/test_bitrate.c -o /tmp/omnia-test-bitrate-san
+/tmp/omnia-test-bitrate-san
+
 echo "== Host: FLAC-плагин (native/Ogg, 16/24 бит, терпимый пропуск) =="
 g++ -O1 -Wall -Wextra -Isrc/esp32/web \
   tests/test_flac_decoder.cpp src/esp32/web/omnia_flac_decoder.cpp \

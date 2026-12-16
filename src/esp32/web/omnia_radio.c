@@ -8,6 +8,7 @@
 
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
@@ -22,6 +23,8 @@
 #include "omnia_mp3_stream.h"
 #include "omnia_radio_parser.h"
 #include "omnia_decoder_plugins.h"   /* Stage-2: FLAC/AAC ops */
+#include "omnia_bitrate.h"           /* стабильный KBPS (CBR/icy-br/5s окно) */
+#include "omnia_pcm_prebuffer.h"
 #include "omnia_resample.h"          /* Stage-2: выход44,1/48 из любой Fs */
 #include "omnia_start_watchdog.h"    /* Stage-2: кап10 с / окно 6 с */
 /* The decoder task is the exclusive minimp3 owner. Its large frame scratch is
@@ -52,11 +55,22 @@ static const char *TAG = "omnia_radio";
 /* Верхняя граница produced плагина за один вызов: до размера блока FLAC
  * (STREAMINFO max_block_size проверяется в плагине) и кадра HE-AAC (2048). */
 #define RADIO_PLUGIN_MAX_FRAMES      16384U
+/* Окно подачи для FLAC/Ogg-FLAC (64 КиБ в PSRAM, по эталону Youradio
+ * MF_WEB_BLOCK_DEFAULT = 65535): вмещает крупные Ogg-страницы и 24/96–192
+ * кадры FLAC без преждевременного no-sync discard на 8-КиБ MP3-окне. */
+#define RADIO_PLUGIN_WINDOW_BYTES    65536U
+/* Число подряд идущих нулевых проходов (consumed==0 && produced==0) на
+ * полном окне перед сбросом половины: защищает decode_ogg от 20-мс бюджета. */
+#define RADIO_PLUGIN_STALL_CYCLES    8U
 #define RADIO_NETWORK_TASK_STACK_BYTES 24576U
 #define RADIO_DECODER_TASK_STACK_BYTES 16384U
 #define RADIO_MAX_REDIRECT_HOPS        6U
 #define RADIO_AUTO_HEAL_MAX_RETRIES    5U
 #define RADIO_AUTO_HEAL_DELAY_MS       500U
+/* Мгновенный фоновый реконнект (0 мс) при закрытии сокета сервером во время
+ * PLAYING; защитный интервал 1 с гасит плотный цикл при мгновенных повторных FIN. */
+#define RADIO_GAPLESS_RECONNECT_DELAY_MS 0U
+#define RADIO_GAPLESS_SPIN_GUARD_US    (1000LL * 1000LL)
 #define RADIO_NVS_NS                   "radio_cfg"
 #define RADIO_NVS_URL                  "user_url"
 #define RADIO_NVS_NAME                 "user_name"
@@ -120,13 +134,15 @@ static SemaphoreHandle_t s_submit_lock;
 static SemaphoreHandle_t s_compressed_lock;
 static SemaphoreHandle_t s_decoder_reset_ack;
 static TaskHandle_t s_decoder_task;
-static radio_cmd_t s_submit_command;
+EXT_RAM_BSS_ATTR static radio_cmd_t s_submit_command;
 static uint32_t s_submit_generation;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_stream_mux = portMUX_INITIALIZER_UNLOCKED;
-static omnia_radio_status_t s_state;
+EXT_RAM_BSS_ATTR static omnia_radio_status_t s_state;
 static volatile bool s_paused;
 static volatile bool s_stop_requested;
+static volatile uint16_t s_icy_bitrate_kbps;
+static int64_t s_last_gapless_reconnect_us;
 /* Дефект живого теста §7.1: BUFFERING-watchdog после успешного старта
  * (mp3_frame=1) уводит сессию в Auto-Heal (переподключение), а не в ERROR.
  * Ставится задачей декодера, потребляется сетевой задачей сессии; сброс —
@@ -143,10 +159,11 @@ static uint32_t s_compressed_generation; /* protected by s_compressed_lock */
 static bool s_compressed_eof;             /* protected by s_compressed_lock */
 static omnia_byte_ring_t s_compressed_ring;
 EXT_RAM_BSS_ATTR static uint8_t s_decode_window[RADIO_DECODE_WINDOW_BYTES];
+EXT_RAM_BSS_ATTR static uint8_t s_plugin_window[RADIO_PLUGIN_WINDOW_BYTES];
 EXT_RAM_BSS_ATTR static int32_t s_pcm_block_storage[RADIO_PCM_SAMPLES_PER_FRAME * 2U];
 static int32_t *s_pcm_block = s_pcm_block_storage;
 EXT_RAM_BSS_ATTR static int16_t s_decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
-static mp3dec_t s_mp3;
+EXT_RAM_BSS_ATTR static mp3dec_t s_mp3;
 
 /* ---- Stage-2 (§5.1a/§5.4): сессия плагинного кодека и стартовый watchdog ---- */
 typedef enum {
@@ -442,13 +459,17 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     portENTER_CRITICAL(&s_state_mux);
     s_state.state = (kind == RADIO_CMD_PLAY) ? OMNIA_RADIO_CONNECTING : OMNIA_RADIO_STOPPED;
     s_state.error[0] = '\0';
-    s_state.title[0] = '\0';
-    s_state.codec[0] = '\0';
-    s_state.content_type[0] = '\0';
-    s_state.bitrate_kbps = 0U;
-    s_state.bits_per_sample = 0U;
-    s_state.sample_rate_hz = 0U;
     if (kind == RADIO_CMD_PLAY) {
+        /* На STOP станция, трек и параметры потока сохраняются, чтобы на экране
+         * было видно, что именно запустится по кнопке Play. Очистка — только
+         * при запуске нового потока (RADIO_CMD_PLAY). */
+        s_state.title[0] = '\0';
+        s_state.codec[0] = '\0';
+        s_state.content_type[0] = '\0';
+        s_state.bitrate_kbps = 0U;
+        s_state.bits_per_sample = 0U;
+        s_state.sample_rate_hz = 0U;
+        s_icy_bitrate_kbps = 0U;
         copy_text(s_state.url, sizeof(s_state.url), s_submit_command.url);
         copy_text(s_state.station, sizeof(s_state.station), s_submit_command.station);
         copy_text(s_state.requested_url, sizeof(s_state.requested_url),
@@ -803,8 +824,11 @@ static void radio_decoder_task(void *arg)
      * за 5 с) — без неё HE-AAC/SBR крутит цикл сплошняком и уводит систему
      * в Task Watchdog. Плюс окно оценки битрейта FLAC/AAC по входным байтам. */
     int64_t last_yield_us = esp_timer_get_time();
-    int64_t bitrate_window_us = 0;
-    uint64_t bitrate_window_bytes = 0;
+    omnia_bitrate_t bitrate;
+    uint16_t published_kbps = 0U;
+    unsigned plugin_zero_progress = 0U;
+    bool plugin_drain_pending = false;
+    omnia_bitrate_reset(&bitrate);
     mp3dec_init(&s_mp3);
 
     for (;;) {
@@ -824,8 +848,10 @@ static void radio_decoder_task(void *arg)
             memset(&s_plugin_format, 0, sizeof(s_plugin_format));
             /* Быстрое переподключение (Auto-Heal) не сбрасывает общий кап10 с. */
             omnia_start_wd_restart_after_success(&s_start_wd);
-            bitrate_window_us = 0;
-            bitrate_window_bytes = 0;
+            omnia_bitrate_reset(&bitrate);
+            published_kbps = 0U;
+            plugin_zero_progress = 0U;
+            plugin_drain_pending = false;
             last_yield_us = esp_timer_get_time();
             mp3dec_init(&s_mp3);
             /* Queue submission disabled PCM writes. We are now the sole decoder
@@ -847,9 +873,14 @@ static void radio_decoder_task(void *arg)
         decoder_yield_if_due(&last_yield_us);
 
         bool eof = false;
+        const bool use_large_window = (s_session_codec == SESSION_FLAC);
+        uint8_t *const decode_window = use_large_window ? s_plugin_window : s_decode_window;
+        const size_t window_cap = use_large_window
+            ? sizeof(s_plugin_window) : sizeof(s_decode_window);
         const size_t available = compressed_ring_peek(
-            s_decode_window, sizeof(s_decode_window), generation, &eof);
+            decode_window, window_cap, generation, &eof);
         if (current_stream_generation() != generation) continue;
+        omnia_bitrate_set_icy(&bitrate, s_icy_bitrate_kbps);
         /* Stage-2 §5.4: общий стартовый потолок 10 с от первого байта
          * (не зависит от количества переподключений: кап переживает быстрые
          * reconnect'и). Пропуск ID3-тега окно паузирует (shift ниже). */
@@ -863,7 +894,11 @@ static void radio_decoder_task(void *arg)
         if (!s_start_wd.start_completed && pcm_stream_ready && !s_paused &&
             stream_active(generation) && !omnia_audio_pcm_is_buffering()) {
             omnia_start_wd_started(&s_start_wd);
-            ESP_LOGI(TAG, "Эфир вышел на устойчивый PLAYING — стартовый watchdog снят");
+            ESP_LOGI(TAG, "Эфир вышел на устойчивый PLAYING — стартовый watchdog снят "
+                     "(INTERNAL=%u КБ, DMA=%u КБ, PSRAM=%u КБ)",
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
         }
         if (available > 0U && id3_skip_remaining == 0U)
             omnia_start_wd_arm(&s_start_wd, now_wd);
@@ -960,10 +995,41 @@ static void radio_decoder_task(void *arg)
         }
 
         if (available == 0U) {
+            /* Дорабатываем хвост ogg_stash_ (в т.ч. финальный пакет перед EOS)
+             * даже когда сжатое кольцо временно опустело. */
+            if (s_session_codec == SESSION_FLAC && s_plugin_ops && plugin_drain_pending) {
+                size_t consumed = 0U;
+                size_t produced = 0U;
+                const omnia_decoder_result_t res = s_plugin_ops->decode_chunk(
+                    NULL, decode_window, 0U, &consumed, s_plugin_out,
+                    RADIO_PLUGIN_MAX_FRAMES, &produced, &s_plugin_format);
+                if (current_stream_generation() != generation) continue;
+                if (res == OMNIA_DECODER_FORMAT_CHANGED) {
+                    portENTER_CRITICAL(&s_state_mux);
+                    s_state.sample_rate_hz = s_plugin_format.sample_rate_hz;
+                    s_state.bits_per_sample = (uint8_t)s_plugin_format.valid_bits;
+                    copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
+                    portEXIT_CRITICAL(&s_state_mux);
+                    continue;
+                }
+                if (produced > 0U) {
+                    omnia_bitrate_add_stream(&bitrate, 0U, produced,
+                                             s_plugin_format.sample_rate_hz);
+                    write_pcm_s32(s_plugin_out, produced,
+                                  s_plugin_format.sample_rate_hz, generation,
+                                  &pcm_stream_ready);
+                    continue;
+                }
+                plugin_drain_pending = false;
+            }
             /* Reset decoder reservoir state at a clean stream boundary, even
              * when EOF followed an exact frame boundary with no tail bytes. */
             if (eof) {
                 mp3dec_init(&s_mp3);
+                if (s_session_codec == SESSION_FLAC && s_plugin_ops) {
+                    s_plugin_ops->reset(NULL);
+                    plugin_drain_pending = false;
+                }
                 id3_skip_remaining = 0U;  /* тег оборван на EOF — не тащим дальше */
             }
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
@@ -990,16 +1056,20 @@ static void radio_decoder_task(void *arg)
         if (s_session_codec == SESSION_UNKNOWN && available > 0U &&
             id3_skip_remaining == 0U) {
             s_session_codec = detect_session_codec(s_parser.content_type,
-                                                   s_decode_window, available);
+                                                   decode_window, available);
             if (s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC) {
                 s_plugin_ops = (s_session_codec == SESSION_FLAC)
                     ? omnia_flac_ops() : omnia_aac_ops();
                 s_plugin_ops->reset(NULL);
                 memset(&s_plugin_format, 0, sizeof(s_plugin_format));
+                omnia_bitrate_set_mode(&bitrate,
+                    (s_session_codec == SESSION_FLAC) ? OMNIA_BR_MODE_FLAC
+                                                      : OMNIA_BR_MODE_AAC);
                 ESP_LOGI(TAG, "Кодек сессии: %s (Content-Type '%s')",
                          s_plugin_ops->name,
                          s_parser.content_type[0] ? s_parser.content_type : "?");
             } else if (s_session_codec == SESSION_MP3) {
+                omnia_bitrate_set_mode(&bitrate, OMNIA_BR_MODE_MP3);
                 ESP_LOGI(TAG, "Кодек сессии: MP3 (minimp3)");
             }
         }
@@ -1008,31 +1078,13 @@ static void radio_decoder_task(void *arg)
             size_t consumed = 0;
             size_t produced = 0;
             const omnia_decoder_result_t res = s_plugin_ops->decode_chunk(
-                NULL, s_decode_window, available, &consumed, s_plugin_out,
+                NULL, decode_window, available, &consumed, s_plugin_out,
                 RADIO_PLUGIN_MAX_FRAMES, &produced, &s_plugin_format);
             if (current_stream_generation() != generation) continue;
+            decoder_yield_if_due(&last_yield_us);
             if (consumed > 0U && !compressed_ring_consume(consumed, generation))
                 continue;
-            if (consumed > 0U) {
-                /* Этап 2.1: актуальный битрейт FLAC/AAC — скользящее окно по
-                 * входным байтам: kbps = байты × 8000 / микросекунды окна
-                 * (каталог/заголовок icy-br могли не прислать значение). */
-                bitrate_window_bytes += consumed;
-                const int64_t br_now_us = esp_timer_get_time();
-                if (bitrate_window_us == 0) {
-                    bitrate_window_us = br_now_us;
-                } else if (br_now_us - bitrate_window_us >= 500000) {
-                    uint64_t kbps = bitrate_window_bytes * 8000ULL /
-                        (uint64_t)(br_now_us - bitrate_window_us);
-                    if (kbps == 0U) kbps = 1U;         /* капля на линии */
-                    if (kbps > 65535U) kbps = 65535U;  /* предел uint16 */
-                    portENTER_CRITICAL(&s_state_mux);
-                    s_state.bitrate_kbps = (uint16_t)kbps;
-                    portEXIT_CRITICAL(&s_state_mux);
-                    bitrate_window_us = br_now_us;
-                    bitrate_window_bytes = 0;
-                }
-            }
+            plugin_drain_pending = (produced > 0U || res == OMNIA_DECODER_FORMAT_CHANGED);
             if (res == OMNIA_DECODER_FORMAT_CHANGED) {
                 ESP_LOGI(TAG, "Формат %s: %lu Гц, %u бит, %u ch",
                          s_plugin_ops->name,
@@ -1046,6 +1098,21 @@ static void radio_decoder_task(void *arg)
                  * (STREAMINFO FLAC / профиль AAC → 16 или 24 бит). */
                 s_state.bits_per_sample = (uint8_t)s_plugin_format.valid_bits;
                 copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
+                portEXIT_CRITICAL(&s_state_mux);
+            }
+            /* Стабильный KBPS: AAC берёт точный icy-br (без перезаписи шумом),
+             * FLAC и AAC без icy-br — скользящее 5-с окно по длительности PCM
+             * (не wall-clock пачкам) с округлением до 5–10 kbps. Метаданные
+             * заголовка FLAC (FORMAT_CHANGED, напр. APIC) в битрейт не считаем. */
+            const bool count_bytes = (s_plugin_format.sample_rate_hz > 0U) &&
+                !(s_session_codec == SESSION_FLAC && res == OMNIA_DECODER_FORMAT_CHANGED);
+            omnia_bitrate_add_stream(&bitrate, count_bytes ? consumed : 0U,
+                                     produced, s_plugin_format.sample_rate_hz);
+            const uint16_t est_kbps = omnia_bitrate_kbps(&bitrate);
+            if (est_kbps > 0U && est_kbps != published_kbps) {
+                published_kbps = est_kbps;
+                portENTER_CRITICAL(&s_state_mux);
+                s_state.bitrate_kbps = est_kbps;
                 portEXIT_CRITICAL(&s_state_mux);
             }
             if (produced > 0U) {
@@ -1065,15 +1132,26 @@ static void radio_decoder_task(void *arg)
             default:
                 break;
             }
-            if (consumed == 0U) {
-                /* Нет съеденного и нет нового PCM: либо жжём мусор до
-                 * sync-байта, либо ждём подачи. */
-                if (available > RADIO_MP3_SYNC_RETAIN_BYTES) {
-                    (void)compressed_ring_consume(
-                        omnia_mp3_no_sync_discard(available, false), generation);
-                } else if (produced == 0U) {
+            if (consumed == 0U && produced == 0U &&
+                res != OMNIA_DECODER_FORMAT_CHANGED) {
+                /* Не сжигаем окно, если плагин выдал PCM (из ogg_stash_/pending)
+                 * или сменил формат. Для decode_ogg (20-мс бюджет) также ждём
+                 * RADIO_PLUGIN_STALL_CYCLES пустых циклов на полном окне, прежде
+                 * чем сбросить половину мусора. */
+                if (available >= window_cap) {
+                    ++plugin_zero_progress;
+                    if (plugin_zero_progress >= RADIO_PLUGIN_STALL_CYCLES) {
+                        plugin_zero_progress = 0U;
+                        (void)compressed_ring_consume(window_cap / 2U, generation);
+                    } else {
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                    }
+                } else {
+                    plugin_zero_progress = 0U;
                     (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
                 }
+            } else {
+                plugin_zero_progress = 0U;
             }
             continue;
         }
@@ -1143,8 +1221,17 @@ static void radio_decoder_task(void *arg)
             if (!compressed_ring_consume(consumed, generation)) continue;
             if (samples > 0) {
                 mp3_frame_seen = true;
+                if (bitrate.mode == OMNIA_BR_MODE_UNKNOWN) {
+                    omnia_bitrate_set_mode(&bitrate, OMNIA_BR_MODE_MP3);
+                }
+                omnia_bitrate_add_mp3_frame(&bitrate, (uint16_t)info.bitrate_kbps,
+                                            consumed, (size_t)samples, (uint32_t)info.hz);
+                const uint16_t shown_kbps = omnia_bitrate_kbps(&bitrate);
+                const uint32_t report_kbps = shown_kbps
+                    ? (uint32_t)shown_kbps : (uint32_t)info.bitrate_kbps;
+                published_kbps = (uint16_t)report_kbps;
                 write_decoded_pcm(s_decoded, samples, info.channels,
-                                  (uint32_t)info.hz, (uint32_t)info.bitrate_kbps,
+                                  (uint32_t)info.hz, report_kbps,
                                   generation, &pcm_stream_ready);
             }
             continue;
@@ -1389,6 +1476,7 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
              * подсказка для бейджа, пока поток не измерен скользящим окном
              * (сжатые кодеки) и не пришёл из MP3-кадра. */
             if (s_parser.bitrate_kbps > 0U) {
+                s_icy_bitrate_kbps = s_parser.bitrate_kbps;
                 portENTER_CRITICAL(&s_state_mux);
                 if (s_state.bitrate_kbps == 0U)
                     s_state.bitrate_kbps = s_parser.bitrate_kbps;
@@ -1481,6 +1569,22 @@ static bool gapless_socket_reason(const char *reason)
                       strcmp(reason, "разрыв TCP") == 0);
 }
 
+/* Мгновенный (0 мс) фоновый реконнект при закрытии сокета сервером во время
+ * PLAYING; защитный интервал 1 с предотвращает плотный цикл, если сервер
+ * мгновенно рвёт соединение подряд (или отвалился интернет). */
+static unsigned gapless_reconnect_delay(void)
+{
+    const int64_t now_us = esp_timer_get_time();
+    unsigned delay_ms = RADIO_GAPLESS_RECONNECT_DELAY_MS;
+    if (s_last_gapless_reconnect_us != 0 &&
+        (now_us - s_last_gapless_reconnect_us) < RADIO_GAPLESS_SPIN_GUARD_US) {
+        delay_ms = RADIO_AUTO_HEAL_DELAY_MS;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+    s_last_gapless_reconnect_us = esp_timer_get_time();
+    return delay_ms;
+}
+
 /* Непрерывное здоровье длиной RADIO_AUTO_HEAL_HEALTHY_RESET_US сбрасывает
  * счётчик autoheal: лимит 5 попыток действует только на подряд идущие ошибки,
  * а сессия с разовыми обрывами лечится бесконечно (autoheal 24/7). */
@@ -1553,10 +1657,10 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
          * переподключение продолжается, пока хватает подушки; когда она
          * иссякнет (станция реально мертва) — штатный ERROR ниже. */
         if (gapless_socket_reason(reason) && gapless_pcm_ready()) {
+            const unsigned delay_ms = gapless_reconnect_delay();
             ESP_LOGW(TAG,
                      "Gapless Auto-Heal: подушка PCM цела — фоновое "
-                     "переподключение продолжается (%s)", reason);
-            vTaskDelay(pdMS_TO_TICKS(RADIO_AUTO_HEAL_DELAY_MS));
+                     "переподключение (%u мс, %s)", delay_ms, reason);
             if (!stream_active(generation)) return false;
             compressed_ring_reopen(generation);
             return true;
@@ -1565,6 +1669,14 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
         return false;
     }
     ++*retries;
+    if (s_worker.audio_started && gapless_socket_reason(reason) && !s_paused) {
+        const unsigned delay_ms = gapless_reconnect_delay();
+        ESP_LOGW(TAG, "Radio Auto-Heal %u/%u: %s, фоновый реконнект (%u мс)",
+                 *retries, RADIO_AUTO_HEAL_MAX_RETRIES, reason, delay_ms);
+        if (!stream_active(generation)) return false;
+        compressed_ring_reopen(generation);
+        return true;
+    }
     ESP_LOGW(TAG, "Radio Auto-Heal %u/%u: %s, повтор через %u мс",
              *retries, RADIO_AUTO_HEAL_MAX_RETRIES, reason,
              RADIO_AUTO_HEAL_DELAY_MS);
@@ -1587,6 +1699,7 @@ static void run_station(const radio_cmd_t *cmd)
     copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
     s_worker.audio_started = false;
     s_worker.content_type_logged = false;
+    s_last_gapless_reconnect_us = 0;
     ESP_LOGI(TAG, "Starting radio: %s", s_worker.station[0]
              ? s_worker.station : "Internet Radio");
 
@@ -1621,6 +1734,7 @@ static void run_station(const radio_cmd_t *cmd)
                 .crt_bundle_attach = esp_crt_bundle_attach,
                 .user_agent = "VLC/3.0.21 LibVLC/3.0.21",
                 .disable_auto_redirect = true,
+                .keep_alive_enable = true,
             };
             esp_http_client_handle_t client = esp_http_client_init(&config);
             if (!client) {
@@ -1632,6 +1746,8 @@ static void run_station(const radio_cmd_t *cmd)
             (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
             (void)esp_http_client_set_header(client, "Icy-MetaData", "1");
             (void)esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0");
+            (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
+            (void)esp_http_client_set_header(client, "Pragma", "no-cache");
             (void)esp_http_client_set_header(client, "Accept",
                                              "audio/mpeg,audio/x-mpegurl,audio/scpls,*/*");
 
@@ -1905,24 +2021,38 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
      * декодер больше не душит IDLE0 своим 7-м приоритетом. Тяжёлые
      * потоки MP3 320k / FLAC 44.1-192 кГц делят Core 1 с фидером, но
      * уступают ему по приоритету и раз в 250 мс уступают yield'ом. */
-    if (xTaskCreatePinnedToCore(radio_decoder_task, "omnia_decode",
-                    RADIO_DECODER_TASK_STACK_BYTES, NULL, 7U,
-                    &s_decoder_task, 1) != pdPASS) {
+    /* Стеки omnia_decode (16 КБ) и omnia_radio (24 КБ) вынесены в Octal PSRAM
+     * (обе задачи не обращаются к Flash/NVS — запись last_station идёт из
+     * задачи вызывающего httpd/autoplay_task), TCB остаются во внутренней SRAM. */
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t
+        s_decoder_stack[RADIO_DECODER_TASK_STACK_BYTES];
+    static StaticTask_t s_decoder_tcb;
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t
+        s_radio_stack[RADIO_NETWORK_TASK_STACK_BYTES];
+    static StaticTask_t s_radio_tcb;
+    s_decoder_task = xTaskCreateStaticPinnedToCore(
+        radio_decoder_task, "omnia_decode",
+        sizeof(s_decoder_stack) / sizeof(StackType_t), NULL, 7U,
+        s_decoder_stack, &s_decoder_tcb, 1);
+    if (!s_decoder_task) {
         goto task_create_failed;
     }
-    /* TLS remains isolated on the larger network task; MP3 decode can now
-     * drain compressed bytes concurrently and backpressure only on full rings. */
-    if (xTaskCreatePinnedToCore(radio_task, "omnia_radio",
-                    RADIO_NETWORK_TASK_STACK_BYTES, NULL, 6U,
-                    NULL, 0) != pdPASS) {
+    /* TLS remains isolated on the larger network task; decode drains compressed
+     * bytes concurrently and backpressures only on full rings. */
+    if (!xTaskCreateStaticPinnedToCore(
+            radio_task, "omnia_radio",
+            sizeof(s_radio_stack) / sizeof(StackType_t), NULL, 6U,
+            s_radio_stack, &s_radio_tcb, 0)) {
         vTaskDelete(s_decoder_task);
         s_decoder_task = NULL;
         goto task_create_failed;
     }
 
-    ESP_LOGI(TAG, "Radio workers ready (compressed=%u KiB, PCM=%u KiB, prebuffer=1.5-6.0 s)",
+    ESP_LOGI(TAG, "Radio workers ready (compressed=%u KiB, PCM=%u KiB, prebuffer=%u-%u ms)",
              (unsigned)(pools->compressed_size / 1024U),
-             (unsigned)(pools->pcm_size / 1024U));
+             (unsigned)(pools->pcm_size / 1024U),
+             (unsigned)OMNIA_PCM_PREBUFFER_MIN_MS,
+             (unsigned)OMNIA_PCM_PREBUFFER_MAX_MS);
     return ESP_OK;
 
 task_create_failed:
@@ -1973,9 +2103,12 @@ esp_err_t omnia_radio_play(const char *url, const char *station)
 esp_err_t omnia_radio_set_paused(bool paused)
 {
     if (!s_queue) return ESP_ERR_INVALID_STATE;
-    omnia_radio_status_t current;
-    omnia_radio_get_status(&current);
-    if (current.state == OMNIA_RADIO_STOPPED || current.state == OMNIA_RADIO_ERROR) return ESP_ERR_INVALID_STATE;
+    /* Читаем только поле state под спинлоком — не кладём ~2.5 КБ
+     * omnia_radio_status_t на 8-КБ стек вызывающей задачи httpd. */
+    portENTER_CRITICAL(&s_state_mux);
+    const omnia_radio_state_t cur_state = s_paused ? OMNIA_RADIO_PAUSED : s_state.state;
+    portEXIT_CRITICAL(&s_state_mux);
+    if (cur_state == OMNIA_RADIO_STOPPED || cur_state == OMNIA_RADIO_ERROR) return ESP_ERR_INVALID_STATE;
     if (paused && !s_paused) {
         omnia_at32_status_t before;
         omnia_at32_get_latest_status(&before);

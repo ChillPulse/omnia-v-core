@@ -16,6 +16,15 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
+# Аудит внутренней SRAM: мелкие аллокации (≤2 КБ, структуры FreeRTOS/lwIP/TLS
+# и короткие буферы) остаются во внутренней RAM ради скорости и фрагментации,
+# а все крупные буферы (HTTP RX 16 КБ, ogg_stash_, SPIFFS, JSON, WebSocket)
+# автоматически уходят в Octal PSRAM (8 МБ). Резерв 64 КБ внутренней RAM и
+# разрешение стеков задач в PSRAM оставляют ≥130–150 КБ свободной внутренней
+# SRAM (включая запас ~75–80 КБ DMA под будущий ST7789 240×320 LVGL 60 FPS).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # Требуется для EXT_RAM_BSS_ATTR у радио/Web scratch (не для I2S DMA).
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y

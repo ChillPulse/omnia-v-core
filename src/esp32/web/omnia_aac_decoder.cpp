@@ -20,14 +20,22 @@
 
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define OMNIA_AAC_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define OMNIA_AAC_EXT_BSS
+#endif
+
 #include "../third_party/faad2/neaacdec.h"
 
 namespace {
 
 NeAACDecHandle g_h = nullptr;
 bool g_inited = false;
-/* Кадр, сохранённый под FORMAT_CHANGED (int16 interleaved, ≤2048 фреймов). */
-int16_t g_pcm16[4096 + 64];
+/* Кадр, сохранённый под FORMAT_CHANGED (int16 interleaved, ≤2048 фреймов).
+ * Не-DMA буфер (~8.3 КБ) вынесен в Octal PSRAM BSS, не тратит внутреннюю SRAM. */
+OMNIA_AAC_EXT_BSS int16_t g_pcm16[4096 + 64];
 uint32_t g_pending_frames = 0;
 omnia_decoder_format_t g_format;
 

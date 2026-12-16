@@ -105,7 +105,7 @@
   .favorite-import{display:inline-flex;align-items:center;padding:8px 11px;border:1px solid var(--line);
     border-radius:9px;background:var(--card2);font-size:13px;cursor:pointer}
   .favorite-import input{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
-  .radio-tabs{display:flex;gap:6px;margin-top:12px}
+  .radio-tabs{display:flex;gap:6px;margin-top:0}
   .radio-tabs button{flex:1}
   .radio-tabs [aria-selected="true"]{border-color:var(--acc);color:var(--acc)}
   .radio-panel[hidden]{display:none}
@@ -134,11 +134,22 @@
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
   .src-strip .btns{grid-template-columns:repeat(4,1fr)}
   .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:12px 4px}
-  /* Компактная одна строка громкости: [dB] [бегунок] [MUTE]. */
-  .vol-row{display:flex;align-items:center;gap:12px}
+  .src-sub{display:flex;align-items:center;justify-content:space-between;gap:10px;
+    flex-wrap:wrap;margin-top:9px}
+  .src-sub .note{margin-top:0}
+  .net-mode{display:inline-flex;gap:3px;padding:2px;border-radius:10px;
+    border:1px solid var(--line);background:var(--card2);flex:0 0 auto}
+  .net-mode button{font-size:12px;line-height:1.2;padding:5px 10px;border-radius:7px;
+    border:0;background:transparent;color:var(--dim)}
+  .net-mode button.sel{background:rgba(76,194,255,.16);color:#bfe8ff}
+  .net-mode button.stub{border:0;opacity:.5}
+  body[data-persona="daylight"] .net-mode{background:#eceff3}
+  body[data-persona="daylight"] .net-mode button{background:transparent}
+  body[data-persona="daylight"] .net-mode button.sel{background:rgba(11,126,168,.14);color:#0a5f7d}
+  /* Вся ширина карточки громкости — под длинный плавный бегунок (MUTE в плеере). */
+  .vol-row{display:flex;align-items:center;gap:14px}
   .vol-row input[type=range]{flex:1;min-width:0;margin:0}
-  .vol-row .vol{font-size:26px;flex:0 0 auto}
-  .vol-row #muteBtn{flex:0 0 auto;min-width:92px;padding:13px 8px;font-size:15px}
+  .vol-row .vol{font-size:24px;min-width:86px;flex:0 0 auto}
   @media(prefers-reduced-motion:reduce){.radio-scroll{scroll-behavior:auto}}
 
 
@@ -238,12 +249,23 @@
     color:var(--dim);font-size:11px;letter-spacing:.22em;text-transform:uppercase}
   .track{font-size:17px;font-weight:600;text-align:center;margin-bottom:2px}
   .artist{font-size:12px;color:var(--dim);text-align:center;letter-spacing:.04em}
-  .transport{display:flex;align-items:center;justify-content:center;gap:16px;margin:14px 0 6px}
+  .transport{display:flex;align-items:center;justify-content:center;gap:12px;margin:14px 0 6px}
   .transport button{width:54px;height:54px;border-radius:50%;padding:0;display:flex;
     align-items:center;justify-content:center;border-color:var(--line)}
   .transport button.play{width:64px;height:64px;border-color:var(--acc);
     background:rgba(76,194,255,.16);color:#bfe8ff}
   .transport svg{width:22px;height:22px;fill:currentColor;stroke:none}
+  .transport #muteBtn svg{fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .transport #muteBtn .i-mute{display:none}
+  .transport #muteBtn.is-muted .i-vol{display:none}
+  .transport #muteBtn.is-muted .i-mute{display:block}
+  .transport #muteBtn.is-muted:not(.sel){color:var(--dim);border-color:var(--line)}
+  @media (max-width:400px){
+    .transport{gap:8px}
+    .transport button{width:46px;height:46px}
+    .transport button.play{width:56px;height:56px}
+  }
   /* Иконка транспорта повторяет состояние тракта: звук идёт — «пауза»,
      MUTE — «плей». Класс is-muted вешает renderPlayer(). */
   .transport .i-play{display:none}
@@ -354,9 +376,13 @@
   <section class="card src-strip">
     <div class="lbl">Источник</div>
     <div class="btns" id="srcBtns"></div>
-    <div class="note" id="srcNote">Активен вход <b>Network</b> — сеть, Web-радио и
-      DLNA. USB / SD, USB-DAC и Bluetooth — заготовки: кнопки отключены и не
-      отправляют команд.</div>
+    <div class="src-sub">
+      <div class="note" id="srcNote">Web-радио и DLNA</div>
+      <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
+        <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
+        <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
+      </div>
+    </div>
   </section>
   <div class="player">
     <div class="art">OMNIA · NOW PLAYING</div>
@@ -386,22 +412,23 @@
       <button id="pStop" aria-label="Стоп" title="Стоп радио">
         <svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>
       </button>
+      <button id="muteBtn" class="danger" aria-label="MUTE" aria-pressed="false" title="MUTE (выключить звук)">
+        <svg class="i-vol" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+        <svg class="i-mute" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg>
+      </button>
     </div>
     <div class="bar"><i id="pBar"></i></div>
     <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
-    <div class="note" id="pNote">Интернет-радио: Play/Pause/Stop · Play автоматически снимает MUTE тракта.</div>
   </div>
 
   <section class="card">
     <div class="row vol-row">
-      <div class="vol"><span id="volTxt">—</span><small>dB</small></div>
+      <div class="vol"><span id="volTxt">—</span><small>дБ</small></div>
       <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
-      <button id="muteBtn" class="danger" style="min-width:92px">MUTE</button>
     </div>
   </section>
 
   <section class="card" style="margin-top:12px">
-    <div class="lbl">Интернет-радио · MP3</div>
     <div class="radio-tabs" role="tablist" aria-label="Радиостанции">
       <button id="radioSearchTab" role="tab" aria-selected="true" aria-controls="radioSearchPanel">Поиск эфира</button>
       <button id="radioPlaylistTab" role="tab" aria-selected="false" aria-controls="radioPlaylistPanel" tabindex="-1">Плейлист</button>
@@ -899,6 +926,19 @@ const SRC = [
   {id:"usb",   name:"USB-DAC",   on:false},
   {id:"bt",    name:"BLUETOOTH", on:false}
 ];
+const SRC_DESC = {
+  esp32: "Web-радио и DLNA",
+  sd:    "Локальные файлы (USB-флешка / microSD)",
+  usb:   "Внешний транспорт USB Audio",
+  bt:    "Приёмник BT LDAC / aptX HD"
+};
+let netMode = "radio";
+
+function updateSourceNote(srcId){
+  const active = SRC_DESC[srcId] ? srcId : "esp32";
+  if ($("srcNote")) $("srcNote").textContent = SRC_DESC[active];
+  if ($("netModeBtns")) $("netModeBtns").classList.toggle("hide", active !== "esp32");
+}
 
 function renderSrc(){
   const box = $("srcBtns");
@@ -910,12 +950,25 @@ function renderSrc(){
     if (!s.on) {
       b.disabled = true;
       b.classList.add("stub");
-      b.title = "Заготовка: вход включится вместе с драйвером";
+      b.title = (SRC_DESC[s.id] || s.name) + " — скоро";
     } else {
+      b.title = SRC_DESC[s.id] || s.name;
       b.onclick = () => send("/api/source", {src:s.id});
     }
     box.appendChild(b);
   });
+  document.querySelectorAll("#netModeBtns button").forEach(b => {
+    if (b.disabled) return;
+    b.onclick = () => {
+      netMode = b.dataset.netMode || "radio";
+      document.querySelectorAll("#netModeBtns button").forEach(x => {
+        const active = x.dataset.netMode === netMode;
+        x.classList.toggle("sel", active);
+        x.setAttribute("aria-pressed", String(active));
+      });
+    };
+  });
+  updateSourceNote(state ? state.source : "esp32");
 }
 
 /* Шапка: статус ядра DSP и канал его состояния.
@@ -1020,13 +1073,17 @@ function render(){
     ? muteDesired : !!state.muted;
   if (!state.muted && !audioPendingCount) userMute = false;  /* система сняла mute */
   const redMute = userMute && effectiveMuted;
-  $("muteBtn").textContent = effectiveMuted ? "СНЯТЬ MUTE" : "MUTE";
   $("muteBtn").classList.toggle("sel", redMute);
+  $("muteBtn").classList.toggle("is-muted", effectiveMuted);
+  $("muteBtn").setAttribute("aria-pressed", String(effectiveMuted));
+  $("muteBtn").setAttribute("aria-label", effectiveMuted ? "Снять MUTE" : "MUTE");
+  $("muteBtn").title = effectiveMuted ? "Снять MUTE (звук выключен)" : "MUTE (выключить звук)";
 
   document.querySelectorAll("#srcBtns button").forEach(b => {
     if (b.disabled) return;                 /* заготовки не бывают активными */
     b.classList.toggle("sel", b.dataset.src === state.source);
   });
+  updateSourceNote(state.source);
   /* Аудит §5.3: во время эфира прошивка отвечает на /api/fs 409 — кнопки Fs
    * блокируем заранее, чтобы не показывать заведомо отклонённую команду. */
   const radioLive = !!(radioData && (radioData.state === "connecting" ||
@@ -1112,23 +1169,30 @@ function renderPlayer(){
     ? muteDesired : !!st.muted;
   const srcName = {esp32:"NETWORK", usb:"USB-DAC", bt:"BLUETOOTH",
                    sd:"USB / SD", tone:"Тон AT32"}[st.source] || st.source || "—";
-  const radioPlaying = radioData && radioData.state !== "stopped";
-  const radioPaused = radioData && radioData.state === "paused";
+  const hasRadioStation = !!(radioData && (
+    radioHumanName(radioData.station) || radioHumanName(radioData.title) ||
+    radioIsHttpUrl(radioData.requested_url || radioData.url || "")));
+  const radioStoppedWithStation = !!(radioData && radioData.state === "stopped" && hasRadioStation);
+  const radioPlaying = !!(radioData && radioData.state !== "stopped");
+  const showRadioMeta = radioPlaying || radioStoppedWithStation;
+  const radioPaused = !!(radioData && radioData.state === "paused");
   const radioStateName = radioData ? ({connecting:"подключение…", buffering:"буферизация…",
-    playing:"в эфире", paused:"пауза", error:"ошибка"}[radioData.state] || radioData.state) : "";
+    playing:"в эфире", paused:"пауза", stopped:"остановлено",
+    error:"ошибка"}[radioData.state] || radioData.state) : "";
   const stationName = radioHumanName(radioData ? radioData.station : "") || "Интернет-радио";
   const trackTitle = radioHumanName(radioData ? radioData.title : "");
-  $("pTrack").textContent = radioPlaying
+  $("pTrack").textContent = showRadioMeta
     ? (trackTitle || stationName || "Подключаемся к станции…")
     : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"));
-  $("pArtist").textContent = radioPlaying
+  $("pArtist").textContent = showRadioMeta
     ? stationName + " · " + radioStateName +
       (radioData.state === "error" && radioData.error ? " · " + radioData.error : "")
     : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
   /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */
-  $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!radioPlaying && !muted) ? "100%" : "0%";
-  $("pPos").textContent = radioPlaying ? "LIVE" : (muted ? "—:—" : "LIVE");
-  $("pDur").textContent = radioPlaying ? (radioPaused ? "ПАУЗА" : "LIVE") : (muted ? "MUTE" : "LIVE");
+  $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!showRadioMeta && !muted) ? "100%" : "0%";
+  $("pPos").textContent = radioPlaying ? "LIVE" : (radioStoppedWithStation ? "—:—" : (muted ? "—:—" : "LIVE"));
+  $("pDur").textContent = radioPlaying ? (radioPaused ? "ПАУЗА" : "LIVE")
+    : (radioStoppedWithStation ? "ОСТАНОВЛЕНО" : (muted ? "MUTE" : "LIVE"));
   /* Центральная кнопка: ▶ показываем, когда звук не идёт — после Stop/ошибки
    * она переключается на ▶ и по нажатию снова запускает последнюю станцию,
    * а MUTE снимается автоматически. Во время эфира — «пауза». */
@@ -1146,8 +1210,9 @@ function renderPlayer(){
    * из скользящего окна/icy-br, когда прошивка его уже посчитала), сжатые —
    * «AAC • 320 KBPS • 48.0 КГЦ». До захвата кодека (codec пуст) —
    * нейтральный «поток • ожидание фрейма...», без ложного «МР3». */
+  const radioHasCodec = !!(radioData && radioData.codec);
   let radioFormat;
-  if (radioData && radioData.codec) {
+  if (radioHasCodec) {
     const codec = String(radioData.codec).toUpperCase();
     const streamHz = Number(radioData.sample_rate_hz || 0);
     const rate = streamHz ? (streamHz / 1000).toFixed(1) + " КГЦ" : "";
@@ -1163,12 +1228,13 @@ function renderPlayer(){
   } else {
     radioFormat = radioData && radioData.state === "error" ? "ошибка кодека" : "поток • ожидание фрейма...";
   }
-  $("pCodec").textContent = radioPlaying ? radioFormat : "PCM 24-bit";
+  const showRadioFormat = radioPlaying || (radioStoppedWithStation && radioHasCodec);
+  $("pCodec").textContent = showRadioFormat ? radioFormat : "PCM 24-bit";
   /* For radio, show the frequency from the decoded MP3 frame, not an estimate. */
-  const streamFs = radioPlaying ? Number(radioData.sample_rate_hz || 0) : Number(st.fs_hz || 0);
+  const streamFs = showRadioFormat ? Number(radioData.sample_rate_hz || 0) : Number(st.fs_hz || 0);
   $("pFs").textContent = streamFs ? (streamFs / 1000).toFixed(1) + " кГц" : "Fs —";
-  /* В эфире частота уже внутри бейджа pCodec — дубль pFs скрываем. */
-  $("pFs").classList.toggle("hide", !!radioPlaying);
+  /* В эфире и на стопе с сохранённым кодеком частота уже внутри pCodec. */
+  $("pFs").classList.toggle("hide", !!showRadioFormat);
   $("pChain").textContent = st.bit_perfect
     ? "BIT-PERFECT DIRECT"
     : "PCM → DSP → 24-bit";
@@ -1304,6 +1370,15 @@ async function radioControl(action){
 async function radioRefresh(){
   try {
     radioData = await api("/api/radio");
+    const activeUrl = radioData.requested_url || radioData.url || "";
+    if (radioIsHttpUrl(activeUrl)) {
+      radioLastSelection = {
+        url: activeUrl,
+        name: radioHumanName(radioData.station) ||
+              (radioLastSelection && radioLastSelection.url === activeUrl ? radioLastSelection.name : "") ||
+              "Интернет-радио"
+      };
+    }
     if (radioData.custom_url && !$('radioUrl').value){
       $('radioUrl').value = radioData.custom_url;
       $('radioName').value = radioData.custom_name || "Моя станция";
@@ -1980,6 +2055,9 @@ $("pPlay").onclick = () => {
   if (radioData && radioData.state === "playing") radioControl("pause");
   else if (radioData && radioData.state === "paused") radioControl("resume");
   else if (radioLastSelection) radioPlay(radioLastSelection.url, radioLastSelection.name, false);
+  else if (radioData && radioIsHttpUrl(radioData.requested_url || radioData.url || ""))
+    radioPlay(radioData.requested_url || radioData.url,
+              radioHumanName(radioData.station) || "Интернет-радио", false);
   else toggleMute(true);
 };
 $("pStop").onclick = () => radioControl("stop");

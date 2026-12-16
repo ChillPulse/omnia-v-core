@@ -77,7 +77,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
          * микро-задержка шины MSPI (Flash/PSRAM), пока в PSRAM-кольце ХОТЬ
          * ЧТО-ТО есть. Гейт закрывается только при РЕАЛЬНОМ опустошении
          * (avail_frames == 0): тогда note_underrun включает полную
-         * перебуферизацию (восстановительная цель 2750 мс ≥ 600-800 мс
+         * перебуферизацию (плавная восстановительная цель 600–700 мс
          * полноценной подушки) — и до неё гейт молчит, без чередования
          * «зырь-зырь» по 23 мс. used_frames > 0 при закрытом гейте
          * сюда не попадает: try_start его не пустит. */
@@ -327,8 +327,9 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
         ESP_LOGE(TAG, "Не удалось создать задачу I2S TX");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "I2S0 Slave TX запущен на Core 1 (BCK=GPIO%d, WS=GPIO%d, DOUT=GPIO%d, DMA=80 КБ)",
-             OMNIA_ESP_I2S_BCK_GPIO, OMNIA_ESP_I2S_WS_GPIO, OMNIA_ESP_I2S_DOUT_GPIO);
+    ESP_LOGI(TAG, "I2S0 Slave TX запущен на Core 1 (BCK=GPIO%d, WS=GPIO%d, DOUT=GPIO%d, DMA=%u КБ)",
+             OMNIA_ESP_I2S_BCK_GPIO, OMNIA_ESP_I2S_WS_GPIO, OMNIA_ESP_I2S_DOUT_GPIO,
+             (unsigned)((OMNIA_DMA_DESC_COUNT * OMNIA_DMA_FRAMES_PER_DESC * 8U) / 1024U));
     return ESP_OK;
 }
 

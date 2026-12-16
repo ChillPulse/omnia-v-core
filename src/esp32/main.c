@@ -220,6 +220,13 @@ void app_main(void)
         ESP_LOGW(TAG, "TFT ST7789 недоступен: %s", esp_err_to_name(ret));
     }
 
+    ESP_LOGI(TAG, "Память после init: INTERNAL=%u КБ (min=%u КБ), DMA=%u КБ (max_blk=%u КБ), PSRAM=%u КБ",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
+             (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
+
     /* Главный цикл супервизора Core 0 */
     while (1) {
         /* Тон: таймаут и аварийное глушение. PING живёт в at32_bridge.c

@@ -199,8 +199,12 @@ void omnia_ws_bind(httpd_handle_t server)
     s_server = server;
     clients_init();
     if (!s_keepalive_run && s_lock) {
+        static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_ws_keepalive_stack[3072];
+        static StaticTask_t s_ws_keepalive_tcb;
         s_keepalive_run = true;
-        if (xTaskCreate(ws_keepalive_task, "omnia_ws_push", 3072, NULL, 4, NULL) != pdPASS) {
+        if (!xTaskCreateStatic(ws_keepalive_task, "omnia_ws_push",
+                               sizeof(s_ws_keepalive_stack) / sizeof(StackType_t),
+                               NULL, 4, s_ws_keepalive_stack, &s_ws_keepalive_tcb)) {
             s_keepalive_run = false;
             ESP_LOGW(TAG, "не удалось создать задачу WS keepalive — пуш только по событиям");
         }

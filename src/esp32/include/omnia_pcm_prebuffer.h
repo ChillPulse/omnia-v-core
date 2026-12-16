@@ -11,17 +11,19 @@ extern "C" {
 #endif
 
 #define OMNIA_PCM_PREBUFFER_MIN_MS       600U
-/* Dual slope: quick start for a new stream, deeper recovery after starvation. */
-#define OMNIA_PCM_PREBUFFER_MAX_MS       2750U
-#define OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS 2500U
-#define OMNIA_PCM_PREBUFFER_STEP_MS      250U
+/* Единый плавный порог 600–700 мс (без скачка на 2750 мс): быстрый старт и
+ * мягкое восстановление шагом 50 мс при голодании, с возвратом к 600 мс
+ * после минуты стабильного воспроизведения. */
+#define OMNIA_PCM_PREBUFFER_MAX_MS       700U
+#define OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS 600U
+#define OMNIA_PCM_PREBUFFER_STEP_MS      50U
 #define OMNIA_PCM_PREBUFFER_STABLE_MS   60000U
 /* Ранний выход по 1024 фреймам (~23 мс) удалён (стабилизация 24/7):
  * он создавал 23-мс «пулемёт» на пачковых потоках. Защита от ложных
  * закрытий живёт в audio_i2s_slave.c: пока used_frames > 0, короткое
  * чтение фидера не закрывает гейт; реальное опустошение (used == 0)
- * включает полную подушку (MIN_MS 600 / MAX_MS 2750 — минимум 600-800 мс
- * звука перед следующим открытием). */
+ * включает полную подушку в плавном окне 600–700 мс перед следующим
+ * открытием гейта. */
 
 typedef struct {
     uint32_t sample_rate_hz;

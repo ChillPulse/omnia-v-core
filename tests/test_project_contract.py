@@ -382,11 +382,12 @@ class ProjectContract(unittest.TestCase):
         # Изоляция ядер (стабилизация 24/7, живой стенд IDLE0 TWDT):
         # decode возвращён на Core 1 рядом с I2S-feeder'ом (prio 22 > 7 —
         # feeder главнее); radio_task (TLS/сеть) и Wi-Fi остаются на Core 0.
-        self.assertIn('xTaskCreatePinnedToCore(radio_decoder_task', radio)
-        self.assertIn('xTaskCreatePinnedToCore(radio_task', radio)
-        self.assertIn('&s_decoder_task, 1)', radio)
-        self.assertNotIn('&s_decoder_task, 0)', radio)
-        self.assertIn('NULL, 0) != pdPASS', radio)
+        self.assertIn('xTaskCreateStaticPinnedToCore(', radio)
+        self.assertIn('radio_decoder_task, "omnia_decode"', radio)
+        self.assertIn('radio_task, "omnia_radio"', radio)
+        self.assertIn('&s_decoder_tcb, 1)', radio)
+        self.assertNotIn('&s_decoder_tcb, 0)', radio)
+        self.assertIn('&s_radio_tcb, 0))', radio)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', radio)
         self.assertIn('pools->compressed_size < OMNIA_COMPRESSED_RING_BYTES', radio)
         self.assertIn('pools->pcm_size < OMNIA_PCM_RING_BYTES', radio)
@@ -398,7 +399,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_pcm_prebuffer_note_underrun', audio)
         self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U',
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U',
                       (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
         self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
         self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
@@ -529,13 +530,13 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('omnia_audio_pcm_stream_reset(true)', network)
         for field in ('codec[8]', 'bitrate_kbps', 'sample_rate_hz', 'content_type'):
             self.assertIn(field, header)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U', pcm_header)
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U', pcm_header)
         pop = audio[audio.index('static size_t pcm_ring_pop('):
                    audio.index('size_t omnia_audio_pcm_write(')]
         self.assertIn('if (avail_frames < max_frames)', pop)
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', pop)
         self.assertIn('return 0U;', pop)
-        self.assertIn('gate->target_ms = OMNIA_PCM_PREBUFFER_MAX_MS;', pcm_gate)
+        self.assertIn('OMNIA_PCM_PREBUFFER_STEP_MS', pcm_gate)
         self.assertIn('s_state.bitrate_kbps', radio)
         self.assertIn('s_state.sample_rate_hz', radio)
         # Stage-2: стартовый watchdog (кап10 с/окно 6 с) проверяется на каждой
@@ -1354,10 +1355,11 @@ class ProjectContract(unittest.TestCase):
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
         # Порядок важен для телефона: полоса источников — самой первой под шапкой,
-        # до громкости не надо скроллить; MUTE — в той же строке, что бегунок.
+        # MUTE — компактно в строке транспорта рядом со Stop, освобождая всю ширину
+        # блока громкости под длинный и плавный ползунок.
         self.assertLess(player.index('id="srcBtns"'), player.index('id="pPlay"'))
-        self.assertLess(player.index('id="pPlay"'), player.index('id="vol"'))
-        self.assertLess(player.index('id="vol"'), player.index('id="muteBtn"'))
+        self.assertLess(player.index('id="pStop"'), player.index('id="muteBtn"'))
+        self.assertLess(player.index('id="muteBtn"'), player.index('id="vol"'))
         # Обе иконки в разметке, переключение — классом, а не генерацией SVG.
         self.assertIn('class="i-pause"', player)
         self.assertIn('class="i-play"', player)
@@ -1908,8 +1910,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('if (avail_frames > 0U)', audio)      # used > 0: гейт не закрывать
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', audio)
         self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U', gate_h)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       2750U', gate_h)
-        # Стартовый порог и двойной склон без раннего выхода.
+        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U', gate_h)
+        # Стартовый порог и плавное окно 600-700 мс без раннего выхода.
         self.assertIn('return false;', gate_c)
 
         # --- 3) DMA: 13 × 512 × 8 Б = 52 КБ (~139-151 мс автономности).
@@ -1917,8 +1919,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       512U', esp32)
 
         # --- 4) Декодер на Core 1, yield-хелпер во всех ветках.
-        self.assertIn('&s_decoder_task, 1)', radio)
-        self.assertNotIn('&s_decoder_task, 0)', radio)
+        self.assertIn('&s_decoder_tcb, 1)', radio)
+        self.assertNotIn('&s_decoder_tcb, 0)', radio)
         self.assertIn('static void decoder_yield_if_due(int64_t *last_yield_us)',
                       radio)
         self.assertGreaterEqual(radio.count('decoder_yield_if_due(&last_yield_us)'),
@@ -1963,6 +1965,107 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('available < RADIO_CODEC_DETECT_MIN_BYTES && !eof', radio)
         # Сигнатура OggS + fLaC внутри первых 512 байт — детекция цела.
         self.assertIn("'fLaC'", radio)
+
+    def test_sram_audit_pipeline_and_flagship_ui_polish(self):
+        """Часть A (аудит SRAM, 600–700 мс, 0 мс gapless reconnect, Ogg-FLAC,
+        стабильный KBPS) + Часть B (STOP хранит станцию, MUTE в плеере,
+        длинный ползунок громкости, компактная полоса источников без мусора)."""
+        sdk = (ROOT / 'sdkconfig.defaults').read_text()
+        for opt in (
+            'CONFIG_SPIRAM_USE_MALLOC=y',
+            'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048',
+            'CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536',
+            'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y',
+            'CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y',
+        ):
+            self.assertIn(opt, sdk)
+
+        lcd = (ROOT / 'src/esp32/lcd_st7789.c').read_text()
+        self.assertIn('#define LCD_STRIP_LINES     16', lcd)
+        self.assertIn('.max_transfer_bytes = LCD_STRIP_BYTES', lcd)
+        self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', lcd)
+        self.assertIn('s_dma_strip = heap_caps_malloc(LCD_STRIP_BYTES', lcd)
+
+        alloc_h = (ROOT / 'src/esp32/third_party/micro_flac/alloc.h').read_text()
+        alloc_code = '\n'.join(
+            line for line in alloc_h.splitlines()
+            if not line.lstrip().startswith('//')
+        )
+        self.assertNotIn('MALLOC_CAP_32BIT', alloc_code)
+        self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', alloc_code)
+
+        aac = (ROOT / 'src/esp32/web/omnia_aac_decoder.cpp').read_text()
+        self.assertIn('OMNIA_AAC_EXT_BSS int16_t g_pcm16[4096 + 64];', aac)
+
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        self.assertIn('EXT_RAM_BSS_ATTR static mp3dec_t s_mp3;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static omnia_radio_status_t s_state;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static radio_cmd_t s_submit_command;', radio)
+        self.assertIn('#define RADIO_PLUGIN_WINDOW_BYTES    65536U', radio)
+        self.assertIn('#define RADIO_GAPLESS_RECONNECT_DELAY_MS 0U', radio)
+        self.assertIn('.keep_alive_enable = true', radio)
+        self.assertIn('#include "omnia_bitrate.h"', radio)
+        self.assertIn('consumed == 0U && produced == 0U', radio)
+        # STOP не затирает метаданные станции (очистка только при PLAY).
+        qcmd_start = radio.index('static esp_err_t queue_command(')
+        qcmd = radio[qcmd_start:radio.index('\nstatic ', qcmd_start + 1)]
+        qcmd_mux = qcmd[qcmd.index('portENTER_CRITICAL(&s_state_mux);'):]
+        self.assertLess(qcmd_mux.index('if (kind == RADIO_CMD_PLAY)'),
+                        qcmd_mux.index("s_state.title[0] = '\\0';"))
+        self.assertLess(qcmd_mux.index('if (kind == RADIO_CMD_PLAY)'),
+                        qcmd_mux.index("s_state.codec[0] = '\\0';"))
+        # omnia_radio_set_paused не кладёт omnia_radio_status_t на стек httpd.
+        paused_fn = radio[radio.index('esp_err_t omnia_radio_set_paused('):
+                          radio.index('void omnia_radio_stop(')]
+        paused_code = re.sub(r'/\*.*?\*/', '', paused_fn, flags=re.S)
+        self.assertNotIn('omnia_radio_status_t', paused_code)
+
+        # 7 проверенных non-flash/non-NVS задач со стеками в PSRAM.
+        for path, name in (
+            ('src/esp32/web/omnia_radio.c', 'omnia_radio'),
+            ('src/esp32/web/omnia_radio.c', 'omnia_decode'),
+            ('src/esp32/omnia_mdns.c', 'omnia_mdns'),
+            ('src/esp32/web/omnia_web.c', 'omnia_tone_start'),
+            ('src/esp32/web/omnia_ws.c', 'omnia_ws_push'),
+            ('src/esp32/rgb_lubdub.c', 'omnia_rgb'),
+            ('src/esp32/at32_bridge.c', 'at32_keepalive'),
+        ):
+            src = (ROOT / path).read_text()
+            self.assertIn('EXT_RAM_BSS_ATTR', src)
+            self.assertIn('xTaskCreateStatic', src)
+            self.assertIn(f'"{name}"', src)
+
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('static EXT_RAM_BSS_ATTR omnia_radio_status_t radio_status;', web)
+        self.assertIn('static EXT_RAM_BSS_ATTR omnia_radio_status_t radio;', web)
+
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        self.assertNotIn('DMA=80 КБ', audio)
+
+        flac_plugin = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
+        self.assertIn('ogg_sync_scan', flac_plugin)
+        self.assertIn('g_is_ogg', flac_plugin)
+
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        transport = player[player.index('class="transport"'):player.index('class="bar"')]
+        self.assertIn('id="pStop"', transport)
+        self.assertIn('id="muteBtn"', transport)
+        self.assertNotIn('id="pNote"', player)
+        self.assertNotIn('Интернет-радио · MP3', player)
+        self.assertNotIn('заготовки: кнопки отключены', player)
+        for desc in (
+            'Web-радио и DLNA',
+            'Локальные файлы (USB-флешка / microSD)',
+            'Внешний транспорт USB Audio',
+            'Приёмник BT LDAC / aptX HD',
+        ):
+            self.assertIn(desc, ui)
+        self.assertIn('id="netModeBtns"', player)
+        self.assertIn('Web-радио', player)
+        self.assertIn('DLNA', player)
+        self.assertIn('stopped:"остановлено"', ui)
+
 
 
 if __name__ == '__main__':

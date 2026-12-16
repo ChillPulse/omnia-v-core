@@ -8,6 +8,7 @@
 #include <math.h>
 #include <string.h>
 #include "driver/rmt_tx.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -119,7 +120,14 @@ esp_err_t omnia_rgb_ring_init(void)
     ESP_ERROR_CHECK(rmt_new_bytes_encoder(&bytes_enc_cfg, &g_bytes_enc));
     ESP_ERROR_CHECK(rmt_enable(g_rmt_chan));
 
-    xTaskCreatePinnedToCore(rgb_animator_task, "omnia_rgb", 3072, NULL, 4, NULL, 0);
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_rgb_stack[3072];
+    static StaticTask_t s_rgb_tcb;
+    if (!xTaskCreateStaticPinnedToCore(rgb_animator_task, "omnia_rgb",
+                                       sizeof(s_rgb_stack) / sizeof(StackType_t),
+                                       NULL, 4, s_rgb_stack, &s_rgb_tcb, 0)) {
+        ESP_LOGE(TAG, "Не удалось создать задачу кольца RGB");
+        return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(TAG, "Кольцо WS2812 (%d LED) с режимом «lub-dub» запущено на GPIO%d",
              OMNIA_RGB_RING_LED_COUNT, OMNIA_ESP_RGB_RING_GPIO);
     return ESP_OK;

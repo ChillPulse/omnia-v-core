@@ -39,6 +39,11 @@ static const char *TAG = "lcd_st7789";
 #define LCD_H_RES           240
 #define LCD_V_RES           320
 #define LCD_BPP             16
+/* Передача в I80 полосами по 16 строк (240×16×2 = 7680 Б во внутренней DMA):
+ * полный кадровый буфер 150 КБ лежит в PSRAM и не съедает внутреннюю SRAM
+ * (экономия 142.5 КБ, запас под Wi-Fi/lwIP/TLS и будущий LVGL 60 FPS). */
+#define LCD_STRIP_LINES     16
+#define LCD_STRIP_BYTES     (LCD_H_RES * LCD_STRIP_LINES * (LCD_BPP / 8))
 
 /* Тактирование: I2S LCD_CAM даёт PCLK = 160 МГц / (2 * (2 * pclk_prescale)).
  * 160 МГц / 16 = 10 МГц — надёжно для ESP32-S3 + ST7789 через буфер;
@@ -127,9 +132,11 @@ static bool                      s_pcf_ready = false;
 static esp_lcd_panel_io_handle_t s_io_handle    = NULL;
 static esp_lcd_panel_handle_t    s_panel_handle = NULL;
 
-/* Кадровый буфер 240x320 RGB565 во внутренней SRAM (DMA), ~150 КБ */
-static uint16_t *s_fb     = NULL;
-static size_t    s_fb_len = 0U;
+/* Кадровый буфер 240x320 RGB565 в Octal PSRAM (~150 КБ) + буфер полосы DMA
+ * (7.5 КБ во внутренней SRAM) для передачи по шине I80. */
+static uint16_t *s_fb        = NULL;
+static uint16_t *s_dma_strip = NULL;
+static size_t    s_fb_len    = 0U;
 static SemaphoreHandle_t s_flush_done = NULL;
 
 static uint32_t s_fs_hz      = 0U;
@@ -289,12 +296,23 @@ static bool on_flush_done(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_e
 
 esp_err_t omnia_lcd_flush(void)
 {
-    if (!s_panel_handle || !s_fb) return ESP_ERR_INVALID_STATE;
+    if (!s_panel_handle || !s_fb || !s_dma_strip) return ESP_ERR_INVALID_STATE;
     if (s_flush_done) (void)xSemaphoreTake(s_flush_done, 0);
-    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel_handle, 0, 0, LCD_H_RES, LCD_V_RES, s_fb);
-    /* Ждём DMA-транзакцию перед следующей отрисовкой, иначе буфер уйдёт из-под DMA. */
-    if (err == ESP_OK && s_flush_done) (void)xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(500));
-    return err;
+    for (int y = 0; y < LCD_V_RES; y += LCD_STRIP_LINES) {
+        const int lines = (y + LCD_STRIP_LINES <= LCD_V_RES)
+            ? LCD_STRIP_LINES : (LCD_V_RES - y);
+        const size_t bytes = (size_t)LCD_H_RES * (size_t)lines * sizeof(uint16_t);
+        memcpy(s_dma_strip, s_fb + (size_t)y * LCD_H_RES, bytes);
+        esp_err_t err = esp_lcd_panel_draw_bitmap(
+            s_panel_handle, 0, y, LCD_H_RES, y + lines, s_dma_strip);
+        if (err != ESP_OK) return err;
+        /* Ждём DMA-транзакцию полосы до следующей копии из PSRAM. */
+        if (s_flush_done &&
+            xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(500)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    return ESP_OK;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -403,7 +421,7 @@ esp_err_t omnia_lcd_init(void)
             OMNIA_ESP_LCD_D6_GPIO, OMNIA_ESP_LCD_D7_GPIO,
         },
         .bus_width          = 8,
-        .max_transfer_bytes = LCD_H_RES * LCD_V_RES * (LCD_BPP / 8),
+        .max_transfer_bytes = LCD_STRIP_BYTES,
         .psram_trans_align  = 64,
         .sram_trans_align   = 4,
     };
@@ -457,13 +475,23 @@ esp_err_t omnia_lcd_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel_handle, true, false), TAG, "mirror");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel_handle, true), TAG, "disp_on");
 
-    /* 6. Кадровый буфер: только внутренняя DMA-память (PSRAM для I80 не поддерживается). */
+    /* 6. Полный кадровый буфер — в PSRAM (150 КБ), короткий DMA-буфер полосы
+     *    (7.5 КБ) — во внутренней DMA-SRAM (I80 читает напрямую из DMA). */
     s_fb_len = (size_t)LCD_H_RES * LCD_V_RES;
     s_fb = heap_caps_malloc(s_fb_len * sizeof(uint16_t),
-                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_fb) {
-        ESP_LOGE(TAG, "Нет %u КБ внутренней SRAM под кадровый буфер",
+        ESP_LOGE(TAG, "Нет %u КБ PSRAM под кадровый буфер",
                  (unsigned)(s_fb_len * sizeof(uint16_t) / 1024U));
+        return ESP_ERR_NO_MEM;
+    }
+    s_dma_strip = heap_caps_malloc(LCD_STRIP_BYTES,
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+    if (!s_dma_strip) {
+        ESP_LOGE(TAG, "Нет %u Б внутренней DMA SRAM под полосу LCD",
+                 (unsigned)LCD_STRIP_BYTES);
+        heap_caps_free(s_fb);
+        s_fb = NULL;
         return ESP_ERR_NO_MEM;
     }
     for (size_t i = 0; i < s_fb_len; ++i) s_fb[i] = COLOR_BLACK;
@@ -473,9 +501,10 @@ esp_err_t omnia_lcd_init(void)
         (void)omnia_lcd_set_backlight(100U);
     }
 
-    ESP_LOGI(TAG, "ST7789 %dx%d запущен: PCLK=%d МГц, кадр %u КБ",
+    ESP_LOGI(TAG, "ST7789 %dx%d запущен: PCLK=%d МГц, кадр %u КБ (PSRAM), DMA-полоса %u Б",
              LCD_H_RES, LCD_V_RES, LCD_DEFAULT_PCLK_HZ / 1000000,
-             (unsigned)(s_fb_len * sizeof(uint16_t) / 1024U));
+             (unsigned)(s_fb_len * sizeof(uint16_t) / 1024U),
+             (unsigned)LCD_STRIP_BYTES);
     return ESP_OK;
 }
 
