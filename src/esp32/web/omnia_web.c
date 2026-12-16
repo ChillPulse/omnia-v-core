@@ -45,6 +45,7 @@
 #include "omnia_radio_parser.h"
 #include "omnia_radio_favorites.h"
 #include "omnia_radio_favorites_store.h"
+#include "omnia_pcm_prebuffer.h"
 
 static const char *TAG = "omnia_web";
 
@@ -284,6 +285,49 @@ void omnia_web_save_last_source(uint8_t src)
     if (nvs_set_u8(h, OMNIA_WEB_LAST_SRC_KEY, src) == ESP_OK)
         (void)nvs_commit(h);
     nvs_close(h);
+}
+
+#define OMNIA_WEB_RADIO_BUF_KEY "radio_buf_ms"
+
+static bool s_radio_buf_loaded;
+static uint16_t s_radio_buf_ms = (uint16_t)OMNIA_PCM_PREBUFFER_DEFAULT_MS;
+
+static const char *radio_buffer_mode_name(uint16_t ms)
+{
+    if (ms == (uint16_t)OMNIA_PCM_PREBUFFER_FAST_MS) return "fast";
+    if (ms == (uint16_t)OMNIA_PCM_PREBUFFER_STRONG_MS) return "strong";
+    return "balanced";
+}
+
+uint16_t omnia_web_radio_buffer_ms(void)
+{
+    if (s_radio_buf_loaded) return s_radio_buf_ms;
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READONLY, &h) == ESP_OK) {
+        uint16_t saved = (uint16_t)OMNIA_PCM_PREBUFFER_DEFAULT_MS;
+        if (nvs_get_u16(h, OMNIA_WEB_RADIO_BUF_KEY, &saved) == ESP_OK &&
+            omnia_pcm_prebuffer_valid_preset_ms(saved)) {
+            s_radio_buf_ms = saved;
+        }
+        nvs_close(h);
+    }
+    s_radio_buf_loaded = true;
+    return s_radio_buf_ms;
+}
+
+esp_err_t omnia_web_set_radio_buffer_ms(uint16_t ms)
+{
+    if (!omnia_pcm_prebuffer_valid_preset_ms(ms)) return ESP_ERR_INVALID_ARG;
+    (void)omnia_web_radio_buffer_ms();
+    s_radio_buf_ms = ms;
+    omnia_audio_set_prebuffer_ms(ms);
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_set_u16(h, OMNIA_WEB_RADIO_BUF_KEY, ms) == ESP_OK)
+            (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    return ESP_OK;
 }
 
 /* ==========================================================================
@@ -764,6 +808,57 @@ static esp_err_t h_autoplay(httpd_req_t *req)
     omnia_web_set_autoplay(on);
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"autoplay\":%s}",
              on ? "true" : "false");
+    return send_json(req, 200, buf);
+}
+
+/* GET/POST /api/radio/buffer: глубина сетевого PCM-буфера радио (NVS
+ * omnia_cfg/radio_buf_ms). Пресеты: 600 (fast), 1500 (balanced, дефолт),
+ * 2500 (strong). POST — CSRF-защищён, принимает {"ms":...} или {"mode":...}. */
+static esp_err_t h_radio_buffer(httpd_req_t *req)
+{
+    char buf[96];
+    if (req->method == HTTP_GET) {
+        const uint16_t ms = omnia_web_radio_buffer_ms();
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"ms\":%u,\"mode\":\"%s\"}",
+                 (unsigned)ms, radio_buffer_mode_name(ms));
+        return send_json(req, 200, buf);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    if (n < 0) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    uint16_t ms = 0U;
+    float ms_f = 0.0f;
+    char mode[16];
+    if (omnia_web_json_number(body, (size_t)n, "ms", &ms_f)) {
+        if (!isfinite(ms_f) || ms_f < 0.0f || ms_f > 65535.0f) {
+            return send_err(req, OMNIA_WEB_ERR_RANGE);
+        }
+        const uint32_t rounded = (uint32_t)lroundf(ms_f);
+        if (!omnia_pcm_prebuffer_valid_preset_ms(rounded)) {
+            return send_err(req, OMNIA_WEB_ERR_RANGE);
+        }
+        ms = (uint16_t)rounded;
+    } else if (omnia_web_json_string(body, (size_t)n, "mode", mode, sizeof(mode))) {
+        if (strcmp(mode, "fast") == 0) {
+            ms = (uint16_t)OMNIA_PCM_PREBUFFER_FAST_MS;
+        } else if (strcmp(mode, "balanced") == 0) {
+            ms = (uint16_t)OMNIA_PCM_PREBUFFER_BALANCED_MS;
+        } else if (strcmp(mode, "strong") == 0) {
+            ms = (uint16_t)OMNIA_PCM_PREBUFFER_STRONG_MS;
+        } else {
+            return send_err(req, OMNIA_WEB_ERR_RANGE);
+        }
+    } else {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    if (omnia_web_set_radio_buffer_ms(ms) != ESP_OK) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"ms\":%u,\"mode\":\"%s\"}",
+             (unsigned)ms, radio_buffer_mode_name(ms));
     return send_json(req, 200, buf);
 }
 
@@ -1447,7 +1542,7 @@ esp_err_t omnia_web_start(void)
      * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
-    config.max_uri_handlers  = 24;
+    config.max_uri_handlers  = 28;
 
     /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
     if (tone_queue == NULL) {
@@ -1491,6 +1586,8 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_GET,  .handler = h_autoplay,   .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_POST, .handler = h_autoplay,   .user_ctx = NULL },
+        { .uri = "/api/radio/buffer", .method = HTTP_GET,  .handler = h_radio_buffer, .user_ctx = NULL },
+        { .uri = "/api/radio/buffer", .method = HTTP_POST, .handler = h_radio_buffer, .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_GET,  .handler = h_radio_get, .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_POST, .handler = h_radio_post,.user_ctx = NULL },

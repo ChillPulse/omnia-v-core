@@ -397,10 +397,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#define OMNIA_PCM_RING_BYTES            (2560U * 1024U)', pools)
         self.assertIn('omnia_pcm_prebuffer_try_start', audio)
         self.assertIn('omnia_pcm_prebuffer_note_underrun', audio)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U',
-                      (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U',
-                      (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text())
+        self.assertRegex((ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text(),
+                         r'OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
+        self.assertRegex((ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text(),
+                         r'OMNIA_PCM_PREBUFFER_DEFAULT_MS\s+1500U')
+        self.assertRegex((ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text(),
+                         r'OMNIA_PCM_PREBUFFER_MAX_MS\s+2500U')
         self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t', web)
         self.assertIn('EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072]', web)
         self.assertIn('MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT', audio)
@@ -507,10 +509,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
         self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
         self.assertIn('if (content_type_is_unsupported(s_parser.content_type))', radio)
-        # Stage-2 §5.1a: gate пропускает FLAC/AAC, по-прежнему режет opus/video.
+        # Gate пропускает FLAC/AAC/Opus/Vorbis/Ogg, по-прежнему режет video/.
         self.assertIn('text_contains_ci(content_type, "flac")', radio)
         self.assertIn('text_contains_ci(content_type, "aac")', radio)
-        self.assertIn('text_contains_ci(content_type, "application/opus")', radio)
+        self.assertIn('text_contains_ci(content_type, "opus")', radio)
+        self.assertIn('text_contains_ci(content_type, "vorbis")', radio)
+        self.assertIn('text_contains_ci(content_type, "video/")', radio)
         self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
         self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
         self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
@@ -519,8 +523,8 @@ class ProjectContract(unittest.TestCase):
                           radio.index('static void radio_decoder_task(')]
         self.assertIn('set_audio_rate(hz)', pcm_writer)
         self.assertIn('(samples > 0 && !frame_header_seen)', decoder)
-        # Stage-2 §5.1a: FLAC/AAC идут через push-ABI плагин, MP3 — minimp3.
-        self.assertIn('s_session_codec == SESSION_FLAC || s_session_codec == SESSION_AAC', decoder)
+        # FLAC/AAC/Opus/Vorbis идут через push-ABI плагин, MP3 — minimp3.
+        self.assertIn('session_is_plugin(s_session_codec)', decoder)
         self.assertIn('s_plugin_ops->decode_chunk(', decoder)
         self.assertIn('write_pcm_s32(', decoder)
         self.assertLess(pcm_writer.index('set_audio_rate(hz)'),
@@ -530,7 +534,7 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('omnia_audio_pcm_stream_reset(true)', network)
         for field in ('codec[8]', 'bitrate_kbps', 'sample_rate_hz', 'content_type'):
             self.assertIn(field, header)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U', pcm_header)
+        self.assertRegex(pcm_header, r'OMNIA_PCM_PREBUFFER_MAX_MS\s+2500U')
         pop = audio[audio.index('static size_t pcm_ring_pop('):
                    audio.index('size_t omnia_audio_pcm_write(')]
         self.assertIn('if (avail_frames < max_frames)', pop)
@@ -1844,8 +1848,8 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(radio,
                          r'#define RADIO_DECODER_YIELD_INTERVAL_US \(250LL \* 1000LL\)')
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
-        # Стартовые правила НЕ тронуты: 600 мс подушки и кап 10 с.
-        self.assertIn('#define OMNIA_PCM_PREBUFFER_MIN_MS       600U', prebuffer)
+        # Стартовые правила: минимум 600 мс подушки и кап 10 с.
+        self.assertRegex(prebuffer, r'#define OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
         self.assertIn('#define OMNIA_START_TIMEOUT_US   (10LL * 1000000LL)', watchdog)
 
         # 3) Gapless: при FIN/RST с целой подушкой кольцо не сбрасывают.
@@ -1909,8 +1913,9 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('KEEP_FRAMES', audio)
         self.assertIn('if (avail_frames > 0U)', audio)      # used > 0: гейт не закрывать
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', audio)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MIN_MS       600U', gate_h)
-        self.assertIn('OMNIA_PCM_PREBUFFER_MAX_MS       700U', gate_h)
+        self.assertRegex(gate_h, r'OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
+        self.assertRegex(gate_h, r'OMNIA_PCM_PREBUFFER_MAX_MS\s+2500U')
+        self.assertRegex(gate_h, r'OMNIA_PCM_PREBUFFER_ADAPT_SPAN_MS\s+100U')
         # Стартовый порог и плавное окно 600-700 мс без раннего выхода.
         self.assertIn('return false;', gate_c)
 
@@ -2065,6 +2070,81 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('Web-радио', player)
         self.assertIn('DLNA', player)
         self.assertIn('stopped:"остановлено"', ui)
+
+    def test_ogg_flac_eos_buffer_nvs_autoheal_and_opus_vorbis(self):
+        """1) Ogg-FLAC main-loop EOS soft-reset (без EOF);
+        2) Настраиваемый сетевой буфер 0.6/1.5(дефолт)/2.5 с (NVS + API + UI)
+           и гарантированный сброс Auto-Heal в 0/5 после 10 с здорового звука;
+        3) Ogg Opus и Ogg Vorbis через omnia_decoder.h строго в PSRAM."""
+        flac_cpp = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
+        self.assertIn('if (r == micro_flac::FLAC_DECODER_END_OF_STREAM)', flac_cpp)
+        self.assertGreaterEqual(flac_cpp.count('g_flac.reset()'), 4)
+        self.assertIn('g_header_ready = false;', flac_cpp)
+        self.assertIn('OMNIA_DECODER_NEED_INPUT', flac_cpp)
+
+        pb_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        for macro, val in (
+            ('OMNIA_PCM_PREBUFFER_FAST_MS', '600U'),
+            ('OMNIA_PCM_PREBUFFER_BALANCED_MS', '1500U'),
+            ('OMNIA_PCM_PREBUFFER_DEFAULT_MS', '1500U'),
+            ('OMNIA_PCM_PREBUFFER_STRONG_MS', '2500U'),
+        ):
+            self.assertRegex(pb_h, rf'#define {macro}\s+{val}')
+
+        web_c = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('"radio_buf_ms"', web_c)
+        self.assertIn('"/api/radio/buffer"', web_c)
+        self.assertIn('omnia_audio_set_prebuffer_ms(ms)', web_c)
+        self.assertIn('nvs_set_u16', web_c)
+        self.assertIn('nvs_get_u16', web_c)
+        main_c = (ROOT / 'src/esp32/main.c').read_text()
+        self.assertIn('omnia_web_radio_buffer_ms()', main_c)
+        self.assertIn('omnia_audio_set_prebuffer_ms(', main_c)
+        audio_c = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        self.assertIn('omnia_audio_set_prebuffer_ms(', audio_c)
+        self.assertIn('omnia_audio_get_prebuffer_ms(', audio_c)
+
+        radio_c = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        # NVS/flash запрещён на PSRAM-стеках задач радио.
+        self.assertNotIn('omnia_web_radio_buffer_ms', radio_c)
+        self.assertIn('(%u -> 0/%u)', radio_c)
+        self.assertIn('RADIO_AUTO_HEAL_HEALTHY_RESET_US', radio_c)
+        self.assertIn('SESSION_OPUS', radio_c)
+        self.assertIn('SESSION_VORBIS', radio_c)
+        self.assertIn('OpusHead', radio_c)
+        self.assertIn('"vorbis"', radio_c)
+        self.assertIn('omnia_opus_ops()', radio_c)
+        self.assertIn('omnia_vorbis_ops()', radio_c)
+        self.assertIn('expand_mono_s32_inplace', radio_c)
+
+        psram_hpp = (ROOT / 'src/esp32/third_party/psram_compat.hpp').read_text()
+        self.assertIn('MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', psram_hpp)
+        self.assertLess(psram_hpp.index('#include "esp_attr.h"'),
+                        psram_hpp.index('#ifndef IRAM_ATTR'))
+        for plugin in ('omnia_opus_decoder.cpp', 'omnia_vorbis_decoder.cpp'):
+            src = (ROOT / 'src/esp32/web' / plugin).read_text()
+            self.assertIn('EXT_RAM_BSS_ATTR', src)
+            self.assertNotIn('std::malloc', src)
+            self.assertNotIn('MALLOC_CAP_INTERNAL', src)
+
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('id="radioBufferSel"', ui)
+        self.assertIn('Сетевой буфер радио', ui)
+        self.assertIn('value="600"', ui)
+        self.assertIn('value="1500" selected', ui)
+        self.assertIn('value="2500"', ui)
+        self.assertIn('/api/radio/buffer', ui)
+        self.assertIn('<option value="opus">Opus</option>', ui)
+        self.assertIn('<option value="vorbis">Vorbis</option>', ui)
+
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        for src in (
+            'esp32/web/omnia_opus_decoder.cpp',
+            'esp32/web/omnia_vorbis_decoder.cpp',
+            'esp32/third_party/opus_decoder/opus_decoder.cpp',
+            'esp32/third_party/vorbis_decoder/vorbis_decoder.cpp',
+        ):
+            self.assertIn(src, cmake)
 
 
 

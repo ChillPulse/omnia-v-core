@@ -132,6 +132,10 @@ void app_main(void)
 
     /* 4. Подъём ведомого I2S0 Slave TX (32-bit Phillips) на Core 1 */
     ESP_ERROR_CHECK(omnia_audio_i2s_init(&g_static_pools, 48000U));
+    /* Восстанавливаем глубину сетевого буфера радио из NVS на внутреннем
+     * стеке app_main (до старта задач радио в PSRAM). */
+    const uint16_t saved_buf_ms = omnia_web_radio_buffer_ms();
+    omnia_audio_set_prebuffer_ms(saved_buf_ms);
 
     /* 5. Подъём протокольного моста с DSP-процессором AT32F403ACGU7 (UART1 @ 921600 бод) */
     ESP_ERROR_CHECK(omnia_at32_bridge_init(on_usb_vbus_hotplug));

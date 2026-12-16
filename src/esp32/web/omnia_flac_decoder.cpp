@@ -125,7 +125,14 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
             return OMNIA_DECODER_FORMAT_CHANGED;
         }
         if (r == micro_flac::FLAC_DECODER_NEED_MORE_DATA) return OMNIA_DECODER_NEED_INPUT;
-        if (r == micro_flac::FLAC_DECODER_END_OF_STREAM) return OMNIA_DECODER_EOF;
+        if (r == micro_flac::FLAC_DECODER_END_OF_STREAM) {
+            if (g_is_ogg) {
+                g_flac.reset();
+                g_header_ready = false;
+                return OMNIA_DECODER_NEED_INPUT;
+            }
+            return OMNIA_DECODER_EOF;
+        }
         if (r < 0) return OMNIA_DECODER_ERROR; /* фатально до заголовка */
         /* Неожиданный результат без заголовка — не крутимся на месте. */
         return OMNIA_DECODER_NEED_INPUT;
@@ -153,7 +160,17 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
         return OMNIA_DECODER_NEED_INPUT;
     }
     if (r == micro_flac::FLAC_DECODER_NEED_MORE_DATA) return OMNIA_DECODER_NEED_INPUT;
-    if (r == micro_flac::FLAC_DECODER_END_OF_STREAM) return OMNIA_DECODER_EOF;
+    if (r == micro_flac::FLAC_DECODER_END_OF_STREAM) {
+        if (g_is_ogg) {
+            /* Живой Ogg-FLAC (например SECTOR): логический EOS между треками
+             * не завершает HTTP-сессию — мягко сбрасываем декодер и ждём
+             * следующую OggS-страницу (новый BOS) в том же соединении. */
+            g_flac.reset();
+            g_header_ready = false;
+            return OMNIA_DECODER_NEED_INPUT;
+        }
+        return OMNIA_DECODER_EOF;
+    }
     if (r == micro_flac::FLAC_DECODER_HEADER_READY) {
         /* Смена STREAMINFO на лету (редко): обновляем формат, PCM нет. */
         const micro_flac::FLACStreamInfo &si = g_flac.get_stream_info();
@@ -191,6 +208,7 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
                      * или реконнект без EOS): сбрасываем декодер, чтобы
                      * разобрать 0x7F 'F''L''A''C' + STREAMINFO заново. */
                     g_flac.reset();
+                    g_header_ready = false;
                     *consumed = off;
                     return OMNIA_DECODER_NEED_INPUT;
                 }

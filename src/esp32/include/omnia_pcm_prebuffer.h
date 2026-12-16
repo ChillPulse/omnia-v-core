@@ -1,4 +1,3 @@
-/* Adaptive start/rebuffer gate for the PCM ring. No ESP-IDF dependencies. */
 #ifndef OMNIA_PCM_PREBUFFER_H
 #define OMNIA_PCM_PREBUFFER_H
 
@@ -10,40 +9,52 @@
 extern "C" {
 #endif
 
-#define OMNIA_PCM_PREBUFFER_MIN_MS       600U
-/* Единый плавный порог 600–700 мс (без скачка на 2750 мс): быстрый старт и
- * мягкое восстановление шагом 50 мс при голодании, с возвратом к 600 мс
- * после минуты стабильного воспроизведения. */
-#define OMNIA_PCM_PREBUFFER_MAX_MS       700U
+/* Настраиваемая глубина стартового и восстановительного PCM-буфера
+ * (сохраняется в NVS omnia_cfg/radio_buf_ms и задаётся из Web-UI):
+ *  - Быстрый (0.6 с): мгновенный отклик на стабильных MP3/AAC-потоках;
+ *  - Сбалансированный (1.5 с, по умолчанию): запас под TLS-окна и FLAC;
+ *  - Усиленный (2.5 с): тяжёлый FLAC 48/96 кГц (~1400 kbps) и дальние серверы.
+ * Вместимость PCM-кольца: 2.5 МиБ (327 680 стерео-кадров = ~6.83 с @ 48 кГц /
+ * ~7.43 с @ 44.1 кГц), поэтому 2.5 с оставляют > 4 с свободного запаса. */
+#define OMNIA_PCM_PREBUFFER_MIN_MS          600U
+#define OMNIA_PCM_PREBUFFER_FAST_MS         600U
+#define OMNIA_PCM_PREBUFFER_BALANCED_MS     1500U
+#define OMNIA_PCM_PREBUFFER_DEFAULT_MS      1500U
+#define OMNIA_PCM_PREBUFFER_STRONG_MS       2500U
+#define OMNIA_PCM_PREBUFFER_MAX_MS          2500U
+/* После реального опустошения (avail == 0) порог мягко растёт шагом +50 мс
+ * в пределах +100 мс от выбранной базы (но не выше MAX_MS) — без резких
+ * скачков и без «пулемётного» раннего старта по 1024 кадрам (~23 мс). */
+#define OMNIA_PCM_PREBUFFER_ADAPT_SPAN_MS   100U
 #define OMNIA_PCM_PREBUFFER_RECOVERY_MIN_MS 600U
-#define OMNIA_PCM_PREBUFFER_STEP_MS      50U
-#define OMNIA_PCM_PREBUFFER_STABLE_MS   60000U
-/* Ранний выход по 1024 фреймам (~23 мс) удалён (стабилизация 24/7):
- * он создавал 23-мс «пулемёт» на пачковых потоках. Защита от ложных
- * закрытий живёт в audio_i2s_slave.c: пока used_frames > 0, короткое
- * чтение фидера не закрывает гейт; реальное опустошение (used == 0)
- * включает полную подушку в плавном окне 600–700 мс перед следующим
- * открытием гейта. */
+#define OMNIA_PCM_PREBUFFER_STEP_MS         50U
+#define OMNIA_PCM_PREBUFFER_STABLE_MS       60000U
 
 typedef struct {
     uint32_t sample_rate_hz;
-    uint16_t target_ms;
-    uint64_t stable_frames;
+    uint32_t base_ms;       /* выбранный пользователем пресет (600/1500/2500) */
+    uint32_t target_ms;     /* текущий порог с учётом мягкой адаптации */
+    uint32_t stable_frames;
     uint32_t underruns;
-    bool buffering;
+    bool     buffering;
 } omnia_pcm_prebuffer_t;
 
-void omnia_pcm_prebuffer_init(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz);
-void omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz);
-void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate);
-size_t omnia_pcm_prebuffer_target_frames(const omnia_pcm_prebuffer_t *gate);
+/* Зажимает произвольное значение в допустимый диапазон [MIN_MS, MAX_MS]. */
+uint32_t omnia_pcm_prebuffer_clamp_ms(uint32_t ms);
+/* Проверяет, что значение совпадает с одним из трёх UI-пресетов. */
+bool     omnia_pcm_prebuffer_valid_preset_ms(uint32_t ms);
 
-/* Returns false until the current adaptive threshold is in the ring. */
-bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available_frames);
-/* A short I2S feeder read pauses output and raises the next start threshold. */
-void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate);
-/* Long uninterrupted playback gradually lowers an elevated threshold. */
-void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames);
+void   omnia_pcm_prebuffer_init(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz);
+void   omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate);
+void   omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz);
+/* Меняет базовый порог (при старте и восстановлении). Если эфир уже играет,
+ * гейт не закрывается (без щелчка) — новый порог вступит на следующем reset
+ * или опустошении; в состоянии buffering порог обновляется сразу. */
+void   omnia_pcm_prebuffer_set_base_ms(omnia_pcm_prebuffer_t *gate, uint32_t base_ms);
+size_t omnia_pcm_prebuffer_target_frames(const omnia_pcm_prebuffer_t *gate);
+bool   omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available_frames);
+void   omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate);
+void   omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames);
 
 #ifdef __cplusplus
 }

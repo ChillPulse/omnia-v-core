@@ -99,6 +99,8 @@
   .net .lock{opacity:.75;font-size:13px}
   .radio-filter{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--dim);font-size:12px}
   .radio-filter input{accent-color:var(--acc)}
+  .setting-sel{width:100%;margin-top:8px;padding:10px 11px;border:1px solid var(--line);border-radius:10px;
+    background:var(--card2);color:var(--txt);font:inherit;font-size:14px;cursor:pointer}
   .favorite-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center}
   .favorite-actions select{padding:8px 9px;border:1px solid var(--line);border-radius:9px;
     background:var(--card2);color:var(--txt);font-size:13px;cursor:pointer}
@@ -444,6 +446,8 @@
         <option value="mp3">MP3</option>
         <option value="aac">AAC</option>
         <option value="flac">FLAC</option>
+        <option value="opus">Opus</option>
+        <option value="vorbis">Vorbis</option>
       </select>
     </label>
     <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
@@ -567,6 +571,17 @@
       </div>
       <label class="sw"><input type="checkbox" id="autoplaySw"><span></span></label>
     </div>
+  </section>
+
+  <section class="card">
+    <div class="lbl">Сетевой буфер радио</div>
+    <div>Глубина буфера при старте и восстановлении</div>
+    <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
+      <option value="600">Быстрый (0.6 с)</option>
+      <option value="1500" selected>Сбалансированный (1.5 с, по умолчанию)</option>
+      <option value="2500">Усиленный (2.5 с для FLAC и дальних серверов)</option>
+    </select>
+    <div class="note">Сохраняется в NVS. Увеличенный буфер сглаживает провалы TLS-окна на FLAC 48/96 кГц и дальних серверах (кольцо PSRAM вмещает ~7 с).</div>
   </section>
 
   <section class="card">
@@ -1523,6 +1538,7 @@ async function radioSearch(){
       const codec = String(station.codec || "").toLowerCase();
       const urlValue = station.url_resolved || station.url || "";
       const tags = String(station.tags || "");
+      const meta = (codec + " " + String(station.name || "") + " " + tags).toLowerCase();
       return {
         name: station.name || urlValue || "Станция",
         url: urlValue,
@@ -1531,12 +1547,15 @@ async function radioSearch(){
                   station.country, tags].filter(Boolean).join(" · "),
         format: codec.includes("mp3") || codec.includes("mpeg") ? "mp3"
           : (codec.includes("aac") ? "aac"
-          : (codec.includes("flac") ? "flac" : "other")),
+          : (codec.includes("flac") ? "flac"
+          : (codec.includes("opus") ? "opus"
+          : (codec.includes("vorbis") ? "vorbis"
+          : (codec.includes("ogg") ? (meta.includes("flac") ? "flac"
+            : (meta.includes("opus") ? "opus" : "vorbis")) : "other"))))),
         /* Этап 2.1: lossless-фильтр по codec + названию + тегам — так в выдачу
          * попадают JB Radio-2, Mother Earth Radio, Naim, SuperStereo и др.,
          * у которых codec ≠ "FLAC", а FLAC заявлен в имени/тегах. */
-        flac: (codec + " " + String(station.name || "") + " " + tags)
-          .toLowerCase().includes("flac")
+        flac: meta.includes("flac")
       };
     }).filter(entry => radioIsHttpUrl(entry.url));
     if (!radioSearchResults.length){ box.textContent = "Ничего не найдено."; return; }
@@ -2104,6 +2123,30 @@ $("autoplaySw").onchange = async e => {
     await api("/api/autoplay", {on:want});
     toast("Автозапуск " + (want ? "включён" : "выключен"), "good");
   } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
+  finally { e.target.disabled = false; }
+};
+
+/* «Сетевой буфер радио» (600 / 1500 / 2500 мс) — хранится в NVS прошивки. */
+let radioBufferSaved = "1500";
+(async () => {
+  try {
+    const r = await api("/api/radio/buffer");
+    if (r && (r.ms === 600 || r.ms === 1500 || r.ms === 2500)) {
+      radioBufferSaved = String(r.ms);
+      if ($("radioBufferSel")) $("radioBufferSel").value = radioBufferSaved;
+    }
+  } catch(e){ /* устройство недоступно — остаётся значение по умолчанию 1.5 с */ }
+})();
+if ($("radioBufferSel")) $("radioBufferSel").onchange = async e => {
+  const want = e.target.value;
+  const ms = Number(want);
+  const prev = radioBufferSaved;
+  e.target.disabled = true;
+  try {
+    await api("/api/radio/buffer", {ms});
+    radioBufferSaved = want;
+    toast("Буфер радио: " + (ms / 1000).toFixed(1) + " с (сохранено в NVS)", "good");
+  } catch(err){ toast(err.message, "bad"); e.target.value = prev; }
   finally { e.target.disabled = false; }
 };
 

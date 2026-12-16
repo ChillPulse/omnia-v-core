@@ -30,6 +30,7 @@ static omnia_static_pools_t *g_pools         = NULL;
 static SemaphoreHandle_t     g_ring_lock      = NULL;
 static SemaphoreHandle_t     g_i2s_lock       = NULL;
 static omnia_pcm_prebuffer_t g_pcm_prebuffer;
+static uint32_t              g_prebuffer_base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
 static bool                  g_pcm_write_enabled;
 static uint32_t              g_pcm_generation; /* protected by g_ring_lock */
 
@@ -175,6 +176,29 @@ size_t omnia_audio_pcm_filled_frames(void)
     return frames;
 }
 
+void omnia_audio_set_prebuffer_ms(uint32_t ms)
+{
+    const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(ms);
+    if (!g_ring_lock) {
+        g_prebuffer_base_ms = clamped;
+        return;
+    }
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    g_prebuffer_base_ms = clamped;
+    omnia_pcm_prebuffer_set_base_ms(&g_pcm_prebuffer, clamped);
+    xSemaphoreGive(g_ring_lock);
+    ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс", (unsigned long)clamped);
+}
+
+uint32_t omnia_audio_get_prebuffer_ms(void)
+{
+    if (!g_ring_lock) return g_prebuffer_base_ms;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    const uint32_t ms = g_prebuffer_base_ms;
+    xSemaphoreGive(g_ring_lock);
+    return ms;
+}
+
 static void core1_i2s_feeder_task(void *arg)
 {
     (void)arg;
@@ -288,6 +312,7 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     g_i2s_lock = i2s_lock;
     g_pcm_write_enabled = false;
     omnia_pcm_prebuffer_init(&g_pcm_prebuffer, initial_fs_hz);
+    omnia_pcm_prebuffer_set_base_ms(&g_pcm_prebuffer, g_prebuffer_base_ms);
 
     /* Стабилизация 24/7: 13 дескрипторов по 512 стереофреймов (32-bit L+R)
      * = 52 КБ Internal DMA SRAM (~139-151 мс автономного запаса DMA при
