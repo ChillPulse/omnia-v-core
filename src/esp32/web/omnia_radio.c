@@ -958,7 +958,7 @@ static void radio_decoder_task(void *arg)
                     fail_stream(generation,
                         "Неподдерживаемый кодек: радиопоток не распознан (MP3/AAC/FLAC/Opus/Vorbis)");
                 } else {
-                    char fail_msg[128];
+                    char fail_msg[160];
                     snprintf(fail_msg, sizeof(fail_msg),
                              "Старт эфира не удался: звук не пошёл за 10 с (кодек %s не вышел на порог)",
                              session_codec_name(s_session_codec));
