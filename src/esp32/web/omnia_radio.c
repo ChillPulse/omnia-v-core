@@ -1905,10 +1905,10 @@ static void run_station(const radio_cmd_t *cmd)
             (void)esp_http_client_set_header(client, "Accept-Encoding", "identity;q=1,*;q=0");
             (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
             (void)esp_http_client_set_header(client, "Pragma", "no-cache");
-            /* Accept: */* (вместе с Icy-MetaData: 1) обязателен на каждом
-             * запросе и после каждого редиректа: AzuraCast/reverse-proxy
-             * (например Mother Earth Radio) при приоритетном web/списочном
-             * Accept уводит поток в цикл 301 https <-> http. */
+            /* Заголовок Accept ("любой MIME-тип") вместе с Icy-MetaData: 1
+             * обязателен на каждом запросе и после каждого редиректа:
+             * AzuraCast/reverse-proxy (например Mother Earth Radio) при
+             * приоритетном web/списочном Accept уводит поток в цикл 301 https <-> http. */
             (void)esp_http_client_set_header(client, "Accept", "*/*");
 
             /* Non-blocking session: esp_http_client_open() +
