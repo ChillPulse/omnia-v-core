@@ -30,6 +30,54 @@ static void test_socket_read_len(void)
     assert(omnia_radio_pace_read_len(2048U, 1500U) == 1500U);
 }
 
+static void test_ring_fill_target(void)
+{
+    const size_t ring_cap = 1536U * 1024U;
+
+    /* Без лимита (FLAC/Opus/Vorbis): свободное место как есть. */
+    assert(omnia_radio_pace_ring_free(ring_cap, 0U, 0U) == ring_cap);
+    assert(omnia_radio_pace_ring_free(4096U, 100000U, 0U) == 4096U);
+
+    /* MP3/AAC: цель 320 КиБ (диапазон 256-384 КиБ из ТЗ). */
+    assert(OMNIA_RADIO_PACE_MP3_TARGET_BYTES == 320U * 1024U);
+
+    /* Пустое кольцо: свободно ровно до цели (не все 1.5 МиБ). */
+    assert(omnia_radio_pace_ring_free(ring_cap, 0U,
+                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
+           == 320U * 1024U);
+    /* Цель достигнута/перевыполнена: 0 — сокет ждёт, декодер читает. */
+    assert(omnia_radio_pace_ring_free(ring_cap - 320U * 1024U,
+                                      320U * 1024U,
+                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES) == 0U);
+    assert(omnia_radio_pace_ring_free(ring_cap - 321U * 1024U,
+                                      321U * 1024U,
+                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES) == 0U);
+    /* Под целью: остаток до цели, если он меньше физической свободы. */
+    assert(omnia_radio_pace_ring_free(ring_cap - 300U * 1024U,
+                                      300U * 1024U,
+                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
+           == 20U * 1024U);
+    /* Физическая свобода меньше остатка до цели — берём физическую. */
+    assert(omnia_radio_pace_ring_free(10U * 1024U, 100U * 1024U,
+                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
+           == 10U * 1024U);
+
+    /* Композиция с pace_read_len: под целью — полная пачка 16 КиБ... */
+    const size_t under = omnia_radio_pace_ring_free(
+        ring_cap, 0U, OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+    assert(omnia_radio_pace_read_len(under, 16384U) == 16384U);
+    /* ...на цели — 0 (ждём, отдаём тик декодеру; сон сокета 50-150 мс). */
+    const size_t at_target = omnia_radio_pace_ring_free(
+        ring_cap - 320U * 1024U, 320U * 1024U,
+        OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+    assert(omnia_radio_pace_read_len(at_target, 16384U) == 0U);
+    /* В хвосте под целью (< 16 КиБ до цели) — читаем ровно остаток. */
+    const size_t tail = omnia_radio_pace_ring_free(
+        4096U, 320U * 1024U - 4096U, OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+    assert(tail == 4096U);
+    assert(omnia_radio_pace_read_len(tail, 16384U) == 4096U);
+}
+
 static void test_redirect_loop_detection(void)
 {
     const char *a = "https://motherearthradio.de/listen/motherearth/radio.flac";
@@ -88,8 +136,10 @@ int main(void)
     assert(OMNIA_RADIO_PACE_MIN_BYTES == 1024U);
     assert(OMNIA_RADIO_PACE_DELAY_MS == 1U);
     test_socket_read_len();
+    test_ring_fill_target();
     test_redirect_loop_detection();
     test_conn_confirm();
-    puts("[OK] Radio 16 KB reads + redirect loop detection + Auto-Heal confirm");
+    puts("[OK] Radio 16 KB reads + ring fill target (MP3 320 KiB) + "
+         "redirect loop detection + Auto-Heal confirm");
     return 0;
 }

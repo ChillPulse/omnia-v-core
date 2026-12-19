@@ -36,6 +36,7 @@
 #include "omnia_esp32.h"
 #include "omnia_protocol.h"
 #include "lcd_st7789.h"
+#include "omnia_diag.h"
 #include "omnia_tone.h"
 #include "omnia_web_api.h"
 #include "omnia_mdns.h"
@@ -808,6 +809,31 @@ static esp_err_t h_autoplay(httpd_req_t *req)
     omnia_web_set_autoplay(on);
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"autoplay\":%s}",
              on ? "true" : "false");
+    return send_json(req, 200, buf);
+}
+
+/* GET/POST /api/diag/uart: подробный UART-лог буферов [DIAG] каждые 250 мс
+ * (NVS omnia_cfg/diag_uart, по умолчанию выключен — штатный лог раз в 5 с).
+ * POST — CSRF-защищён, тело {"on":true|false}; запись NVS идёт из httpd-задачи. */
+static esp_err_t h_diag_uart(httpd_req_t *req)
+{
+    char buf[64];
+    if (req->method == HTTP_GET) {
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"on\":%s}",
+                 omnia_diag_enabled() ? "true" : "false");
+        return send_json(req, 200, buf);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on;
+    if (n < 0 || !omnia_web_json_bool(body, (size_t)n, "on", &on)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    omnia_diag_set_enabled(on);
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"on\":%s}", on ? "true" : "false");
     return send_json(req, 200, buf);
 }
 
@@ -1586,6 +1612,8 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_GET,  .handler = h_autoplay,   .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_POST, .handler = h_autoplay,   .user_ctx = NULL },
+        { .uri = "/api/diag/uart", .method = HTTP_GET, .handler = h_diag_uart,  .user_ctx = NULL },
+        { .uri = "/api/diag/uart", .method = HTTP_POST,.handler = h_diag_uart,  .user_ctx = NULL },
         { .uri = "/api/radio/buffer", .method = HTTP_GET,  .handler = h_radio_buffer, .user_ctx = NULL },
         { .uri = "/api/radio/buffer", .method = HTTP_POST, .handler = h_radio_buffer, .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },

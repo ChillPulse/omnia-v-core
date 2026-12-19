@@ -26,6 +26,26 @@ extern "C" {
 #define OMNIA_RADIO_PACE_MIN_BYTES        1024U
 #define OMNIA_RADIO_PACE_DELAY_MS         1U
 
+/* Целевое заполнение сжатого кольца зависит от формата: MP3/AAC держим на
+ * ~320 КиБ (внутри диапазона 256-384 КиБ), чтобы сокет вычитывался
+ * регулярно каждые ~50-150 мс и не копил десятки секунд молчания с
+ * последующим TCP ZeroWindow и обрывом Icecast. 0 — без лимита (FLAC и
+ * Ogg-кодеки: полное кольцо 1.5 МиБ, как и раньше). */
+#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (320U * 1024U)
+
+/* Ограничивает свободное место кольца целевым заполнением: пока занято
+ * меньше target_fill — отдаём min(ring_free, остаток до цели); при
+ * достижении цели — 0 (сокет ждёт, декодер освобождает место). */
+static inline size_t omnia_radio_pace_ring_free(size_t ring_free,
+                                                size_t ring_used,
+                                                size_t target_fill)
+{
+    if (target_fill == 0U) return ring_free;
+    if (ring_used >= target_fill) return 0U;
+    const size_t room = target_fill - ring_used;
+    return (room < ring_free) ? room : ring_free;
+}
+
 /* Возвращает размер порции байт для esp_http_client_read() (0 = подождать
  * OMNIA_RADIO_PACE_DELAY_MS мс). Пока ring_free >= max_read_bytes (16384 Б),
  * всегда возвращает полные max_read_bytes без дробления и без пауз. В хвосте

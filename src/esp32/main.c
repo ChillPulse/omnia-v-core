@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "omnia_esp32.h"
 #include "lcd_st7789.h"
+#include "omnia_diag.h"
 #include "omnia_tone.h"
 #include "omnia_web.h"
 #include "omnia_wifi.h"
@@ -213,6 +214,10 @@ void app_main(void)
     } else {
         ESP_LOGW(TAG, "Wi-Fi не запущен: %s", esp_err_to_name(ret));
     }
+
+    /* Телеметрия [DIAG]: задача 250 мс стартует всегда, но печатает только
+     * при включённом тумблере «Подробный UART-лог буферов» (NVS, /api/diag/uart). */
+    omnia_diag_start();
 
     /* Дисплей ST7789 (8080-8P) + PCF8574T. Без расширителя экран не сбросить:
      * ошибка не фатальна — прошивка продолжает работу без LCD, доступна консоль и UART-мост. */

@@ -755,6 +755,20 @@
       <label class="sw"><input type="checkbox" id="osdSw"><span></span></label>
     </div>
   </section>
+
+  <section class="card">
+    <div class="mclk-row">
+      <div>
+        <div>Подробный UART-лог буферов (250 мс)</div>
+        <div class="note">В UART каждые 250 мс — строка <code>[DIAG]</code>
+          с телеметрией тракта NET/DEC/PCM/I2S и мгновенные
+          <code>[DIAG-EVT]</code> (underrun, открытие/закрытие гейта,
+          Auto-Heal, смена кодека). По умолчанию выключен: остаётся штатный
+          лог раз в 5 с.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="diagSw"><span></span></label>
+    </div>
+  </section>
 </section>
 </main>
 
@@ -2122,6 +2136,24 @@ $("autoplaySw").onchange = async e => {
   try {
     await api("/api/autoplay", {on:want});
     toast("Автозапуск " + (want ? "включён" : "выключен"), "good");
+  } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
+  finally { e.target.disabled = false; }
+};
+
+/* «Подробный UART-лог буферов (250 мс)» — состояние живёт в NVS прошивки
+ * (omnia_cfg/diag_uart), поэтому грузим его с устройства при старте UI. */
+(async () => {
+  try {
+    const r = await api("/api/diag/uart");
+    $("diagSw").checked = !!(r && r.on);
+  } catch(e){ /* устройство недоступно — тумблер останется выключенным */ }
+})();
+$("diagSw").onchange = async e => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    await api("/api/diag/uart", {on:want});
+    toast("UART-лог [DIAG] 250 мс " + (want ? "включён" : "выключен"), "good");
   } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
   finally { e.target.disabled = false; }
 };

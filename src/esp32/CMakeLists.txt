@@ -17,6 +17,7 @@
 set(OMNIA_ESP32_SOURCES
     esp32/main.c
     esp32/audio_i2s_slave.c
+    esp32/omnia_diag.c
     esp32/omnia_pcm_prebuffer.c
     esp32/at32_bridge.c
     esp32/bench_command.c

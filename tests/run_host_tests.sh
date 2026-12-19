@@ -208,6 +208,19 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 -Isrc/e
   tests/test_radio_pacing.c -o /tmp/omnia-test-radio-pacing-san
 /tmp/omnia-test-radio-pacing-san
 
+echo "== Host: микро-фейд 20 мс (fade-in/out PCM, анти-поп на УНЧ) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
+  tests/test_fade.c -o /tmp/omnia-test-fade
+/tmp/omnia-test-fade
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 \
+  -Isrc/esp32/include tests/test_fade.c -o /tmp/omnia-test-fade-san
+/tmp/omnia-test-fade-san
+
+echo "== Host: формат строки [DIAG] (телеметрия тракта 250 мс) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
+  tests/test_diag_format.c -o /tmp/omnia-test-diag
+/tmp/omnia-test-diag
+
 echo "== Host: стабильный битрейт (CBR MP3 / icy-br AAC / 5-с окно VBR и FLAC) =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_bitrate.c -o /tmp/omnia-test-bitrate

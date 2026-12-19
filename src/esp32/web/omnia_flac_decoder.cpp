@@ -509,13 +509,13 @@ omnia_decoder_result_t decode_native(const uint8_t *in, size_t in_len,
             continue;
         }
 
-        /* NATIVE_FRAMES: декодирование FLAC-кадров (до 4 кадров в out за один
-         * вызов decode_chunk — снижает число 64 КиБ compressed_ring_peek
-         * копирований и блокировок мьютекса в omnia_radio.c в 4 раза). */
-        size_t batch_produced = 0U;
-        uint32_t batch_count = 0U;
-        uint8_t batch_ch = 0U;
-        uint8_t batch_bps = 0U;
+        /* NATIVE_FRAMES: ровно ОДИН FLAC-кадр за вызов decode_chunk —
+         * управление возвращается после каждого декодированного кадра.
+         * Пакетный декод до 4 кадров за вызов создавал ~200 КБ burst-
+         * трафика по шине PSRAM (рабочие массивы в Octal PSRAM) и глушить
+         * I2S feeder — «барабанная дробь» на 1Zwolle/Czech Radio. Остаток
+         * кадров остаётся в сжатом кольце и будет пикаен следующим окном
+         * (16 КиБ, расширение до 64 КиБ только по NEED_INPUT). */
         while (pos < in_len) {
             const size_t rem = in_len - pos;
             if (rem < 6U) break;
@@ -536,10 +536,6 @@ omnia_decoder_result_t decode_native(const uint8_t *in, size_t in_len,
                                              &g_stream_info, &hdr, &blocksize);
             if (r == FLAC_STOP) {
                 *consumed = pos;
-                if (batch_produced > 0U) {
-                    *produced = batch_produced;
-                    return OMNIA_DECODER_NEED_OUTPUT;
-                }
                 return OMNIA_DECODER_ERROR;
             }
             if (r == FLAC_NONE && blocksize > 0U) {
@@ -549,23 +545,8 @@ omnia_decoder_result_t decode_native(const uint8_t *in, size_t in_len,
                 g_pending_frames = blocksize;
                 g_pending_ch = hdr.numChannels;
                 g_pending_bps = hdr.bitsPerSample;
-                if (batch_produced > 0U &&
-                    (hdr.numChannels != batch_ch || hdr.bitsPerSample != batch_bps)) {
-                    *produced = batch_produced;
-                    return OMNIA_DECODER_NEED_OUTPUT;
-                }
-                batch_ch = hdr.numChannels;
-                batch_bps = hdr.bitsPerSample;
-                batch_produced += flush_pending(
-                    out + batch_produced * batch_ch, out_frames - batch_produced);
-                ++batch_count;
-                const uint32_t est_next = g_stream_info.maxblocksize;
-                if (g_pending_frames > 0U || batch_count >= 4U || est_next == 0U ||
-                    batch_produced + est_next > out_frames) {
-                    *produced = batch_produced;
-                    return OMNIA_DECODER_NEED_OUTPUT;
-                }
-                continue;
+                *produced = flush_pending(out, out_frames);
+                return OMNIA_DECODER_NEED_OUTPUT;
             }
             if (r == FLAC_NEED_MORE) {
                 if (rem >= kFlacMaxNativeWindow) {
@@ -586,10 +567,6 @@ omnia_decoder_result_t decode_native(const uint8_t *in, size_t in_len,
             break;
         }
         *consumed = pos;
-        if (batch_produced > 0U) {
-            *produced = batch_produced;
-            return OMNIA_DECODER_NEED_OUTPUT;
-        }
         return OMNIA_DECODER_NEED_INPUT;
     }
 
