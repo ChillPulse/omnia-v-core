@@ -1831,7 +1831,8 @@ class ProjectContract(unittest.TestCase):
         """Хотфикс по живым логам с d7f6e56: настоящие .csv ё-радио с
         табуляцией «Название\\tURL\\t0»; снятие ~50 % потери CPU декодера
         (исторически при HZ=100; сейчас HZ=1000, yield раз в 250 мс) при
-        неизменном 10-секундном стартовом капе и 600 мс быстрого старте;
+        неизменном 10-секундном стартовом капе и старте по выбранному
+        пресету (600/1500/2500 мс);
         gapless Auto-Heal: при FIN во время PLAYING PCM-кольцо не сбрасывается
         и I2S не глушится, пока подушка готового звука цела; Autoplay —
         в самом верху настроек."""
@@ -2162,7 +2163,7 @@ class ProjectContract(unittest.TestCase):
         Icy-MetaData: 1, детекция цикла редиректов A->B->A, быстрый целочисленный
         FLAC-декодер в Octal PSRAM (IRAM_ATTR только на горячих циклах), сброс
         Auto-Heal за 3 с и по новым валидным кадрам, 12 редиректов + Lavf UA,
-        быстрый первичный старт 600 мс."""
+        первичный старт по выбранному пресету (600/1500/2500 мс)."""
         sdk = (ROOT / 'sdkconfig.defaults').read_text()
         self.assertRegex(sdk, r'(?m)^CONFIG_FREERTOS_HZ=1000$')
 
@@ -2209,10 +2210,13 @@ class ProjectContract(unittest.TestCase):
 
         pb_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
         pb_c = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text()
-        self.assertRegex(pb_h, r'#define OMNIA_PCM_PREBUFFER_START_MS\s+OMNIA_PCM_PREBUFFER_MIN_MS')
-        self.assertIn('bool     initial_start;', pb_h)
-        self.assertIn('gate->target_ms = OMNIA_PCM_PREBUFFER_START_MS;', pb_c)
-        self.assertIn('gate->initial_start = false;', pb_c)
+        # Первый старт — сразу по выбранному пресету: принудительное занижение
+        # стартового порога до 600 мс (START_MS + initial_start) убрано.
+        self.assertNotIn('initial_start', pb_h)
+        self.assertNotIn('initial_start', pb_c)
+        self.assertNotIn('OMNIA_PCM_PREBUFFER_START_MS', pb_h)
+        self.assertNotIn('OMNIA_PCM_PREBUFFER_START_MS', pb_c)
+        self.assertIn('gate->target_ms = gate->base_ms;', pb_c)
 
         run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
         self.assertIn('tests/test_radio_pacing.c', run_sh)
@@ -2296,6 +2300,42 @@ class ProjectContract(unittest.TestCase):
         run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
         self.assertIn('tests/test_fade.c', run_sh)
         self.assertIn('tests/test_diag_format.c', run_sh)
+
+    def test_tcp_wnd_bdp_and_first_start_by_preset(self):
+        """Дальние потоки и старт по пресету (PR после #54, стенд [DIAG]):
+        1) sdkconfig: приёмное TCP-окно lwIP 32 КиБ по закону BDP — дефолтные
+           5744 Б при RTT 0.2 с физически режут скачивание до ~28 КБ/с
+           (потоки 320 kbps/FLAC упирались в потолок 26 КБ/с и проваливались
+           в underrun); recvmbox 32/64; буферы lwIP/TLS остаются в PSRAM
+           (SPIRAM_USE_MALLOC + ALWAYSINTERNAL=2048), запас INTERNAL >= 75 КБ
+           / DMA >= 68 КБ под ST7789 + LVGL 60 FPS не расходуется;
+        2) первый старт открывает звук по выбранному base_ms (600/1500/2500),
+           а не по принудительному 600 мс (initial_start/START_MS убраны);
+        3) чанк ICY-стейджинга RADIO_HTTP_CHUNK_BYTES 8192 Б (был 2048),
+           сокет по-прежнему читается пачками 16 КБ (RADIO_HTTP_READ_BYTES).
+        """
+        sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
+        self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT=32768', sdkconfig)
+        self.assertIn('CONFIG_LWIP_TCP_RECVMBOX_SIZE=32', sdkconfig)
+        self.assertIn('CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64', sdkconfig)
+        # Крупные буферы lwIP/TLS — только в Octal PSRAM.
+        self.assertIn('CONFIG_SPIRAM_USE_MALLOC=y', sdkconfig)
+        self.assertIn('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048', sdkconfig)
+        self.assertIn('CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y', sdkconfig)
+
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        self.assertIn('#define RADIO_HTTP_CHUNK_BYTES         8192U', radio)
+        self.assertIn('#define RADIO_HTTP_READ_BYTES          16384U', radio)
+        # Ни один файл не тащит удалённые символы быстрого старта.
+        for rel in ('src/esp32/audio_i2s_slave.c',
+                    'src/esp32/web/omnia_radio.c'):
+            self.assertNotIn('OMNIA_PCM_PREBUFFER_START_MS',
+                             (ROOT / rel).read_text())
+
+        # DMA-пул I2S (13 × 512 × 8 Б = 52 КБ) и целевой запас не тронуты.
+        esp32 = (ROOT / 'src/esp32/include/omnia_esp32.h').read_text()
+        self.assertIn('#define OMNIA_DMA_DESC_COUNT            13U', esp32)
+        self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       512U', esp32)
 
 
 if __name__ == '__main__':

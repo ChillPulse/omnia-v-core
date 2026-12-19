@@ -57,6 +57,19 @@ CONFIG_HTTPD_MAX_URI_LEN=256
 # HTTPD reserves 3 sockets internally; LWIP_MAX_SOCKETS=16 allows 10 HTTP clients
 # while leaving headroom for the radio HTTP client and other network sockets.
 CONFIG_LWIP_MAX_SOCKETS=16
+# ── Приёмное TCP-окно по закону BDP (окно / RTT = скорость) ──────────────────
+# Дефолтные 5744 Б при RTT 0.2 с (серверы в США/Европе/Австралии, пинг >80 мс)
+# физически режут скачивание до ~28 КБ/с (~26 КБ/с по стенду [DIAG]): потоки
+# 320 kbps и FLAC упираются в потолок и проваливаются в underrun. 32 КиБ
+# поднимают пропускную способность дальних потоков в ~5.7 раза (>150 КБ/с).
+# Mailbox'ы синхронизируют крупные сегменты: TCP-сокет принимает до 32
+# сообщений, tcpiptask — до 64. Буферы lwIP/TLS уходят в Octal PSRAM
+# (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048) —
+# запас внутренней SRAM (INTERNAL >= 75 КБ, DMA >= 68 КБ под ST7789 + LVGL
+# 60 FPS) не расходуется.
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 # WebSocket состояния (httpd_ws_*): мгновенный пуш вместо HTTP-поллинга.
 # Отключать нельзя: маршрут /ws живёт под CONFIG_HTTPD_WS_SUPPORT.
 CONFIG_HTTPD_WS_SUPPORT=y

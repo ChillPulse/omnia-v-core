@@ -248,8 +248,8 @@ void omnia_audio_set_prebuffer_ms(uint32_t ms)
     g_prebuffer_base_ms = clamped;
     omnia_pcm_prebuffer_set_base_ms(&g_pcm_prebuffer, clamped);
     xSemaphoreGive(g_ring_lock);
-    ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс (быстрый старт %u мс)",
-             (unsigned long)clamped, (unsigned)OMNIA_PCM_PREBUFFER_START_MS);
+    ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс (первый старт по порогу)",
+             (unsigned long)clamped);
 }
 
 uint32_t omnia_audio_get_prebuffer_ms(void)

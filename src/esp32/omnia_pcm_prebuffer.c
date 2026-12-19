@@ -41,22 +41,20 @@ void omnia_pcm_prebuffer_init(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_
     memset(gate, 0, sizeof(*gate));
     gate->sample_rate_hz = valid_rate(sample_rate_hz) ? sample_rate_hz : 48000U;
     gate->base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
-    gate->target_ms = OMNIA_PCM_PREBUFFER_START_MS;
+    gate->target_ms = gate->base_ms; /* первый старт — по выбранному пресету */
     gate->buffering = true;
-    gate->initial_start = true;
 }
 
 void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate)
 {
     if (!gate) return;
     gate->base_ms = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
-    /* Быстрый старт: открываем звук по 600 мс; увеличенная база (1500/2500 мс)
-     * добирается в фоне во время воспроизведения и держится после underrun. */
-    gate->target_ms = OMNIA_PCM_PREBUFFER_START_MS;
+    /* Первый старт и каждый reset открывают звук по выбранному пользователем
+     * пресету (600/1500/2500 мс) — занижение до 600 мс убрано. */
+    gate->target_ms = gate->base_ms;
     gate->stable_frames = 0U;
     gate->underruns = 0U;
     gate->buffering = true;
-    gate->initial_start = true;
 }
 
 void omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz)
@@ -70,11 +68,8 @@ void omnia_pcm_prebuffer_set_base_ms(omnia_pcm_prebuffer_t *gate, uint32_t base_
 {
     if (!gate) return;
     gate->base_ms = omnia_pcm_prebuffer_clamp_ms(base_ms);
-    if (gate->initial_start && gate->buffering) {
-        /* Не тормозим первоначальный старт увеличенным пресетом. */
-        gate->target_ms = OMNIA_PCM_PREBUFFER_START_MS;
-    } else if (gate->buffering) {
-        /* Восстановление после underrun: сразу применяем новый порог. */
+    if (gate->buffering) {
+        /* Старте/восстановлении: сразу применяем новый порог. */
         gate->target_ms = gate->base_ms;
     } else if (gate->target_ms > gate->base_ms) {
         /* Во время PLAYING гейт не закрываем; уменьшенный пресет опускает
@@ -98,7 +93,6 @@ bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available
     const size_t target = omnia_pcm_prebuffer_target_frames(gate);
     if (available_frames < target) return false;
     gate->buffering = false;
-    gate->initial_start = false;
     gate->stable_frames = 0U;
     return true;
 }
@@ -107,7 +101,6 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
 {
     if (!gate || gate->buffering) return;
     gate->buffering = true;
-    gate->initial_start = false;
     gate->stable_frames = 0U;
     ++gate->underruns;
     const uint32_t base = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
@@ -126,8 +119,8 @@ void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames
     if (!gate || gate->buffering || !valid_rate(gate->sample_rate_hz)) return;
     const uint32_t base = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
     if (gate->target_ms <= base) {
-        /* После быстрого старта 600 мс не поднимаем target_ms до первого
-         * underrun — иначе первый же провал сразу прыгнул бы на base + 50 мс. */
+        /* Порог уже на базе (снизу его не опускаем) — поднимать счётчик
+         * стабильности бессмысленно. */
         gate->stable_frames = 0U;
         return;
     }
