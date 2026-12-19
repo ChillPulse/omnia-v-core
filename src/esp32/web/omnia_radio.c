@@ -42,7 +42,9 @@ _Static_assert(CONFIG_FREERTOS_HZ == 1000,
 #include "../third_party/minimp3.h"
 
 static const char *TAG = "omnia_radio";
-#define RADIO_HTTP_CHUNK_BYTES         2048U
+/* ICY-стейджинг аудио перед записью в сжатое кольцо: 8192 Б (было 2048 —
+ * мелкие куски добавляли лишние проходы цикла разбора ICY-стрима). */
+#define RADIO_HTTP_CHUNK_BYTES         8192U
 /* Этап 2.1 (§5.4/аудит сети): чтение TLS-сокета ПАЧКАМИ по 16 КБ (в PSRAM
  * worker-буфере) — 2048 Б не успевали за FLAC ~1000 kbps и AAC 320 kbps,
  * отсюда периодические провалы буферизации (CPU AT32 38% → 25%). Вычитка
@@ -991,9 +993,8 @@ static void radio_decoder_task(void *arg)
             stream_active(generation) && !omnia_audio_pcm_is_buffering()) {
             omnia_start_wd_started(&s_start_wd);
             ESP_LOGI(TAG, "Эфир вышел на устойчивый PLAYING — стартовый watchdog снят "
-                     "(старт=%u мс, цель=%lu мс, INTERNAL=%u КБ, DMA=%u КБ, PSRAM=%u КБ)",
-                     (unsigned)OMNIA_PCM_PREBUFFER_START_MS,
-                     (unsigned long)omnia_audio_get_prebuffer_ms(),
+                     "(цель=%u мс, INTERNAL=%u КБ, DMA=%u КБ, PSRAM=%u КБ)",
+                     (unsigned)omnia_audio_get_prebuffer_ms(),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
