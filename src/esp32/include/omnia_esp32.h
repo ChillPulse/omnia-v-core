@@ -104,6 +104,18 @@ size_t    omnia_audio_pcm_filled_frames(void);
 void      omnia_audio_set_prebuffer_ms(uint32_t ms);
 uint32_t  omnia_audio_get_prebuffer_ms(void);
 
+/* ── Телеметрия тракта для [DIAG] (omnia_diag.c, UART каждые 250 мс) ─────── */
+typedef struct {
+    bool     buffering;   /* true = REBUF: гейт закрыт, идёт буферизация */
+    uint32_t target_ms;   /* текущий целевой порог (с адаптацией после underrun) */
+    uint32_t underruns;   /* счётчик реальных опустошений PCM-кольца */
+    uint32_t fill_ms;     /* заполнение PCM-кольца в мс при текущей Fs */
+} omnia_audio_pcm_diag_t;
+void      omnia_audio_pcm_get_diag(omnia_audio_pcm_diag_t *out);
+/* Оценка заполнения I2S DMA в мс (байты, отданные драйверу, минус
+ * проигранное по стене времени; потолок — весь DMA-пул 52 КиБ). */
+uint32_t  omnia_audio_i2s_fill_ms(void);
+
 /* ── Адресная подсветка 12x WS2812 и кардиоритм Standby «lub-dub» (RMT TX) ── */
 typedef enum {
     OMNIA_LED_MODE_OBSIDIAN_CYAN = 0,

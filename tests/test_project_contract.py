@@ -1129,11 +1129,14 @@ class ProjectContract(unittest.TestCase):
         pcm_start = feeder.index('if (!tone_en) {')
         pcm_end = feeder.index('\n        } else {', pcm_start)
         pcm_branch = feeder[pcm_start:pcm_end]
+        pop_call = 'pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES,'
         self.assertIn('if (silence > 0U)', pcm_branch)
         self.assertLess(pcm_branch.index('if (silence > 0U)'),
-                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation)'))
-        self.assertLess(pcm_branch.index('memset(block, 0,'),
-                        pcm_branch.index('pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation)'))
+                        pcm_branch.index(pop_call))
+        # Тишина при перестройке Fs уходит через микро-фейд-аут 20 мс,
+        # а не сырые нули (анти-поп на УНЧ без линии MUTE).
+        self.assertLess(pcm_branch.index('omnia_fade_silence(&g_fade, block'),
+                        pcm_branch.index(pop_call))
         # Канал создаётся ровно один раз — при инициализации.
         self.assertEqual(audio.count('i2s_new_channel('), 1)
 
@@ -2213,6 +2216,86 @@ class ProjectContract(unittest.TestCase):
 
         run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
         self.assertIn('tests/test_radio_pacing.c', run_sh)
+
+    def test_diag_uart_fade_and_flac_single_frame(self):
+        """Стабилизация после TPA3221-стенда (PR после #53):
+        1) FLAC: ровно один кадр за decode_chunk (пакетный декод до 4 кадров
+           из PR #53 убран — burst ~200 КБ по шине PSRAM глушить I2S feeder),
+           окно пика 16 КиБ -> 64 КиБ только по возврату NEED_INPUT;
+        2) целевое заполнение сжатого кольца MP3/AAC 320 КиБ (сокет
+           вычитывается каждые 50-150 мс, без TCP ZeroWindow и обрыва
+           Icecast); FLAC/Opus/Vorbis — полные 1.5 МиБ;
+        3) микро-фейд 20 мс (fade-in при открытии гейта, fade-out перед
+           закрытием/стопом/сменой станции) — без поп-щелчков на УНЧ
+           без линии MUTE;
+        4) подробный UART-лог [DIAG] шагом 250 мс + мгновенные [DIAG-EVT],
+           тумблер в Сервисном меню, NVS omnia_cfg/diag_uart, /api/diag/uart.
+        """
+        # --- 1) FLAC: строго один кадр за вызов, адаптивное окно 16/64 КиБ.
+        flac = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
+        self.assertNotIn('batch_count', flac)
+        self.assertNotIn('batch_produced', flac)
+        self.assertIn('ровно ОДИН FLAC-кадр', flac)
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        self.assertIn('#define RADIO_FLAC_WINDOW_BASE_BYTES 16384U', radio)
+        self.assertIn('s_flac_wide_window = true', radio)
+        self.assertIn('s_flac_wide_window = false', radio)
+        self.assertIn('(s_session_codec == SESSION_FLAC)', radio)
+
+        # --- 2) Целевое заполнение кольца зависит от формата.
+        pacing = (ROOT / 'src/esp32/web/omnia_radio_pacing.h').read_text()
+        self.assertIn('#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (320U * 1024U)',
+                      pacing)
+        self.assertIn('omnia_radio_pace_ring_free', pacing)
+        self.assertIn('omnia_radio_pace_ring_free(', radio)
+        self.assertIn('compressed_ring_target_bytes', radio)
+
+        # --- 3) Микро-фейд 20 мс на 24-битном PCM.
+        fade_h = (ROOT / 'src/esp32/include/omnia_fade.h').read_text()
+        self.assertRegex(fade_h, r'#define OMNIA_FADE_MS\s+20U')
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        for fn in ('omnia_fade_audio(', 'omnia_fade_silence(',
+                   'omnia_fade_scale_out(', 'omnia_fade_gate_open('):
+            self.assertIn(fn, audio)
+        self.assertIn('#include "omnia_fade.h"', audio)
+        self.assertIn('#include "omnia_diag.h"', audio)
+
+        # --- 4) [DIAG] 250 мс, события, NVS и API.
+        diag_c = (ROOT / 'src/esp32/omnia_diag.c').read_text()
+        self.assertIn('#define DIAG_PERIOD_MS  250U', diag_c)
+        self.assertIn('"[DIAG-EVT] %s"', diag_c)
+        self.assertIn('"diag_uart"', diag_c)
+        self.assertIn('"omnia_cfg"', diag_c)
+        diag_h = (ROOT / 'src/esp32/include/omnia_diag.h').read_text()
+        self.assertIn('[DIAG] NET', diag_h)
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('"/api/diag/uart"', web)
+        self.assertIn('h_diag_uart', web)
+        diag_routes = re.findall(r'\{\s*\.uri\s*=\s*"([^"]+)"', web)
+        self.assertEqual(sum(uri == '/api/diag/uart' for uri in diag_routes), 2,
+                         'GET и POST /api/diag/uart должны занимать слоты')
+        main = (ROOT / 'src/esp32/main.c').read_text()
+        self.assertIn('omnia_diag_start()', main)
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        self.assertIn('esp32/omnia_diag.c', cmake)
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        self.assertIn('id="diagSw"', ui)
+        self.assertIn('/api/diag/uart', ui)
+        self.assertIn('Подробный UART-лог буферов (250 мс)', ui)
+
+        # Телеметрия унифицирована: пуш от активного источника + события
+        # звеньев тракта (радио сейчас; USB/SD/BT/USB-DAC — тем же API).
+        self.assertIn('omnia_diag_dec_frame(', radio)
+        self.assertIn('omnia_diag_net_update(', radio)
+        self.assertIn('omnia_diag_event(', radio)
+        self.assertIn('omnia_diag_event(', audio)
+        self.assertIn('omnia_audio_pcm_get_diag', diag_c)
+        self.assertIn('omnia_audio_i2s_fill_ms', diag_c)
+
+        # Хост-тесты фейда и формата [DIAG] подключены к прогону.
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+        self.assertIn('tests/test_fade.c', run_sh)
+        self.assertIn('tests/test_diag_format.c', run_sh)
 
 
 if __name__ == '__main__':

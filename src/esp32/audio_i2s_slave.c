@@ -11,9 +11,12 @@
 #include <string.h>
 #include "driver/i2s_std.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "omnia_diag.h"
+#include "omnia_fade.h"
 #include "omnia_pcm_prebuffer.h"
 #include "omnia_pcm_ring.h"
 
@@ -33,6 +36,12 @@ static omnia_pcm_prebuffer_t g_pcm_prebuffer;
 static uint32_t              g_prebuffer_base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
 static bool                  g_pcm_write_enabled;
 static uint32_t              g_pcm_generation; /* protected by g_ring_lock */
+/* Микро-фейд 20 мс (см. omnia_fade.h): состояние фидера Core 1. */
+static omnia_fade_t          g_fade;
+/* Оценка заполнения I2S DMA для телеметрии [DIAG]: байты, отданные
+ * драйверу, минус проигранное по стене времени. Под g_tone_lock. */
+static int64_t               g_i2s_backlog_bytes;
+static int64_t               g_i2s_last_us;
 
 #define I2S_FS_SETTLE_MS   100U   /* тишина в I2S, пока AT32 перестраивает частоту */
 #define I2S_TONE_LEAD_MS    60U   /* тишина перед синусом: прогрев DMA и XSMT */
@@ -47,8 +56,41 @@ static float                 g_tone_amp      = 0.125f;
  * Живёт в генераторе, поэтому старт тона не ждёт железо и не блокирует HTTP. */
 static uint32_t              g_silence_frames = 0U;
 
-static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generation)
+/* Учёт заполнения I2S DMA для телеметрии [DIAG] (см. g_i2s_backlog_*):
+ * прибавляем отданные драйверу байты и вычитаем проигранное за elapsed
+ * по стене времени; потолок — весь DMA-пул 13 × 512 × 8 Б = 52 КиБ.
+ * Вызывается фидером после каждой i2s_channel_write(). */
+static void i2s_backlog_account(size_t written_bytes, uint32_t fs_hz)
 {
+    if (fs_hz == 0U) return;
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t cap_bytes = (int64_t)OMNIA_DMA_DESC_COUNT *
+                              OMNIA_DMA_FRAMES_PER_DESC * 8;
+    portENTER_CRITICAL(&g_tone_lock);
+    if (g_i2s_last_us == 0) g_i2s_last_us = now_us;
+    const int64_t elapsed = now_us - g_i2s_last_us;
+    if (elapsed > 0) {
+        const int64_t played = (elapsed * (int64_t)fs_hz * 8) / 1000000;
+        g_i2s_backlog_bytes -= played;
+        if (g_i2s_backlog_bytes < 0) g_i2s_backlog_bytes = 0;
+        g_i2s_last_us = now_us;
+    }
+    g_i2s_backlog_bytes += (int64_t)written_bytes;
+    if (g_i2s_backlog_bytes > cap_bytes) g_i2s_backlog_bytes = cap_bytes;
+    portEXIT_CRITICAL(&g_tone_lock);
+}
+
+/* Читает полный кадр из PCM-кольца. Флаги для микро-фейда (omnia_fade.h):
+ *  - gate_opened: гейт только что перешёл из буферизации в воспроизведение
+ *    (fade-in строго с нуля);
+ *  - gate_closed: аудио не отдаётся, потому что гейт не открыт (underrun,
+ *    стоп, смена станции) — фидер рисует fade-out вместо скачка в ноль.
+ * Короткое чтение при ОТКРЫТОМ гейте (avail в (0, max)) флагов не ставит. */
+static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generation,
+                           bool *gate_opened, bool *gate_closed)
+{
+    if (gate_opened) *gate_opened = false;
+    if (gate_closed) *gate_closed = false;
     if (!dst_lr || !generation || max_frames == 0U || !g_pools || !g_pools->pcm_ring || !g_ring_lock ||
         g_pools->pcm_size < sizeof(int32_t) * 2U) {
         return 0U;
@@ -65,10 +107,14 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     }
     *generation = g_pcm_generation;
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
+    const bool was_buffering = g_pcm_prebuffer.buffering;
     if (!omnia_pcm_prebuffer_try_start(&g_pcm_prebuffer, avail_frames)) {
+        /* Гейт не открыт (буферизация после старта/underrun/смены станции). */
         xSemaphoreGive(g_ring_lock);
+        if (gate_closed) *gate_closed = true;
         return 0U;
     }
+    const uint32_t gate_target_ms = g_pcm_prebuffer.target_ms;
 
     if (avail_frames < max_frames) {
         /* Never splice a short PCM tail into a DMA block of silence: that
@@ -87,7 +133,12 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
             return 0U;
         }
         omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
+        const uint32_t underrun_target_ms = g_pcm_prebuffer.target_ms;
         xSemaphoreGive(g_ring_lock);
+        /* Закрытие гейта по underrun: fade-out 20 мс у фидера + событие. */
+        omnia_diag_event("PCM underrun: кольцо пусто, гейт закрыт (цель %u мс)",
+                         (unsigned)underrun_target_ms);
+        if (gate_closed) *gate_closed = true;
         return 0U;
     }
     const size_t to_read = max_frames;
@@ -99,6 +150,12 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
                                            &g_pools->pcm_rd, &g_pools->pcm_filled,
                                            dst_lr, to_read);
     xSemaphoreGive(g_ring_lock);
+    if (was_buffering) {
+        /* Открытие гейта (буферизация -> воспроизведение): fade-in с нуля. */
+        omnia_diag_event("гейт открыт: воспроизведение (цель %u мс)",
+                         (unsigned)gate_target_ms);
+        if (gate_opened) *gate_opened = true;
+    }
     return got;
 }
 
@@ -133,23 +190,27 @@ void omnia_audio_pcm_clear(void)
 {
     if (!g_pools || !g_pools->pcm_ring || !g_ring_lock) return;
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    const bool was_open = !g_pcm_prebuffer.buffering;
     g_pools->pcm_rd = g_pools->pcm_wr = 0U;
     g_pools->pcm_filled = 0U;
     ++g_pcm_generation;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
+    if (was_open) omnia_diag_event("гейт закрыт: PCM очищен (стоп/смена)");
 }
 
 void omnia_audio_pcm_stream_reset(bool accept_writes)
 {
     if (!g_pools || !g_pools->pcm_ring || !g_ring_lock) return;
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    const bool was_open = !g_pcm_prebuffer.buffering;
     g_pools->pcm_rd = g_pools->pcm_wr = 0U;
     g_pools->pcm_filled = 0U;
     ++g_pcm_generation;
     g_pcm_write_enabled = accept_writes;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
+    if (was_open) omnia_diag_event("гейт закрыт: PCM-поток сброшен");
 }
 
 bool omnia_audio_pcm_is_buffering(void)
@@ -226,19 +287,44 @@ static void core1_i2s_feeder_task(void *arg)
         xSemaphoreTake(g_ring_lock, portMAX_DELAY);
         uint32_t block_generation = g_pcm_generation;
         xSemaphoreGive(g_ring_lock);
+        /* Шаг фейда всегда соответствует текущей Fs (44100/48000). */
+        omnia_fade_set_rate(&g_fade, fs_hz);
         if (!tone_en) {
             if (silence > 0U) {
                 /* Keep the entire feeder block silent during Fs settling; do
-                 * not consume or splice new-rate PCM into the tail of this block. */
-                memset(block, 0, I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t));
+                 * not consume or splice new-rate PCM into the tail of this block.
+                 * Гейт уже закрыт set_sample_rate — продолжаем fade-out 20 мс
+                 * из последнего сэмпла (мягкий переход в тишину). */
+                omnia_fade_silence(&g_fade, block, I2S_FEED_CHUNK_FRAMES);
             } else {
-                const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES, &block_generation);
+                bool gate_opened = false;
+                bool gate_closed = false;
+                const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES,
+                                                &block_generation,
+                                                &gate_opened, &gate_closed);
                 if (got < I2S_FEED_CHUNK_FRAMES) {
                     memset(&block[got * 2U], 0,
                            (I2S_FEED_CHUNK_FRAMES - got) * 2U * sizeof(int32_t));
                 }
+                if (got > 0U) {
+                    /* Открытие гейта и каждый реальный кадр — fade-in 0 -> 1.0
+                     * (на старте/после очистки кольца gain и так 0). */
+                    if (gate_opened) omnia_fade_gate_open(&g_fade);
+                    omnia_fade_audio(&g_fade, block, got);
+                } else if (gate_closed) {
+                    /* Гейт закрыт (underrun / стоп / смена станции): мягкий
+                     * микро-фейд-аут 20 мс из последнего сэмпла вместо скачка
+                     * амплитуды в ноль (поп-щелчок на УНЧ без MUTE). */
+                    omnia_fade_silence(&g_fade, block, I2S_FEED_CHUNK_FRAMES);
+                }
+                /* got == 0 и гейт открыт: короткое чтение (микро-задержка
+                 * MSPI) — прежние чистые нули без фейда, чтобы амплитуда
+                 * не «дышала» на каждой задержке шины. */
             }
         } else {
+            /* Тестовый тон обходит фейд; сбрасываем состояние, чтобы после
+             * тона PCM входил через fade-in, а не с полной амплитуды. */
+            omnia_fade_init(&g_fade, fs_hz);
             /* Хвост паузы (лид-ин старта или перестройка Fs) отдаём нулями. */
             const uint32_t silent = (silence < I2S_FEED_CHUNK_FRAMES) ? silence
                                                                      : I2S_FEED_CHUNK_FRAMES;
@@ -278,7 +364,27 @@ static void core1_i2s_feeder_task(void *arg)
             xSemaphoreTake(g_ring_lock, portMAX_DELAY);
             const bool stream_changed = block_generation != g_pcm_generation;
             xSemaphoreGive(g_ring_lock);
-            if (rate_changed || stream_changed) break; /* STOP/Fs/station switch invalidates pending PCM. */
+            if (rate_changed || stream_changed) {
+                /* STOP / смена станции / перестройка Fs: хвост уже
+                 * собранного PCM уходит в DMA с микро-фейд-аутом (вместо
+                 * обрыва на полной амплитуде — первый поп-щелчок). Дальше
+                 * гейт закрыт, и fade-out продолжит тишина. */
+                if (offset < block_bytes && !tone_en) {
+                    int32_t *const tail =
+                        (int32_t *)((uint8_t *)block + offset);
+                    const size_t tail_frames =
+                        (block_bytes - offset) / (2U * sizeof(int32_t));
+                    omnia_fade_scale_out(&g_fade, tail, tail_frames);
+                    size_t tail_written = 0U;
+                    xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
+                    (void)i2s_channel_write(g_tx_chan, (const uint8_t *)tail,
+                                            block_bytes - offset, &tail_written,
+                                            pdMS_TO_TICKS(100));
+                    xSemaphoreGive(g_i2s_lock);
+                    i2s_backlog_account(tail_written, fs_hz);
+                }
+                break; /* STOP/Fs/station switch invalidates pending PCM. */
+            }
             size_t bytes_written = 0U;
             xSemaphoreTake(g_i2s_lock, portMAX_DELAY);
             (void)i2s_channel_write(g_tx_chan, (const uint8_t *)block + offset,
@@ -286,6 +392,7 @@ static void core1_i2s_feeder_task(void *arg)
                                     pdMS_TO_TICKS(100));
             xSemaphoreGive(g_i2s_lock);
             offset += bytes_written;
+            i2s_backlog_account(bytes_written, fs_hz);
             if (bytes_written == 0U) vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
@@ -314,6 +421,9 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     g_pcm_write_enabled = false;
     omnia_pcm_prebuffer_init(&g_pcm_prebuffer, initial_fs_hz);
     omnia_pcm_prebuffer_set_base_ms(&g_pcm_prebuffer, g_prebuffer_base_ms);
+    omnia_fade_init(&g_fade, initial_fs_hz);
+    g_i2s_backlog_bytes = 0;
+    g_i2s_last_us = 0;
 
     /* Стабилизация 24/7: 13 дескрипторов по 512 стереофреймов (32-bit L+R)
      * = 52 КБ Internal DMA SRAM (~139-151 мс автономного запаса DMA при
@@ -378,19 +488,51 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
 
     if (changed) {
         /* Remove samples queued at the previous rate before accepting the new stream. */
+        bool was_open = false;
         if (g_ring_lock && g_pools) {
             xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+            was_open = !g_pcm_prebuffer.buffering;
             g_pools->pcm_rd = g_pools->pcm_wr = 0U;
             g_pools->pcm_filled = 0U;
             ++g_pcm_generation;
             omnia_pcm_prebuffer_set_rate(&g_pcm_prebuffer, fs_hz);
             omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
             xSemaphoreGive(g_ring_lock);
+            if (was_open) omnia_diag_event("гейт закрыт: смена Fs на %lu Гц",
+                                           (unsigned long)fs_hz);
         }
         ESP_LOGI(TAG, "Fs=%lu Hz: буфер очищен, %u мс тишины в I2S",
                  (unsigned long)fs_hz, (unsigned)I2S_FS_SETTLE_MS);
     }
     return ESP_OK;
+}
+
+/* ── Телеметрия [DIAG] (omnia_diag.c): PCM-гейт и заполнение I2S DMA ─────── */
+
+void omnia_audio_pcm_get_diag(omnia_audio_pcm_diag_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!g_ring_lock || !g_pools) return;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    out->buffering = g_pcm_prebuffer.buffering;
+    out->target_ms = g_pcm_prebuffer.target_ms;
+    out->underruns = g_pcm_prebuffer.underruns;
+    const size_t frames = g_pools->pcm_filled / (2U * sizeof(int32_t));
+    const uint32_t fs_hz = g_fs_hz; /* uint32-чтение, гонки нет по смыслу */
+    out->fill_ms = (fs_hz > 0U)
+        ? (uint32_t)(((uint64_t)frames * 1000U) / fs_hz) : 0U;
+    xSemaphoreGive(g_ring_lock);
+}
+
+uint32_t omnia_audio_i2s_fill_ms(void)
+{
+    portENTER_CRITICAL(&g_tone_lock);
+    const int64_t bytes = g_i2s_backlog_bytes;
+    const uint32_t fs_hz = g_fs_hz;
+    portEXIT_CRITICAL(&g_tone_lock);
+    if (fs_hz == 0U || bytes <= 0) return 0U;
+    return (uint32_t)((bytes * 1000) / ((int64_t)fs_hz * 8));
 }
 
 void omnia_audio_set_test_generator(bool enable, float freq_hz, float level_dbfs)
