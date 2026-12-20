@@ -18,6 +18,11 @@ extern "C" {
 
 /* FLAC: native fLaC и Ogg-FLAC, 16/24 бит (flac_decoder + micro_ogg, PSRAM). */
 const omnia_decoder_ops_t *omnia_flac_ops(void);
+/* Мягкий сброс сессии ТОЙ ЖЕ станции (фоновый реконнект): битстрим/Ogg-
+ * демуфер сбрасываются, STREAMINFO/format сохраняются — декодер продолжает
+ * по первому sync-кадру 0xFFF8..0xFFFF без ожидания нового BOS/STREAMINFO.
+ * Полный reset() (смена станции) по-прежнему зачищает заголовок. */
+void omnia_flac_reset_session(void);
 
 /* AAC / HE-AAC ADTS (libfaad2, GPLv2): 16 бит, SBR/PS-частота из кадра. */
 const omnia_decoder_ops_t *omnia_aac_ops(void);

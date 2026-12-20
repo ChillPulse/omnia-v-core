@@ -332,6 +332,84 @@ esp_err_t omnia_web_set_radio_buffer_ms(uint16_t ms)
 }
 
 /* ==========================================================================
+ *  Громкость: последнее значение ползунка в NVS (дебаунс 1.5 с)
+ * ==========================================================================
+ *
+ *  NVS не умеет float — храним десятые дБ (int32, -960..0). Слайдер шлёт
+ *  POST /api/volume на каждое движение: во flash пишемся только через 1.5 с
+ *  после ПОСЛЕДНЕГО движения (esp_timer one-shot перезапускается) — окно
+ *  дебаунса 1–2 с из ТЗ, httpd не блокируется, NVS не изнашивается.
+ *  app_main() читает значение ДО автозапуска и отправляет на AT32 — без
+ *  сохранённого значения стартует безопасный -30 дБ (дефолт AT32-движка).
+ */
+#define OMNIA_WEB_VOL_KEY           "vol_db"
+#define OMNIA_WEB_VOL_DEFAULT_TB    (-300)                 /* -30.0 дБ */
+#define OMNIA_WEB_VOL_SAVE_DELAY_US (1500 * 1000)          /* 1.5 с */
+
+static bool    s_vol_loaded;
+static int32_t s_vol_tenths   = OMNIA_WEB_VOL_DEFAULT_TB; /* RAM-копия */
+static int32_t s_vol_pending  = OMNIA_WEB_VOL_DEFAULT_TB; /* ждёт flash */
+static esp_timer_handle_t s_vol_save_timer;
+
+static void vol_save_flush(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_i32(h, OMNIA_WEB_VOL_KEY, s_vol_pending) == ESP_OK)
+        (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+static void vol_save_timer_cb(void *arg)
+{
+    (void)arg;
+    vol_save_flush();
+}
+
+static void vol_load_once(void)
+{
+    if (s_vol_loaded) return;
+    s_vol_loaded = true;   /* читаем NVS ровно один раз, даже если пуст */
+    nvs_handle_t h;
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READONLY, &h) != ESP_OK) return;
+    int32_t tb = OMNIA_WEB_VOL_DEFAULT_TB;
+    if (nvs_get_i32(h, OMNIA_WEB_VOL_KEY, &tb) == ESP_OK &&
+        tb >= -960 && tb <= 0) {
+        s_vol_tenths = tb;
+        s_vol_pending = tb;
+    }
+    nvs_close(h);
+}
+
+float omnia_web_volume_db(void)
+{
+    vol_load_once();
+    return (float)s_vol_tenths / 10.0f;
+}
+
+void omnia_web_save_volume_db(float vol_db)
+{
+    vol_load_once();
+    float clamped = vol_db;
+    if (clamped < -96.0f) clamped = -96.0f;
+    if (clamped > 0.0f)   clamped = 0.0f;
+    s_vol_tenths = (int32_t)lroundf(clamped * 10.0f);
+    s_vol_pending = s_vol_tenths;   /* RAM видна сразу, flash — после окна */
+    if (!s_vol_save_timer) {
+        const esp_timer_create_args_t targs = {
+            .callback = vol_save_timer_cb,
+            .name = "vol_save",
+        };
+        if (esp_timer_create(&targs, &s_vol_save_timer) != ESP_OK) {
+            vol_save_flush();       /* таймер недоступен — пишем немедленно */
+            return;
+        }
+    }
+    (void)esp_timer_stop(s_vol_save_timer);   /* перезапуск окна дебаунса */
+    (void)esp_timer_start_once(s_vol_save_timer, OMNIA_WEB_VOL_SAVE_DELAY_US);
+}
+
+/* ==========================================================================
  *  Метрики ESP32 для OSD-монитора
  * ==========================================================================
  *
@@ -706,7 +784,11 @@ static esp_err_t h_volume(httpd_req_t *req)
     if (n < 0 || !omnia_web_parse_volume(body, (size_t)n, &v)) {
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
-    return post_cmd(req, OMNIA_CMD_SET_VOLUME, &v, sizeof(v));
+    const esp_err_t err = post_cmd(req, OMNIA_CMD_SET_VOLUME, &v, sizeof(v));
+    /* Последняя громкость пользователя — в NVS (дебаунс 1.5 с): на холодном
+     * старте app_main() восстановит её ДО автозапуска. */
+    if (err == ESP_OK) omnia_web_save_volume_db(v.volume_db);
+    return err;
 }
 
 static esp_err_t h_mute(httpd_req_t *req)

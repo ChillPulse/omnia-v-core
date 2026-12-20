@@ -61,6 +61,10 @@ static const char *TAG = "omnia_radio";
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
 /* Stage-2 (§5.4): жёсткий потолок старта и окно прогресса живут в
  * omnia_start_watchdog.h (OMNIA_START_TIMEOUT_US / OMNIA_STALL_WINDOW_US). */
+/* Единый текст отказа сетевой фазы старта: первые аудио-байты (Radio locked)
+ * не пришли за OMNIA_START_NET_BUDGET_US (8 с от входа в run_station). */
+#define RADIO_START_NET_FAIL_MSG \
+    "Старт: первые аудио-байты не получены за 8 с (DNS/редиректы/TLS)"
 /* Верхняя граница produced плагина за один вызов: до размера блока FLAC
  * (STREAMINFO max_block_size проверяется в плагине) и кадра HE-AAC (2048). */
 #define RADIO_PLUGIN_MAX_FRAMES      16384U
@@ -235,6 +239,13 @@ static bool s_flac_wide_window;
 /* Стартовый watchdog живёт между HTTP-поколениями (overall-потолок 10 с
  * переживает быстрые переподключения); полный init — в omnia_radio_play(). */
 static omnia_start_wd_t s_start_wd;
+/* Радио-локация и сетевая фаза старта (см. OMNIA_START_NET_BUDGET_US):
+ * s_net_phase_t0_us — вход в run_station (DNS/редиректы/TLS), s_radio_locked —
+ * первые аудио-байты уже в сжатом кольце (только там заканчивается сетевой
+ * бюджет; кап 10 с по традиции arm() стартует от первых декодируемых байтов). */
+static bool    s_radio_locked;
+static int64_t s_radio_locked_us;
+static int64_t s_net_phase_t0_us;
 /* Выход плагинов и выход ресамплера — статика в PSRAM (см. sdkconfig:
  * CONFIG_SPIRAM_USE_MALLOC выделяет BSS в PSRAM при нехватке внутренней). */
 EXT_RAM_BSS_ATTR static int32_t s_plugin_out[RADIO_PLUGIN_MAX_FRAMES * 2U];
@@ -999,6 +1010,9 @@ static void radio_decoder_task(void *arg)
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
         }
+        /* Кап 10 с стартует от Radio locked (первые аудио-байты в кольце,
+         * после ID3-пропуска — тег не ест потолок), а НЕ от начала DNS/TLS:
+         * сетевая фаза живёт отдельным бюджетом OMNIA_START_NET_BUDGET_US. */
         if (available > 0U && id3_skip_remaining == 0U)
             omnia_start_wd_arm(&s_start_wd, now_wd);
         if (id3_skip_remaining == 0U) {
@@ -1127,7 +1141,15 @@ static void radio_decoder_task(void *arg)
             if (eof) {
                 mp3dec_init(&s_mp3);
                 if (session_is_ogg(s_session_codec) && s_plugin_ops) {
-                    s_plugin_ops->reset(NULL);
+                    /* Фоновый реконнект ТОЙ ЖЕ станции (тот же generation,
+                     * EOF сокета): FLAC — мягкий сброс с сохранением STREAMINFO,
+                     * чтобы после переподключения ловить первый sync-кадр
+                     * 0xFFF8..0xFFFF, а не ждать нового BOS/STREAMINFO (по
+                     * стенду [DIAG] — потеря до 6.5 с, DEC FLAC n=0). Смена
+                     * станции — другой generation, полный reset в начале
+                     * задачи декодера. Прочие Ogg-кодеки — без изменений. */
+                    if (s_session_codec == SESSION_FLAC) omnia_flac_reset_session();
+                    else s_plugin_ops->reset(NULL);
                     plugin_drain_pending = false;
                 }
                 id3_skip_remaining = 0U;  /* тег оборван на EOF — не тащим дальше */
@@ -1435,6 +1457,16 @@ static bool audio_bytes(const uint8_t *data, size_t len)
         (void)record_stream_error(s_worker.generation,
                                   "radio input buffer is not initialized");
         return false;
+    }
+    if (!s_radio_locked) {
+        /* Radio locked: первые аудио-байты в кольце — сетевая фаза
+         * (DNS + редиректы + TLS) завершена, дальше идёт набор PCM. */
+        s_radio_locked_us = esp_timer_get_time();
+        s_radio_locked = true;
+        const unsigned long net_ms = (unsigned long)
+            ((s_radio_locked_us - s_net_phase_t0_us) / 1000);
+        ESP_LOGI(TAG, "Radio locked: подключение заняло %lu мс", net_ms);
+        omnia_diag_event("Radio locked: подключение %lu мс", net_ms);
     }
     if (!compressed_ring_write(data, len, s_worker.generation)) {
         if (stream_active(s_worker.generation) && !s_watchdog_reconnect)
@@ -1949,6 +1981,12 @@ static void run_station(const radio_cmd_t *cmd)
     s_worker.audio_started = false;
     s_worker.content_type_logged = false;
     s_last_gapless_reconnect_us = 0;
+    /* Сетевая фаза старта: отсчёт 8 с до Radio locked (фоновый реконнект
+     * играющей сессии сюда не возвращается — autoheal продолжается внутри
+     * этой же функции, lock уже выставлен). */
+    s_radio_locked = false;
+    s_radio_locked_us = 0;
+    s_net_phase_t0_us = esp_timer_get_time();
     ESP_LOGI(TAG, "Starting radio: %s", s_worker.station[0]
              ? s_worker.station : "Internet Radio");
 
@@ -2017,6 +2055,11 @@ static void run_station(const radio_cmd_t *cmd)
             int body_result = 0;  /* 0: поток завершился (FIN), < 0: разрыв TCP;
                                    * -ESP_ERR_HTTP_EAGAIN: молчание сервера > 8 с */
             bool watchdog_reconnect = false; /* BUFFERING-watchdog запросил Auto-Heal */
+            /* Сетевой бюджет старта: DNS + редиректы + TLS до Radio locked. */
+            if (omnia_start_wd_net_expired(s_radio_locked, s_start_wd.start_completed,
+                                           s_net_phase_t0_us, esp_timer_get_time())) {
+                fail_stream(cmd->generation, RADIO_START_NET_FAIL_MSG);
+            }
             if (stream_active(cmd->generation)) {
                 err = esp_http_client_open(client, 0);
                 if (err == ESP_OK) {
@@ -2040,6 +2083,12 @@ static void run_station(const radio_cmd_t *cmd)
                     }
                 }
             }
+            /* Тот же бюджет после open/fetch_headers: соединение есть, но
+             * аудио-байты так и не пришли (не-audio ответ, молчание). */
+            if (omnia_start_wd_net_expired(s_radio_locked, s_start_wd.start_completed,
+                                           s_net_phase_t0_us, esp_timer_get_time())) {
+                fail_stream(cmd->generation, RADIO_START_NET_FAIL_MSG);
+            }
             int status = esp_http_client_get_status_code(client);
             if (headers_done) {
                 const bool ok_status = (status >= 200 && status < 300) ||
@@ -2055,6 +2104,14 @@ static void run_station(const radio_cmd_t *cmd)
                 omnia_radio_conn_confirm_init(&conn_confirm, connect_written);
                 for (;;) {
                     if (!stream_active(cmd->generation)) break;
+                    /* Сетевой бюджет живёт до первого аудио-байта в кольце. */
+                    if (omnia_start_wd_net_expired(s_radio_locked,
+                                                   s_start_wd.start_completed,
+                                                   s_net_phase_t0_us,
+                                                   esp_timer_get_time())) {
+                        fail_stream(cmd->generation, RADIO_START_NET_FAIL_MSG);
+                        break;
+                    }
                     if (s_watchdog_reconnect) {
                         /* Сработал BUFFERING-watchdog после успешного старта:
                          * уходим на Auto-Heal (переподключение), не дожидаясь

@@ -144,6 +144,32 @@ static void test_full_start_scenario(void)
           "после старта — тишина");
 }
 
+/* Сетевая фаза старта — отдельный лимит 8 с (DNS + редиректы + TLS до
+ * Radio locked): не ест кап 10 с и снимается локом/PLAYING. */
+static void test_net_budget(void)
+{
+    CHECK(OMNIA_START_NET_BUDGET_US == 8LL * 1000000LL, "бюджет ровно 8 с");
+    CHECK(OMNIA_START_NET_BUDGET_US < OMNIA_START_TIMEOUT_US,
+          "сетевой бюджет строже капа 10 с");
+    CHECK(!omnia_start_wd_net_expired(false, false, 0, 999999999),
+          "t0 == 0 — бюджет не взведён");
+    CHECK(!omnia_start_wd_net_expired(false, false, 1000,
+                                      1000 + OMNIA_START_NET_BUDGET_US - 1),
+          "7.999 с — ещё OK");
+    CHECK(omnia_start_wd_net_expired(false, false, 1000,
+                                     1000 + OMNIA_START_NET_BUDGET_US),
+          "8 с без аудио-байтов — expired");
+    CHECK(omnia_start_wd_net_expired(false, false, 1000,
+                                     1000 + OMNIA_START_NET_BUDGET_US * 3),
+          "дальше тоже expired");
+    CHECK(!omnia_start_wd_net_expired(true, false, 1000,
+                                      1000 + OMNIA_START_NET_BUDGET_US * 3),
+          "Radio locked снимает сетевой бюджет");
+    CHECK(!omnia_start_wd_net_expired(false, true, 1000,
+                                      1000 + OMNIA_START_NET_BUDGET_US * 3),
+          "устойчивый PLAYING снимает сетевой бюджет");
+}
+
 int main(void)
 {
     test_not_armed_no_action();
@@ -153,6 +179,7 @@ int main(void)
     test_one_fast_reconnect_only();
     test_started_disarms_everything();
     test_full_start_scenario();
+    test_net_budget();
     if (failures) {
         fprintf(stderr, "test_start_watchdog: %d провалов\n", failures);
         return 1;

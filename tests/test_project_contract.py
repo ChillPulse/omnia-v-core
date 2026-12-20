@@ -2337,6 +2337,70 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#define OMNIA_DMA_DESC_COUNT            13U', esp32)
         self.assertIn('#define OMNIA_DMA_FRAMES_PER_DESC       512U', esp32)
 
+    def test_boot_volume_flac_resync_and_net_budget(self):
+        """Финальная полировка после стендa b6585d8 (PR после #55):
+        1) безопасный старт громкости: AT32 init -30 дБ (не 0.0), NVS
+           последней громкости на ESP32 с дебаунсом 1.5 с и восстановление
+           в app_main() ДО автозапуска последней станции;
+        2) FLAC-фоновый реконнект: мягкий сброс сохраняет STREAMINFO —
+           синхронизация по первому sync-кадру 0xFFF8..0xFFFF без ожидания
+           нового BOS/STREAMINFO (смена станции — полный reset);
+        3) сетевая фаза старта — отдельный бюджет 8 с до Radio locked;
+           кап 10 с на набор PCM живёт от первых аудио-байтов.
+        """
+        # --- 1) Громкость: AT32 -30 дБ + NVS/дебаунс ESP32 + порядок в app_main.
+        dsp = (ROOT / 'src/at32/dsp_engine.c').read_text()
+        self.assertRegex(dsp, r'target_vol_db\s+= -30\.0f')
+        self.assertNotIn('target_vol_db      = 0.0f', dsp)
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        self.assertIn('OMNIA_WEB_VOL_KEY           "vol_db"', web)
+        self.assertIn('#define OMNIA_WEB_VOL_SAVE_DELAY_US (1500 * 1000)', web)
+        self.assertIn('if (err == ESP_OK) omnia_web_save_volume_db(v.volume_db);',
+                      web)
+        web_h = (ROOT / 'src/esp32/web/omnia_web.h').read_text()
+        self.assertIn('float omnia_web_volume_db(void);', web_h)
+        self.assertIn('void  omnia_web_save_volume_db(float vol_db);', web_h)
+        main_c = (ROOT / 'src/esp32/main.c').read_text()
+        self.assertIn('const float boot_vol_db = omnia_web_volume_db();', main_c)
+        self.assertNotIn('set_volume(-24', main_c)
+        vol_at = main_c.index('const float boot_vol_db')
+        # Восстановление громкости строго ДО восстановления источника/эфира.
+        self.assertLess(vol_at, main_c.index('const omnia_cmd_source_t src_cmd'))
+        self.assertLess(vol_at, main_c.index('xTaskCreate(autoplay_task'))
+
+        # --- 2) FLAC: soft-сброс сохраняет STREAMINFO, полный — зачищает.
+        flac = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
+        self.assertIn('void omnia_flac_reset_session(void)', flac)
+        sr_i = flac.index('void soft_reset_logical_stream()')
+        sr_body = flac[sr_i:flac.index('\n}', sr_i)]
+        self.assertNotIn('g_header_ready = false', sr_body)
+        self.assertNotIn('memset(&g_stream_info', sr_body)
+        # Полный reset при смене станции по-прежнему зачищает заголовок.
+        fr_i = flac.index('static void omnia_flac_reset(void *ctx)')
+        fr_body = flac[fr_i:flac.index('\n}', fr_i)]
+        self.assertIn('g_header_ready = false;', fr_body)
+        plugins = (ROOT / 'src/esp32/web/omnia_decoder_plugins.h').read_text()
+        self.assertIn('void omnia_flac_reset_session(void);', plugins)
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        self.assertIn('if (s_session_codec == SESSION_FLAC) '
+                      'omnia_flac_reset_session();', radio)
+
+        # --- 3) Сетевой бюджет 8 с + Radio locked.
+        wd = (ROOT / 'src/esp32/web/omnia_start_watchdog.h').read_text()
+        self.assertIn('#define OMNIA_START_NET_BUDGET_US (8LL * 1000000LL)', wd)
+        self.assertIn('static inline bool omnia_start_wd_net_expired', wd)
+        self.assertIn('#define RADIO_START_NET_FAIL_MSG', radio)
+        self.assertGreaterEqual(radio.count('omnia_start_wd_net_expired('), 3)
+        self.assertIn('s_radio_locked = true;', radio)
+        self.assertIn('Radio locked: подключение', radio)
+        self.assertIn('s_net_phase_t0_us = esp_timer_get_time();', radio)
+
+        # Хост-тесты обновлены в существующих файлах (регистрация есть).
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+        self.assertIn('tests/test_start_watchdog.c', run_sh)
+        self.assertIn('tests/test_flac_decoder.cpp', run_sh)
+        self.assertIn('tests/test_dsp_and_proto.c', run_sh)
+
 
 if __name__ == '__main__':
     unittest.main()

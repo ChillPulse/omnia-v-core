@@ -516,6 +516,26 @@ static void test_status_length_compat_and_mclk(void)
     printf("[OK] Совместимость EVT_STATUS 25/26/30 байт + mclk и target volume\n");
 }
 
+/* Холодный старт без сохранённого значения громкости (NVS на ESP32, команда
+ * SET_VOLUME приходит позже): мастер-громкость ДОЛЖНА быть безопасной
+ * -30 дБ, а не 0.0 дБ — иначе автозапуск радио «орёт» на всю (выстрел на
+ * TPA3221 без линии MUTE). */
+static void test_safe_boot_volume_default(void)
+{
+    static omnia_dsp_delay_arena_t arena;
+    static omnia_dsp_ctx_t dsp;
+
+    omnia_dsp_init(&dsp, &arena, 48000U);
+    assert(dsp.target_vol_db == -30.0f);
+    assert(dsp.current_vol_db == -30.0f);
+    assert(dsp.muted);   /* старт в mute до явного UNMUTE */
+
+    /* Явная команда пользователя по-прежнему работает как раньше. */
+    omnia_dsp_set_volume(&dsp, -12.5f, 0.0f, 0.0f, 0U);
+    assert(dsp.target_vol_db == -12.5f);
+    printf("[OK] Безопасный старт громкости -30 дБ (без сохранённого значения)\n");
+}
+
 int main(void)
 {
     printf("=== Запуск модульных тестов OMNIA v2.2 (24-Bit Direct) ===\n");
@@ -530,6 +550,7 @@ int main(void)
     test_usb_trigger_and_bt_meta_protocol();
     test_amp_control_protocol();
     test_status_length_compat_and_mclk();
-    printf("=== ВСЕ 9 НАБОРОВ ТЕСТОВ УСПЕШНО ПРОЙДЕНЫ ===\n");
+    test_safe_boot_volume_default();
+    printf("=== ВСЕ 10 НАБОРОВ ТЕСТОВ УСПЕШНО ПРОЙДЕНЫ ===\n");
     return 0;
 }

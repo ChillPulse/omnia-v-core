@@ -42,10 +42,25 @@
 extern "C" {
 #endif
 
-/* Жёсткий потолок старта: первый байт → звук. */
+/* Жёсткий потолок старта: первый байт → звук (см. arm()). */
 #define OMNIA_START_TIMEOUT_US   (10LL * 1000000LL)
 /* Мягкое окно «нет прогресса» в стартовой фазе. */
 #define OMNIA_STALL_WINDOW_US    (6LL * 1000000LL)
+/* Сетевая фаза старта — ОТДЕЛЬНЫЙ лимит: DNS + 302-редиректы + TLS handshake
+ * до первых аудио-байтов (Radio locked) живут этими 8 с и НЕ едят кап 10 с
+ * на набор PCM-подушки (дальние серверы: Чили/Тасмания — 3–4 с на соединение). */
+#define OMNIA_START_NET_BUDGET_US (8LL * 1000000LL)
+
+/* Сетевая фаза исчерпана: первые аудио-байты не пришли за 8 с от t0
+ * (вход в run_station). После Radio locked или стартового PLAYING — никогда. */
+static inline bool omnia_start_wd_net_expired(bool radio_locked,
+                                              bool start_completed,
+                                              int64_t net_t0_us,
+                                              int64_t now_us)
+{
+    if (radio_locked || start_completed || net_t0_us == 0) return false;
+    return (now_us - net_t0_us) >= OMNIA_START_NET_BUDGET_US;
+}
 
 typedef enum {
     OMNIA_WD_OK = 0,
