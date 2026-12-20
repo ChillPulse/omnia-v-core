@@ -656,8 +656,14 @@ void omnia_dsp_init(omnia_dsp_ctx_t *ctx, omnia_dsp_delay_arena_t *arena, uint32
      * математическая прозрачность, но лимитер/DC-guard/HPF тем самым ОТКЛЮЧАЮТСЯ. */
     ctx->active_mask        = (uint16_t)(OMNIA_DSP_BIT_SUBSONIC_HPF | OMNIA_DSP_BIT_LIMITER);
     ctx->muted              = true;
-    ctx->target_vol_db      = 0.0f;
-    ctx->current_vol_db     = 0.0f;
+    /* Безопасный старт мастер-громкости -30 дБ (вместо 0.0 дБ): у AT32 нет
+     * собственного сохранённого значения громкости (оно живёт в NVS ESP32 и
+     * приходит командой SET_VOLUME), поэтому до неё тракт не должен «орть»
+     * на полную — холодный старт с автозапуском не даёт выстрела 0 дБ
+     * (УНЧ без линии MUTE, TPA3221). ESP32 в app_main() восстанавливает
+     * последнее значение из NVS ДО запуска автовоспроизведения. */
+    ctx->target_vol_db      = -30.0f;
+    ctx->current_vol_db     = -30.0f;
     ctx->current_gain_l     = 0.0f;
     ctx->current_gain_r     = 0.0f;
     ctx->mute_gain_current  = 0.0f;

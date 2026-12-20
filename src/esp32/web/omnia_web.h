@@ -44,6 +44,14 @@ bool omnia_web_backlight_applied(void);
  * main.c при подаче питания возвращает тракт и возобновляет эфир. */
 bool omnia_web_autoplay_enabled(void);
 void omnia_web_set_autoplay(bool on);
+
+/* Последняя пользовательская громкость из NVS (omnia_cfg/vol_db, десятые дБ).
+ * Без сохранённого значения — безопасный старт -30 дБ (дефолт AT32).
+ * app_main() восстанавливает её и отправляет на AT32 ДО автозапуска. */
+float omnia_web_volume_db(void);
+/* Дебаунс-сохранение громкости ползунка: запись в NVS через 1.5 с после
+ * ПОСЛЕДНЕГО движения слайдера (окно перезапускается, flash не изнашивается). */
+void  omnia_web_save_volume_db(float vol_db);
 uint8_t omnia_web_last_source(void);
 void omnia_web_save_last_source(uint8_t src);
 

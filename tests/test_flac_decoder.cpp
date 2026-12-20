@@ -53,13 +53,16 @@ struct DecodeRun {
     int format_changes = 0;
 };
 
-/* Стримит вход порциями (64→…→adaptive), пока не исчерпает данные. */
+/* Стримит вход порциями (64→…→adaptive), пока не исчерпает данные.
+ * initial_reset=false — прогон БЕЗ полного reset(): для проверки
+ * omnia_flac_reset_session() (фоновый реконнект сохраняет STREAMINFO). */
 static DecodeRun run_stream(const omnia_decoder_ops_t *ops,
                             const std::vector<uint8_t> &data,
-                            size_t start_chunk = 64)
+                            size_t start_chunk = 64,
+                            bool initial_reset = true)
 {
     DecodeRun run;
-    ops->reset(nullptr);
+    if (initial_reset) ops->reset(nullptr);
     size_t pos = 0;
     size_t chunk = start_chunk;
     int32_t out[16384 * 2];
@@ -437,6 +440,53 @@ static void test_probe_and_reset(void)
     CHECK(codec != NULL && strcmp(codec, "FLAC") == 0, "get_info: имя");
 }
 
+/* Фоновый реконнект ТОЙ ЖЕ станции: omnia_flac_reset_session() сохраняет
+ * STREAMINFO/format — кадры без заголовка декодируются сразу по sync-коду
+ * 0xFFF8..0xFFFF (анти-потеря до 6.5 с по логу [DIAG]); полный reset()
+ * (смена станции) по-прежнему требует fLaC/STREAMINFO заново. */
+static void test_session_reset_keeps_streaminfo(void)
+{
+    const auto *ops = omnia_flac_ops();
+    const auto data = read_file("tests/fixtures/tone_44k1_16.flac");
+    CHECK(data.size() > 64, "фикстура для session-reset");
+    CHECK(data.size() > 4 && memcmp(data.data(), "fLaC", 4) == 0,
+          "нативная фикстура начинается с fLaC");
+    /* Заголовок (fLaC + STREAMINFO + VORBIS_COMMENT) — до первого sync-кадра
+     * 0xFFF8..0xFFFF; кадры отдаём БЕЗ него, как после фонового реконнект. */
+    size_t frame_off = 0;
+    for (size_t i = 4; i + 1 < data.size(); ++i) {
+        if (data[i] == 0xFF && (data[i + 1] & 0xFE) == 0xF8) {
+            frame_off = i;
+            break;
+        }
+    }
+    CHECK(frame_off > 4, "первый sync-кадр найден после заголовка");
+    const std::vector<uint8_t> frames(data.begin() + frame_off, data.end());
+    CHECK(frames.size() > 6 && frames[0] == 0xFF && (frames[1] & 0xFE) == 0xF8,
+          "кадры начинаются с sync-кода 0xFFF8");
+
+    /* Штатный прогон: заголовок применён, PCM есть. */
+    DecodeRun full = run_stream(ops, data);
+    CHECK(full.saw_format_changed, "FORMAT_CHANGED на штатном заголовке");
+    CHECK(!full.pcm.empty(), "штатный прогон даёт PCM");
+
+    /* Фоновый реконнект: мягкий сброс — кадры без BOS/STREAMINFO идут. */
+    omnia_flac_reset_session();
+    DecodeRun resumed = run_stream(ops, frames, 64, false);
+    CHECK(!resumed.pcm.empty(),
+          "session-reset: кадры без заголовка декодируются сразу");
+    CHECK(resumed.format_changes == 0,
+          "session-reset: без FORMAT_CHANGED — параметры сохранены");
+    CHECK(resumed.pcm.size() == full.pcm.size(),
+          "session-reset: тот же PCM, что и полный прогон");
+
+    /* Смена станции (полный reset): тех же кадров без заголовка не берём. */
+    ops->reset(nullptr);
+    DecodeRun cold = run_stream(ops, frames, 64, false);
+    CHECK(cold.pcm.empty(),
+          "полный reset: кадры без fLaC/STREAMINFO не декодируются");
+}
+
 int main(void)
 {
     test_probe_and_reset();
@@ -450,6 +500,7 @@ int main(void)
     test_rate_22050();
     test_junk_prefix_rejected();
     test_corrupt_middle_tolerated();
+    test_session_reset_keeps_streaminfo();
     if (failures) {
         fprintf(stderr, "test_flac_decoder: %d провалов\n", failures);
         return 1;

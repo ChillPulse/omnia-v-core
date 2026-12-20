@@ -104,11 +104,17 @@ bool ensure_buffers(uint32_t max_blocksize)
     return true;
 }
 
+/* Мягкий сброс логического потока: битстрим FLAC, Ogg-демуфер и хвосты
+ * пакетов обнуляются, НО STREAMINFO/format текущей сессии СОХРАНЯЮТСЯ —
+ * после фонового реконнекта той же станции декодер синхронизируется по
+ * первому валидному sync-коду кадра (0xFFF8..0xFFFF), не дожидаясь нового
+ * Ogg BOS / STREAMINFO (по логу [DIAG] — до 6.5 с DEC FLAC n=0). Новый
+ * заголовок (BOS/fLaC) перезапишет сохранённый через apply_stream_info():
+ * смена параметров потока не теряется. Полная зачистка — только в
+ * omnia_flac_reset() при смене станции/поколения. */
 void soft_reset_logical_stream()
 {
     FLACDecoderReset();
-    std::memset(&g_stream_info, 0, sizeof(g_stream_info));
-    g_header_ready = false;
     g_last_metadata = false;
     g_pending_eos = false;
     g_pending_off = 0U;
@@ -617,6 +623,31 @@ static void omnia_flac_reset(void *ctx)
     g_pending_frames = 0U;
     g_pending_ch = 2U;
     g_pending_bps = 16U;
+}
+
+/* Мягкий сброс сессии ТОЙ ЖЕ станции (фоновый реконнект, EOF сокета):
+ * битстрим и Ogg-демуфер сбрасываются, STREAMINFO/format/признак заголовка
+ * сохраняются (см. soft_reset_logical_stream). После переподключения парсер
+ * ловит первый sync-кадр 0xFFF8..0xFFFF без ожидания нового BOS/STREAMINFO.
+ * Вызывается из omnia_radio.c только при EOF той же сессии; смена станции
+ * (новый generation) идёт через полный omnia_flac_reset(). */
+void omnia_flac_reset_session(void)
+{
+    soft_reset_logical_stream();
+    g_ogg_pkt_tail.reset();
+    g_ogg_pkt_off = 0U;
+    g_ogg_pkt_len = 0U;
+    std::memset(g_si_buf, 0, sizeof(g_si_buf));
+    std::memset(g_md_hdr, 0, sizeof(g_md_hdr));
+    g_md_hdr_fill = 0U;
+    g_md_type = 0U;
+    g_md_remaining = 0U;
+    g_si_fill = 0U;
+    if (!g_is_ogg) {
+        /* Нативный FLAC: недокрученный заголовок обрывается, дальше кадры
+         * ищутся sync-кодом; заголовка ещё не было — ждём fLaC заново. */
+        g_native_phase = g_header_ready ? NATIVE_FRAMES : NATIVE_MAGIC;
+    }
 }
 
 static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,

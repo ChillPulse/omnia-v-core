@@ -167,9 +167,16 @@ void app_main(void)
         ret = omnia_at32_sync_amp_ctrl_to_at32();
         if (ret != ESP_OK) ESP_LOGW(TAG, "Конфигурация усилителя отсутствует/не принята: %s", esp_err_to_name(ret));
 
-        /* Загружаем стартовый студийный профиль AETHER + ISO 226 и комфортную громкость -24 дБ */
+        /* Загружаем стартовый студийный профиль AETHER + ISO 226 и ВОССТАНАВЛИВАЕМ
+         * последнюю громкость из NVS — строго ДО автозапуска (источник и эфир),
+         * чтобы холодный старт не выстрелил дефолтной громкостью AT32 до прихода
+         * команды. Без сохранённого значения — безопасный -30 дБ (дефолт
+         * AT32-движка, см. omnia_dsp_init). */
         (void)omnia_at32_load_default_studio_profile();
-        (void)omnia_at32_set_volume(-24.0f, 0.0f, 0.0f, 40U);
+        const float boot_vol_db = omnia_web_volume_db();
+        (void)omnia_at32_set_volume(boot_vol_db, 0.0f, 0.0f, 40U);
+        ESP_LOGI(TAG, "Громкость из NVS: %.1f дБ — отправлена на AT32 до автозапуска",
+                 (double)boot_vol_db);
         /* До явной стендовой команды DAC_XSMT остаётся в mute. */
 
         /* Этап 2.1 (автозапуск): возвращаем последний активный источник — OMNIA
