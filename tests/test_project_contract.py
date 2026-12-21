@@ -1336,7 +1336,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('if (silence > 0U)', pcm_branch)
         self.assertLess(pcm_branch.index('if (silence > 0U)'),
                         pcm_branch.index(pop_call))
-        # Тишина при перестройке Fs уходит через микро-фейд-аут 20 мс,
+        # Тишина при перестройке Fs уходит через микро-фейд-аут 45 мс (S-кривая),
         # а не сырые нули (анти-поп на УНЧ без линии MUTE).
         self.assertLess(pcm_branch.index('omnia_fade_silence(&g_fade, block'),
                         pcm_branch.index(pop_call))
@@ -1686,17 +1686,18 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('/api/tone/at32', web)
 
     def test_personas_and_ring_modes_are_client_side(self):
-        """4 темы §8.2 и режимы кольца §8.4 — только в браузере, без API."""
+        """6 тем §8.2/§Часть2.3 и режимы кольца §8.4 — только в браузере."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        # Все четыре персоны есть и переключаются CSS-переменными.
-        for persona in ('obsidian', 'mcintosh', 'amber', 'pure'):
+        # Все шесть тем есть и переключаются CSS-переменными (§Часть2.3).
+        for persona in ('obsidian', 'mcintosh', 'amber', 'pure', 'daylight',
+                        'stealth'):
             self.assertIn(f'data-persona="{persona}"', ui)
-        # Obsidian Cyan — тема по умолчанию (:root), остальные — оверрайды.
-        for persona in ('mcintosh', 'amber', 'pure', 'daylight'):
+        # Obsidian Cyan&Red — тема по умолчанию (:root), остальные — оверрайды.
+        for persona in ('mcintosh', 'amber', 'pure', 'daylight', 'stealth'):
             self.assertIn(f'body[data-persona="{persona}"]', ui)
-        self.assertIn('--acc:#4cc2ff', ui)   # ледяной циан по умолчанию
+        self.assertIn('--acc:#38BDF8', ui)   # Obsidian Cyan&Red (§Часть2.3) по умолчанию
         self.assertIn('document.body.dataset.persona = name;', ui)
-        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight"];', ui)
+        self.assertIn('const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight", "stealth"];', ui)
         # Светлая тема: не только переменные — тёмные rgba-подложки тоже
         # перекрыты, иначе на белом фоне текст и бейджи «слепнут».
         daylight = ui.split('body[data-persona="daylight"]{', 1)[1].split('\n  }', 1)[0]
@@ -2345,7 +2346,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="radioBufferSel"', ui)
         self.assertIn('Сетевой буфер радио', ui)
         self.assertIn('value="600"', ui)
-        self.assertIn('value="1500" selected', ui)
+        self.assertIn('value="auto" selected', ui)
         self.assertIn('value="2500"', ui)
         self.assertIn('/api/radio/buffer', ui)
         self.assertIn('<option value="opus">Opus</option>', ui)
@@ -2432,7 +2433,7 @@ class ProjectContract(unittest.TestCase):
         2) целевое заполнение сжатого кольца MP3/AAC 320 КиБ (сокет
            вычитывается каждые 50-150 мс, без TCP ZeroWindow и обрыва
            Icecast); FLAC/Opus/Vorbis — полные 1.5 МиБ;
-        3) микро-фейд 20 мс (fade-in при открытии гейта, fade-out перед
+        3) микро-фейд 45 мс S-кривой (fade-in при открытии гейта, fade-out перед
            закрытием/стопом/сменой станции) — без поп-щелчков на УНЧ
            без линии MUTE;
         4) подробный UART-лог [DIAG] шагом 250 мс + мгновенные [DIAG-EVT],
@@ -2457,9 +2458,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_radio_pace_ring_free(', radio)
         self.assertIn('compressed_ring_target_bytes', radio)
 
-        # --- 3) Микро-фейд 20 мс на 24-битном PCM.
+        # --- 3) Микро-фейд 45 мс S-кривой на 24-битном PCM.
         fade_h = (ROOT / 'src/esp32/include/omnia_fade.h').read_text()
-        self.assertRegex(fade_h, r'#define OMNIA_FADE_MS\s+20U')
+        self.assertRegex(fade_h, r'#define OMNIA_FADE_MS\s+45U')
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         for fn in ('omnia_fade_audio(', 'omnia_fade_silence(',
                    'omnia_fade_scale_out(', 'omnia_fade_gate_open('):
@@ -2603,6 +2604,130 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('tests/test_start_watchdog.c', run_sh)
         self.assertIn('tests/test_flac_decoder.cpp', run_sh)
         self.assertIn('tests/test_dsp_and_proto.c', run_sh)
+
+
+    def test_hotfix_part1_critical_fixes_and_part2_ui(self):
+        """Часть1: LUFS flash crash, TLS-пауза, S-фейд 45 мс; Часть2: UI."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        main_c = (ROOT / 'src/esp32/main.c').read_text()
+        fade_h = (ROOT / 'src/esp32/include/omnia_fade.h').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        web_c = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        pb_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        flac = (ROOT / 'src/esp32/web/omnia_flac_decoder.cpp').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+
+        # --- 1.1 LUFS Flash Crash: отложенный слот + запись из app_main. ---
+        self.assertIn('EXT_RAM_BSS_ATTR static lufs_pending_t s_lufs_pending;',
+                      radio)
+        self.assertIn('lufs_queue_trim_save(s_lufs_url, trim);', radio)
+        # Прямой Flash-вызов из задачи декодера (PSRAM-стек) убран.
+        self.assertNotIn('omnia_radio_favorites_store_set_trim(s_lufs_url',
+                         radio)
+        self.assertIn('void omnia_radio_lufs_flush_pending(void)', radio)
+        self.assertIn('s_lufs_pending_lock', radio)
+        self.assertIn('omnia_radio_lufs_flush_pending();', main_c)
+
+        # --- 1.2b: пауза TLS 100 мс после cleanup перед новым подключением. ---
+        cleanup_i = radio.index('esp_http_client_cleanup(client);')
+        after = radio[cleanup_i:cleanup_i + 420]
+        self.assertIn('vTaskDelay(pdMS_TO_TICKS(100));', after)
+
+        # --- 1.2a: полный сброс Ogg-демью, STREAMINFO сохраняется. ---
+        self.assertIn('if (g_ogg_init) ogg_ptr()->reset();', flac)
+        self.assertIn('g_ogg_pkt_tail.reset();', flac)
+        self.assertIn('OggDemuxer::reset()', flac)
+        flac_test = (ROOT / 'tests/test_flac_ogg_eos_unit.cpp').read_text()
+        self.assertIn('test_reset_session_new_serial_resync', flac_test)
+        self.assertIn('test_reset_session_new_serial_resync();', flac_test)
+
+        # --- 1.3: S-кривая 45 мс, settle 40 мс, fade раньше паузы PLL. ---
+        self.assertRegex(fade_h, r'#define OMNIA_FADE_MS\s+45U')
+        self.assertIn('0.5 * (1.0 - cos(OMNIA_FADE_PI * t))', fade_h)
+        self.assertIn('double  t;', fade_h)
+        self.assertIn('#define I2S_FS_SETTLE_MS   40U', audio)
+        feeder = audio[audio.index('static void core1_i2s_feeder_task('):
+                       audio.index('esp_err_t omnia_audio_i2s_init(')]
+        self.assertIn('fade_running', feeder)
+        self.assertIn('settle-пауза отсчитывается ПОСЛЕ завершения', feeder)
+        self.assertIn('S-кривой', run_sh)
+        self.assertIn('tests/test_fade.c', run_sh)
+
+        # --- Часть2 (прошивка): авто-глубина буфера по потоку. ---
+        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_MS', pb_h)
+        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_LOW_MS', pb_h)
+        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS', pb_h)
+        self.assertIn('800U', pb_h)
+        self.assertIn('2400U', pb_h)
+        self.assertIn('radio_auto_prebuffer_sync();', radio)
+        self.assertIn('static void radio_auto_prebuffer_sync(void)', radio)
+        self.assertIn('void omnia_audio_set_prebuffer_auto_ms(uint32_t ms)',
+                      audio)
+        self.assertIn('bool omnia_audio_prebuffer_is_auto(void)', audio)
+        self.assertIn('strcmp(mode, "auto") == 0', web_c)
+        self.assertIn('return "auto";', web_c)
+
+        # --- Часть2 (UI): карточка буфера в Сервисном меню, режим «Авто». ---
+        player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
+        settings = ui[ui.index('id="screen-settings"'):
+                      ui.index('id="screen-service"')]
+        service = ui[ui.index('id="screen-service"'):ui.index('id="diagPanel"')]
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+        self.assertIn('id="radioBufferSel"', service)
+        self.assertNotIn('id="radioBufferSel"', settings)
+        self.assertIn('value="auto" selected', ui)
+        self.assertIn('Авто (по потоку, по умолчанию)', ui)
+        self.assertIn('radioBufferSaved = "auto"', ui)
+        self.assertIn('want === "auto" ? 0', ui)
+
+        # LUFS-тумблер и автоскан — в Настройках, не в плейлисте.
+        self.assertIn('id="radioLufsSw"', settings)
+        self.assertNotIn('id="radioLufsSw"', player)
+        self.assertIn('id="radioLufsScan"', settings)
+        # Компактный бейдж у слайдера — только значение, без префикса.
+        self.assertIn('id="lufsBadge"', player)
+        self.assertIn('badge.textContent = (tenths > 0 ? "+" : "")', ui)
+
+        # Диагностика: show/hide панели мгновенно, без F5.
+        sw_i = ui.index('$("diagPanelSw").onchange')
+        self.assertIn('diagPanelApply();', ui[sw_i:sw_i + 320])
+
+        # Единая геометрия кнопок.
+        self.assertRegex(ui, r'button\{font:inherit;font-size:15px;'
+                             r'min-height:38px;padding:10px 12px;'
+                             r'border-radius:11px;')
+
+        # Wi-Fi-сигнал: лесенка в шапке и в списке сетей.
+        self.assertIn('id="hdrWifi"', header)
+        self.assertIn('function wifiBars(', ui)
+        self.assertIn('.net .sig{display:inline-flex;align-items:flex-end',
+                      ui)
+        self.assertIn('.wifi-ico{display:inline-flex;align-items:flex-end',
+                      ui)
+
+        # Экспорт: одна кнопка с выпадающим меню, radioExport сохранён.
+        self.assertIn('id="radioExportBtn"', player)
+        self.assertIn('function radioExportMenu(', ui)
+        self.assertIn('id="radioExportMenu"', player)
+        for fmt in ('json', 'm3u', 'csv'):
+            self.assertIn(f'radioExport("{fmt}")', ui)
+
+        # Фирменный inline-SVG логотип в шапке.
+        self.assertIn('aria-label="OMNIA V-CORE"', header)
+        self.assertIn('viewBox="0 0 360 110"', header)
+        self.assertIn('width="148" height="45"', header)
+        self.assertIn('stroke="var(--logo-fg)"', header)
+        self.assertIn('stroke-width="6.5"', header)
+        self.assertIn('fill="var(--logo-accent)"', header)
+        self.assertIn('>V - C</text>', header)
+        self.assertIn('>R E</text>', header)
+        # Шесть тем задают --logo-fg/--logo-accent.
+        for token in ('--logo-fg:#E0F2FE', '--logo-accent:#EF4444',
+                      '--logo-fg:#F4F4F5', '--logo-accent:#10B981',
+                      '--logo-fg:#FDBA74', '--logo-fg:#18181B',
+                      '--logo-accent:#DC2626'):
+            self.assertIn(token, ui)
 
 
 if __name__ == '__main__':

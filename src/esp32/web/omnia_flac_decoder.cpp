@@ -631,6 +631,13 @@ static void omnia_flac_reset(void *ctx)
  * ловит первый sync-кадр 0xFFF8..0xFFFF без ожидания нового BOS/STREAMINFO.
  * Вызывается из omnia_radio.c только при EOF той же сессии; смена станции
  * (новый generation) идёт через полный omnia_flac_reset(). */
+/* Полный сброс сессии после Auto-Heal / реконнекта (§Часть1.2a): Ogg-демью
+ * целиком обнуляется (OggDemuxer::reset() через soft_reset_logical_stream —
+ * stream_serial_/stream_initialized_ стёрты, поэтому НОВЫЙ serialno и BOS
+ * после переподключения подхватываются мгновенно, без ожидания старого
+ * потока), недокрученный пакет хвоста и накопленные заголовки чистятся.
+ * Кэшированный STREAMINFO (g_stream_info / g_header_ready / g_format) НЕ
+ * трогаем — он переживает ресинк и остаётся авторитетным для станции. */
 void omnia_flac_reset_session(void)
 {
     soft_reset_logical_stream();

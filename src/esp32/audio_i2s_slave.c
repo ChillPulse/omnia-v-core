@@ -34,16 +34,20 @@ static SemaphoreHandle_t     g_ring_lock      = NULL;
 static SemaphoreHandle_t     g_i2s_lock       = NULL;
 static omnia_pcm_prebuffer_t g_pcm_prebuffer;
 static uint32_t              g_prebuffer_base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
+static bool                  g_prebuffer_auto;      /* «Авто (по потоку)» из Web-UI */
 static bool                  g_pcm_write_enabled;
 static uint32_t              g_pcm_generation; /* protected by g_ring_lock */
-/* Микро-фейд 20 мс (см. omnia_fade.h): состояние фидера Core 1. */
+/* Микро-фейд 45 мс S-кривой (см. omnia_fade.h): состояние фидера Core 1. */
 static omnia_fade_t          g_fade;
 /* Оценка заполнения I2S DMA для телеметрии [DIAG]: байты, отданные
  * драйверу, минус проигранное по стене времени. Под g_tone_lock. */
 static int64_t               g_i2s_backlog_bytes;
 static int64_t               g_i2s_last_us;
 
-#define I2S_FS_SETTLE_MS   100U   /* тишина в I2S, пока AT32 перестраивает частоту */
+/* Пауза тишины в I2S после Fade-Out, пока AT32 перестраивает PLL PCM5102A
+ * (§Часть1.3: fade-out 45 мс + ~10 мс вывода хвоста DMA, затем 40 мс тишины,
+ * и только потом fade-in новой станции). */
+#define I2S_FS_SETTLE_MS   40U
 #define I2S_TONE_LEAD_MS    60U   /* тишина перед синусом: прогрев DMA и XSMT */
 
 static portMUX_TYPE          g_tone_lock     = portMUX_INITIALIZER_UNLOCKED;
@@ -135,7 +139,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
         omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
         const uint32_t underrun_target_ms = g_pcm_prebuffer.target_ms;
         xSemaphoreGive(g_ring_lock);
-        /* Закрытие гейта по underrun: fade-out 20 мс у фидера + событие. */
+        /* Закрытие гейта по underrun: fade-out 45 мс S-кривой у фидера + событие. */
         omnia_diag_event("PCM underrun: кольцо пусто, гейт закрыт (цель %u мс)",
                          (unsigned)underrun_target_ms);
         if (gate_closed) *gate_closed = true;
@@ -237,9 +241,11 @@ size_t omnia_audio_pcm_filled_frames(void)
     return frames;
 }
 
-void omnia_audio_set_prebuffer_ms(uint32_t ms)
+/* Web-UI «Авто (по потоку)» (NVS ms == OMNIA_PCM_PREBUFFER_AUTO_MS): база
+ * решается радио по кодеку/битрейту первого кадра (set_prebuffer_auto_ms),
+ * пока в NVS/ручной пресет не выбран явный 600/1500/2500. */
+static void prebuffer_apply_ms(uint32_t clamped)
 {
-    const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(ms);
     if (!g_ring_lock) {
         g_prebuffer_base_ms = clamped;
         return;
@@ -250,6 +256,32 @@ void omnia_audio_set_prebuffer_ms(uint32_t ms)
     xSemaphoreGive(g_ring_lock);
     ESP_LOGI(TAG, "Сетевой буфер PCM: целевой порог %lu мс (первый старт по порогу)",
              (unsigned long)clamped);
+}
+
+void omnia_audio_set_prebuffer_ms(uint32_t ms)
+{
+    if (ms == OMNIA_PCM_PREBUFFER_AUTO_MS) {
+        /* Авто-режим: базу не трогаем — разрешённую глубину пришлёт радио
+         * из задачи декодера через omnia_audio_set_prebuffer_auto_ms(). */
+        g_prebuffer_auto = true;
+        ESP_LOGI(TAG, "Сетевой буфер PCM: авто (по потоку)");
+        return;
+    }
+    g_prebuffer_auto = false;
+    prebuffer_apply_ms(omnia_pcm_prebuffer_clamp_ms(ms));
+}
+
+void omnia_audio_set_prebuffer_auto_ms(uint32_t ms)
+{
+    if (!g_prebuffer_auto) return; /* выбран ручной пресет — авто молчит */
+    const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(ms);
+    if (clamped == g_prebuffer_base_ms) return; /* уже применено */
+    prebuffer_apply_ms(clamped);
+}
+
+bool omnia_audio_prebuffer_is_auto(void)
+{
+    return g_prebuffer_auto;
 }
 
 uint32_t omnia_audio_get_prebuffer_ms(void)
@@ -293,8 +325,11 @@ static void core1_i2s_feeder_task(void *arg)
             if (silence > 0U) {
                 /* Keep the entire feeder block silent during Fs settling; do
                  * not consume or splice new-rate PCM into the tail of this block.
-                 * Гейт уже закрыт set_sample_rate — продолжаем fade-out 20 мс
-                 * из последнего сэмпла (мягкий переход в тишину). */
+                 * Гейт уже закрыт set_sample_rate — продолжаем fade-out 45 мс
+                 * из последнего сэмпла (мягкий переход в тишину). Отсчёт
+                 * settle-паузы стартует ТОЛЬКО после гашения fade (см. хвост
+                 * цикла): сначала fade-out на текущем звуке, затем 40 мс
+                 * чистой тишины на перестройку PLL. */
                 omnia_fade_silence(&g_fade, block, I2S_FEED_CHUNK_FRAMES);
             } else {
                 bool gate_opened = false;
@@ -313,8 +348,9 @@ static void core1_i2s_feeder_task(void *arg)
                     omnia_fade_audio(&g_fade, block, got);
                 } else if (gate_closed) {
                     /* Гейт закрыт (underrun / стоп / смена станции): мягкий
-                     * микро-фейд-аут 20 мс из последнего сэмпла вместо скачка
-                     * амплитуды в ноль (поп-щелчок на УНЧ без MUTE). */
+                     * микро-фейд-аут 45 мс (S-кривая) из последнего сэмпла
+                     * вместо скачка амплитуды в ноль (поп-щелчок на УНЧ без
+                     * MUTE); settle-пауза PLL стартует только после него. */
                     omnia_fade_silence(&g_fade, block, I2S_FEED_CHUNK_FRAMES);
                 }
                 /* got == 0 и гейт открыт: короткое чтение (микро-задержка
@@ -348,8 +384,16 @@ static void core1_i2s_feeder_task(void *arg)
         /* Блок, собранный до смены Fs, не должен перезаписать обнулённую фазу. */
         if (fs_hz == g_fs_hz) {
             if (tone_en) g_tone_phase = tone_phase;
-            g_silence_frames = (silence > I2S_FEED_CHUNK_FRAMES)
-                               ? (silence - I2S_FEED_CHUNK_FRAMES) : 0U;
+            /* §Часть1.3: settle-пауза отсчитывается ПОСЛЕ завершения
+             * fade-out (гейт закрыт — fade_silence гасит текущий звук 45 мс).
+             * Пока fade ещё звучит, счётчик 40-мс тишины держим: порядок
+             * всегда «спад → тишина PLL → fade-in», без обгона. */
+            const bool fade_running = (silence > 0U) && !tone_en &&
+                                      g_fade.playing && g_fade.gain > 0.0;
+            if (!fade_running) {
+                g_silence_frames = (silence > I2S_FEED_CHUNK_FRAMES)
+                                   ? (silence - I2S_FEED_CHUNK_FRAMES) : 0U;
+            }
         }
         portEXIT_CRITICAL(&g_tone_lock);
 

@@ -264,6 +264,20 @@ EXT_RAM_BSS_ATTR static bool    s_lufs_measuring; /* сбор трёх окон 
 EXT_RAM_BSS_ATTR static uint8_t s_lufs_windows;   /* валидных окон (0..3) */
 EXT_RAM_BSS_ATTR static float   s_lufs_values[3];
 EXT_RAM_BSS_ATTR static int8_t  s_lufs_trim;      /* trim станции (половины дБ) */
+/* Отложенный слот LUFS-trim (§Часть1.1, LUFS Flash Crash): калибровка
+ * завершается в radio_decoder_task, чей стек лежит в Octal PSRAM — при
+ * выключенном кэше Flash прямой fopen() из него падает на assert
+ * esp_task_stack_is_sane_cache_disabled. Декодер только фиксирует
+ * (url, trim) здесь (под мьютексом), а запись во Flash выполняет
+ * app_main() — его стек во внутренней SRAM (см.
+ * omnia_radio_lufs_flush_pending). */
+typedef struct {
+    char   url[OMNIA_RADIO_URL_CAP];
+    int8_t trim;
+    bool   valid;
+} lufs_pending_t;
+EXT_RAM_BSS_ATTR static lufs_pending_t s_lufs_pending;
+static SemaphoreHandle_t s_lufs_pending_lock;
 /* Выход плагинов и выход ресамплера — статика в PSRAM (см. sdkconfig:
  * CONFIG_SPIRAM_USE_MALLOC выделяет BSS в PSRAM при нехватке внутренней). */
 EXT_RAM_BSS_ATTR static int32_t s_plugin_out[RADIO_PLUGIN_MAX_FRAMES * 2U];
@@ -563,6 +577,37 @@ void omnia_radio_lufs_set_enabled(bool on)
     nvs_close(h);
 }
 
+/* Отложенная запись trim: producer — задача декодера (PSRAM-стек, Flash
+ * запрещён), consumer — app_main (внутренний SRAM-стек). Слот один: более
+ * свежая калибровка перекрывает не отложенную. */
+static void lufs_queue_trim_save(const char *url, int8_t trim)
+{
+    if (!s_lufs_pending_lock || !url) return;
+    xSemaphoreTake(s_lufs_pending_lock, portMAX_DELAY);
+    copy_text(s_lufs_pending.url, sizeof(s_lufs_pending.url), url);
+    s_lufs_pending.trim = trim;
+    s_lufs_pending.valid = true;
+    xSemaphoreGive(s_lufs_pending_lock);
+}
+
+void omnia_radio_lufs_flush_pending(void)
+{
+    if (!s_lufs_pending_lock) return;
+    if (xSemaphoreTake(s_lufs_pending_lock, 0) != pdTRUE) return; /* кал. в ходе */
+    lufs_pending_t job;
+    job.valid = s_lufs_pending.valid;
+    if (job.valid) {
+        job.trim = s_lufs_pending.trim;
+        copy_text(job.url, sizeof(job.url), s_lufs_pending.url);
+        s_lufs_pending.valid = false;
+    }
+    xSemaphoreGive(s_lufs_pending_lock);
+    if (!job.valid) return;
+    if (omnia_radio_favorites_store_set_trim(job.url, job.trim) != ESP_OK) {
+        ESP_LOGW(TAG, "LUFS: trim не сохранён, значение осталось в RAM");
+    }
+}
+
 /* Три окна → медиана → trim; вызывается из декодера. */
 static void lufs_finish_calibration(void)
 {
@@ -574,14 +619,13 @@ static void lufs_finish_calibration(void)
     s_lufs_windows = 0;
     s_lufs_trim = trim;
     /* Сохранение — компактный sidecar (≤18 КиБ): переживает стриминг,
-     * в отличие от полного перезаписа плейлиста на 2048 станций. */
-    const esp_err_t err = omnia_radio_favorites_store_set_trim(s_lufs_url, trim);
+     * в отличие от полного перезаписа плейлиста на 2048 станций. Пишем
+     * только в отложенный слот (см. lufs_pending_t): стек декодера в Octal
+     * PSRAM, Flash-вызов отсюда — краш. Фактическую запись выполняет
+     * app_main() (стек во внутренней SRAM) из главного цикла. */
+    lufs_queue_trim_save(s_lufs_url, trim);
     const int tenths = (int)trim * 5;
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "LUFS: trim не сохранён (%s), значение осталось в RAM",
-                 esp_err_to_name(err));
-    }
-    ESP_LOGI(TAG, "LUFS: медиана %.1f LUFS -> trim %d.%d дБ",
+    ESP_LOGI(TAG, "LUFS: медиана %.1f LUFS -> trim %d.%d дБ (запись — из app_main)",
              (double)median, tenths / 10,
              (tenths < 0 ? -(tenths % 10) : tenths % 10));
     omnia_diag_event("LUFS: автоуровень станции %d.%d дБ",
@@ -899,6 +943,33 @@ static void radio_save_last_station(const char *url, const char *name);
 static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
                           uint32_t generation, bool *pcm_stream_ready);
 
+/* §Часть2 (сетевой буфер): авто-глубина по потоку, когда в Web-UI выбран
+ * «Авто (по потоку)» (NVS 0): ≤192 kbps → 800 мс, 256–320 kbps → 1500 мс,
+ * Lossless FLAC >700 kbps → 2400 мс; прочее (в т.ч. битрейт ещё неизвестен)
+ * → 1500 мс. Audio-слой принимает разрешение только в авто-режиме — ручной
+ * пресет 600/1500/2500 из NVS/Web никуда не сдвигается. Вызывается из
+ * write_pcm_s32 на каждом кадре: критическая секция + сравнение с прошлым
+ * разрешением дёшевы, реальный apply — только при смене кодека/битрейта. */
+static void radio_auto_prebuffer_sync(void)
+{
+    if (!omnia_audio_prebuffer_is_auto()) return;
+    char codec[8];
+    uint16_t kbps;
+    portENTER_CRITICAL(&s_state_mux);
+    copy_text(codec, sizeof(codec), s_state.codec);
+    kbps = s_state.bitrate_kbps;
+    portEXIT_CRITICAL(&s_state_mux);
+
+    uint32_t want = OMNIA_PCM_PREBUFFER_BALANCED_MS; /* 1500 мс по умолчанию */
+    const bool flac = strstr(codec, "FLAC") != NULL || strstr(codec, "flac") != NULL;
+    if (flac && kbps > 700U) {
+        want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      /* 2400 мс */
+    } else if (kbps > 0U && kbps <= 192U) {
+        want = OMNIA_PCM_PREBUFFER_AUTO_LOW_MS;       /* 800 мс */
+    }
+    omnia_audio_set_prebuffer_auto_ms(want);
+}
+
 /* MP3-путь (int16-адаптер minimp3) сводится к общему write_pcm_s32:
  * нативная частота уходит ресамплеру, состояние кодека — в update_mp3_format. */
 static void write_decoded_pcm(const int16_t *pcm, int samples, int channels,
@@ -960,6 +1031,9 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
             lufs_session_start(native_hz);
         }
     }
+    /* Авто-пресет буфера: кодек/битрейт потока уже в s_state (update_mp3_format
+     * или плагин-ветка шли раньше) — применить при их смене, пока выбран «Авто». */
+    radio_auto_prebuffer_sync();
     if (s_paused || !stream_active(generation)) return;
     /* LUFS-замер копит PCM до ресампера (нативная частота потока). */
     if (s_lufs_measuring) lufs_meter_step(pcm, frames, native_hz);
@@ -2436,6 +2510,11 @@ static void run_station(const radio_cmd_t *cmd)
              * state) has been fully cleaned up. The next iteration creates a
              * fresh client/TLS session for the Location target. */
             esp_http_client_cleanup(client);
+            /* §Часть1.2b (мгновенный ресинк + пауза TLS): mbedTLS освобождает
+             * сокеты/сессию асинхронно — без паузы следующий handshake может
+             * стартовать на ещё занятых ресурсах. 100 мс дают стеку TLS
+             * довести освобождение до конца перед новым подключением. */
+            vTaskDelay(pdMS_TO_TICKS(100));
             if (status == 0) status = s_worker.http_status;
             if (!stream_active(cmd->generation)) return;
 
@@ -2597,11 +2676,13 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     SemaphoreHandle_t submit_lock = xSemaphoreCreateMutex();
     SemaphoreHandle_t compressed_lock = xSemaphoreCreateMutex();
     SemaphoreHandle_t reset_ack = xSemaphoreCreateBinary();
-    if (!queue || !submit_lock || !compressed_lock || !reset_ack) {
+    SemaphoreHandle_t lufs_lock = xSemaphoreCreateMutex();
+    if (!queue || !submit_lock || !compressed_lock || !reset_ack || !lufs_lock) {
         if (queue) vQueueDelete(queue);
         if (submit_lock) vSemaphoreDelete(submit_lock);
         if (compressed_lock) vSemaphoreDelete(compressed_lock);
         if (reset_ack) vSemaphoreDelete(reset_ack);
+        if (lufs_lock) vSemaphoreDelete(lufs_lock);
         return ESP_ERR_NO_MEM;
     }
 
@@ -2613,6 +2694,7 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     s_submit_lock = submit_lock;
     s_compressed_lock = compressed_lock;
     s_decoder_reset_ack = reset_ack;
+    s_lufs_pending_lock = lufs_lock;
     s_decoder_task = NULL;
     omnia_byte_ring_init(&s_compressed_ring, pools->compressed_ring,
                          pools->compressed_size);
@@ -2680,12 +2762,14 @@ task_create_failed:
     s_submit_lock = NULL;
     s_compressed_lock = NULL;
     s_decoder_reset_ack = NULL;
+    s_lufs_pending_lock = NULL;
     s_decoder_task = NULL;
     s_pools = NULL;
     vQueueDelete(queue);
     vSemaphoreDelete(submit_lock);
     vSemaphoreDelete(compressed_lock);
     vSemaphoreDelete(reset_ack);
+    vSemaphoreDelete(lufs_lock);
     return ESP_ERR_NO_MEM;
 }
 

@@ -114,7 +114,9 @@ int main(void)
     assert(omnia_pcm_prebuffer_valid_preset_ms(600U));
     assert(omnia_pcm_prebuffer_valid_preset_ms(1500U));
     assert(omnia_pcm_prebuffer_valid_preset_ms(2500U));
-    assert(!omnia_pcm_prebuffer_valid_preset_ms(0U));
+    /* 0 = режим «Авто (по потоку)» из Web-UI (§Часть2) — валидный пресет. */
+    assert(omnia_pcm_prebuffer_valid_preset_ms(0U));
+    assert(OMNIA_PCM_PREBUFFER_AUTO_MS == 0U);
     assert(!omnia_pcm_prebuffer_valid_preset_ms(700U));
     assert(!omnia_pcm_prebuffer_valid_preset_ms(3000U));
     assert(omnia_pcm_prebuffer_clamp_ms(100U) == 600U);
