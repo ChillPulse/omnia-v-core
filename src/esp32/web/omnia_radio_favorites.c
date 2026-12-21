@@ -338,7 +338,9 @@ bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,
     if (favorites->count >= OMNIA_RADIO_FAVORITES_MAX) return false;
     omnia_radio_favorite_t *item = &favorites->items[favorites->count++];
     item->starred = false;
-    item->lufs_trim_half_db = 0; /* новая станция — не откалибрована */
+    /* §Часть2: INT8_MAX — маркер «ещё не откалибрована»; 0 — легальная
+     * калибровка 0.0 дБ (без маркера их невозможно отличить). */
+    item->lufs_trim_half_db = INT8_MAX;
     omnia_radio_copy_text(item->name, sizeof(item->name), normalized_name);
     omnia_radio_copy_text(item->url, sizeof(item->url), url);
     return true;
@@ -688,10 +690,12 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
                                        strlen(request->before));
     }
     if (strcmp(request->action, "lufs") == 0) {
-        /* LUFS-trim: {action:"lufs", url, trim} — trim в половинах дБ. */
+        /* LUFS-trim: {action:"lufs", url, trim} — trim в половинах дБ;
+         * INT8_MAX (127) — сброс калибровки (маркер «не откалибрована»). */
         return !items_seen && !name_seen && !star_seen && trim_seen && url_seen &&
-               request->trim_half_db >= OMNIA_LUFS_TRIM_MIN_HALF &&
-               request->trim_half_db <= OMNIA_LUFS_TRIM_MAX_HALF &&
+               ((request->trim_half_db >= OMNIA_LUFS_TRIM_MIN_HALF &&
+                 request->trim_half_db <= OMNIA_LUFS_TRIM_MAX_HALF) ||
+                request->trim_half_db == INT8_MAX) &&
                omnia_radio_url_is_http((const uint8_t *)request->url,
                                        strlen(request->url));
     }

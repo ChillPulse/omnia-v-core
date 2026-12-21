@@ -40,6 +40,25 @@
   .wifi-ico i:nth-child(3){height:11px}
   .wifi-ico i:nth-child(4){height:15px}
   .wifi-ico i.on{background:var(--acc)}
+  /* Цифровой уровень сигнала рядом с лесенкой в шапке (§Часть3). */
+  #hdrWifiDbm{font-size:11px;color:var(--dim);letter-spacing:.02em;
+    font-variant-numeric:tabular-nums;white-space:nowrap}
+  /* Моноширинный микро-бейдж калибровки в строке плейлиста (§Часть2):
+   * «-3.5 дБ» / «0.0 дБ» — только значение, без обвязки. */
+  .lufs-chip{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:10px;color:var(--dim);border:1px solid var(--line);
+    border-radius:6px;padding:1px 5px;white-space:nowrap;flex:0 0 auto;
+    letter-spacing:.02em;font-variant-numeric:tabular-nums}
+  /* Метка недоступной станции после скана доступности: аккуратный ×,
+   * trim не перезаписывается — станцию можно перепроверить позже. */
+  .dead-x{color:var(--err);font-size:13px;font-weight:600;line-height:1;
+    flex:0 0 auto;padding:0 2px;cursor:default}
+  /* Единая высота контролов панели плейлиста (§Часть3): текст никогда
+   * не переносится, все кнопки строго одной толщины. */
+  #radioExportBtn, .favorite-import, #radioImportMode, #radioClearFavorites,
+  #radioSavePlay, #radioPlayUrl{
+    height:40px;white-space:nowrap;display:inline-flex;
+    align-items:center;justify-content:center}
   /* «Экспорт ▾»: одна кнопка вместо трёх, меню всплывает вверх. */
   .export-menu{position:relative;display:inline-flex}
   .export-pop{position:absolute;bottom:calc(100% + 6px);left:0;z-index:30;
@@ -418,25 +437,36 @@
          темы переключаются вместе с Personas. -->
     <svg class="brand-logo" viewBox="0 0 360 110" width="148" height="45"
          role="img" aria-label="OMNIA V-CORE">
+      <!-- Фирменный знак по референсу: широкая капсула O с центральной
+           акцентной точкой; открытые полукруглые арки M; плавная диагональ N
+           со скруглёнными переходами; вертикальная черта I с точкой строго
+           на уровне верхнего края; шеврон A без перекладины, скруглённая
+           вершина и точка у основания; ниже — подпись, отцентрированная по
+           геометрическому центру слова OMNIA: V - C•R E (вместо O — крупная
+           точка 22 px) и трекинговый слоган. -->
       <g fill="none" stroke="var(--logo-fg)" stroke-width="6.5"
          stroke-linecap="round" stroke-linejoin="round">
-        <rect x="14" y="18" width="54" height="36" rx="18"/>
-        <path d="M88,54 L88,30 A12,12 0 0 1 112,30 L112,54 M112,30 A12,12 0 0 1 136,30 L136,54"/>
-        <path d="M156,54 L156,26 A8,8 0 0 1 169,20 L195,50 A8,8 0 0 0 208,44 L208,18"/>
-        <line x1="228" y1="30" x2="228" y2="54"/>
-        <path d="M248,54 L274,20 A4,4 0 0 1 280,20 L306,54"/>
-        <line x1="14" y1="68" x2="306" y2="68" stroke-width="1.2" opacity="0.35"/>
+        <rect x="12" y="20" width="72" height="34" rx="17"/>
+        <path d="M100,54 V37 A17,17 0 0 1 134,37 V54 M134,37 A17,17 0 0 1 168,37 V54"/>
+        <path d="M182,54 L182,20 L216,54 L216,20"/>
+        <line x1="236" y1="26" x2="236" y2="54"/>
+        <path d="M254,54 L277,23 A3,3 0 0 1 283,23 L306,54"/>
+        <line x1="12" y1="68" x2="306" y2="68" stroke-width="1.2" opacity="0.35"/>
       </g>
-      <circle cx="41" cy="36" r="4" fill="var(--logo-accent)"/>
-      <circle cx="228" cy="18" r="4" fill="var(--logo-accent)"/>
-      <circle cx="277" cy="46" r="4" fill="var(--logo-accent)"/>
+      <circle cx="48" cy="37" r="5" fill="var(--logo-accent)"/>
+      <circle cx="236" cy="17" r="4.5" fill="var(--logo-accent)"/>
+      <circle cx="280" cy="45" r="5" fill="var(--logo-accent)"/>
       <g fill="var(--logo-fg)"
          font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif"
-         font-size="16" font-weight="600" letter-spacing="6">
-        <text x="118" y="92" text-anchor="end">V - C</text>
-        <text x="148" y="92" text-anchor="start">R E</text>
+         font-size="30" font-weight="600" letter-spacing="4">
+        <text x="152" y="92" text-anchor="end">V - C</text>
+        <text x="196" y="92" text-anchor="start">R E</text>
       </g>
-      <circle cx="132" cy="86.5" r="5.5" fill="var(--logo-accent)"/>
+      <circle cx="174" cy="81" r="11" fill="var(--logo-accent)"/>
+      <text x="159" y="105" text-anchor="middle" fill="var(--logo-fg)"
+            opacity="0.7"
+            font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif"
+            font-size="9.5" font-weight="500" letter-spacing="1.6">ALL-IN-ONE NETWORK STREAMER &amp; STUDIO DSP</text>
     </svg>
     <span>Network Audio Streamer</span>
   </div>
@@ -445,6 +475,7 @@
     <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
     <span id="hdrWifi" class="wifi-ico hide" role="img"
           aria-label="Уровень сигнала Wi-Fi" title="Уровень Wi-Fi"><i></i><i></i><i></i><i></i></span>
+    <span id="hdrWifiDbm" class="hide">—</span>
     <nav id="nav" aria-label="Экраны">
       <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
         <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
@@ -700,10 +731,16 @@
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Авто-уровень (LUFS, −18 LUFS)</span>
       <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
+      <button id="radioAvailScan" title="Одним проходом проверяет доступность всех станций плейлиста и меряет LUFS там, где станция играет">Быстрый скан доступности + LUFS</button>
     </div>
     <div class="note">Автоскан последовательно проигрывает некалиброванные станции
-      плейлиста и сохраняет поправку каждой. На главном экране рядом со слайдером
-      громкости показывается только бейдж активной поправки.</div>
+      плейлиста и сохраняет поправку каждой (включая точные 0.0 дБ). Станции,
+      не ответившие за сетевой таймаут или вернувшие HTTP-ошибку, помечаются
+      в плейлисте красным × — trim при этом не перезаписывается. На главном
+      экране рядом со слайдером громкости показывается бейдж активной
+      поправки.</div>
+    <button id="deadRemoveBtn" class="danger hide" style="margin-top:8px"
+            title="Удалить из плейлиста станции, недоступные после скана">Удалить недоступные (0)</button>
   </section>
 
   <section class="card">
@@ -1418,7 +1455,30 @@ function renderPlayer(){
  * и автоскан LUFS с прогрессом «Сканирование: 12 / 48…». */
 let radioNumbering = false;
 try { radioNumbering = localStorage.getItem("omnia.num") === "1"; } catch(e){}
-let radioLufsScanState = null; /* {list, i, total, done, timer, startedAt} */
+/* §Часть2: статус калибровки станции. INT8_MAX (127) — маркер «ещё не
+ * откалибрована»; 0 — легальная калибровка 0.0 дБ (без маркера отличить
+ * их невозможно). Недоступные станции сканом живут в radioDeadUrls —
+ * session-набор URL, метка × в строках плейлиста; при следующем скане
+ * станция перепроверяется (играет — метка снимается). */
+const LUFS_UNCAL = 127;
+function lufsCalibrated(v){
+  return v !== null && v !== undefined && v !== LUFS_UNCAL;
+}
+const radioDeadUrls = new Set();
+function radioDeadBtnUpdate(){
+  const btn = $("deadRemoveBtn");
+  if (!btn) return;
+  const n = radioDeadUrls.size;
+  btn.classList.toggle("hide", n === 0);
+  btn.textContent = "Удалить недоступные (" + n + ")";
+}
+function radioDeadMark(url, dead){
+  if (dead === radioDeadUrls.has(url)) return;
+  if (dead) radioDeadUrls.add(url); else radioDeadUrls.delete(url);
+  radioFavoritesRender();
+  radioDeadBtnUpdate();
+}
+let radioLufsScanState = null; /* {mode, list, i, total, done, timer, startedAt} */
 
 function radioIsHttpUrl(value){
   try { const u = new URL(value); return u.protocol === "http:" || u.protocol === "https:"; }
@@ -1503,23 +1563,25 @@ function radioUpdateSelection(){
   now.setAttribute("aria-pressed", saved ? "true" : "false");
   now.title = saved ? "Убрать из плейлиста" : "Добавить в плейлист";
   now.setAttribute("aria-label", now.title);
-  /* LUFS-бейдж рядом со слайдером: показывает АКТИВНУЮ поправку станции
-   * из плейлиста (ползунок пользователя не двигается) + кнопку сброса. */
+  /* LUFS-бейдж рядом со слайдером: показывает АКТИВНУЮ калибровку станции
+   * из плейлиста (ползунок пользователя не двигается) + кнопку сброса.
+   * Маркер INT8_MAX = «не откалибрована» — бейджа и сброса нет; точные
+   * 0.0 дБ — наоборот, показываются как легальная калибровка. */
   const lufsFav = url ? radioFavorites.find(item => item.url === url) : null;
-  const lufsHalf = (lufsFav && lufsFav.lufs) ? lufsFav.lufs : 0;
+  const lufsRaw = lufsFav ? lufsFav.lufs : null;
+  const lufsCal = lufsCalibrated(lufsRaw);
   const badge = $("lufsBadge");
   const reset = $("lufsReset");
   if (badge){
-    const active = lufsHalf !== 0;
-    badge.classList.toggle("hide", !active);
-    badge.classList.toggle("lufs-active", active);
-    if (active){
+    badge.classList.toggle("hide", !lufsCal);
+    badge.classList.toggle("lufs-active", lufsCal);
+    if (lufsCal){
       /* Компактный бейдж (§Часть2.1): только значение поправки, без префикса. */
-      const tenths = lufsHalf * 5;
+      const tenths = lufsRaw * 5;
       badge.textContent = (tenths > 0 ? "+" : "") +
         (tenths / 10).toFixed(1) + " дБ";
     }
-    if (reset) reset.classList.toggle("hide", !active);
+    if (reset) reset.classList.toggle("hide", !lufsCal);
   }
 }
 function radioMakeEntry(name, detail, url){
@@ -1713,6 +1775,24 @@ function radioFavoritesRender(){
       event.stopPropagation();
       await radioFavoriteRemove(station.url);
     };
+    /* Моноширинный микро-бейдж калибровки (справа) + метка недоступной
+     * станции — trim не трогаем, только визуальная пометка (§Часть2). */
+    if (lufsCalibrated(station.lufs)){
+      const chip = document.createElement("span");
+      chip.className = "lufs-chip";
+      const tenths = station.lufs * 5;
+      chip.textContent = (tenths > 0 ? "+" : "") +
+        (tenths / 10).toFixed(1) + " дБ";
+      chip.title = "LUFS-поправка станции";
+      row.appendChild(chip);
+    }
+    if (radioDeadUrls.has(station.url)){
+      const deadMark = document.createElement("span");
+      deadMark.className = "dead-x";
+      deadMark.textContent = "\u00d7";
+      deadMark.title = "Станция недоступна после скана — перепроверьте позже";
+      row.appendChild(deadMark);
+    }
     row.append(star, rename, remove);
     box.appendChild(row);
   }
@@ -1986,9 +2066,11 @@ $("lufsReset").onclick = async () => {
     (radioLastSelection && radioLastSelection.url) || "";
   if (!radioIsHttpUrl(url)) return;
   try {
-    await api("/api/radio/favorites", {action:"lufs", url:url, trim:0});
+    /* trim=INT8_MAX — маркер «не откалибрована»: поправка забыта, станция
+     * измерится заново при следующем старте (§Часть2). */
+    await api("/api/radio/favorites", {action:"lufs", url:url, trim:127});
     await radioFavoritesRefresh();
-    toast("LUFS-поправка сброшена", "good");
+    toast("LUFS-поправка сброшена — станция измерится заново", "good");
   } catch(e){ toast(e.message, "bad"); }
 };
 /* Нумерация строк: моноширинный «1.» перед названием; состояние в localStorage. */
@@ -2001,9 +2083,16 @@ $("radioNumSw").onchange = e => {
 
 function radioLufsScanButton(){
   const st = radioLufsScanState;
-  $("radioLufsScan").textContent = st
+  const quick = !!st && st.mode === "quick";
+  $("radioLufsScan").textContent = (st && !quick)
     ? "Сканирование: " + st.done + " / " + st.total + "..."
     : "Автоскан LUFS";
+  $("radioAvailScan").textContent = quick
+    ? "Скан доступности: " + st.done + " / " + st.total + "..."
+    : "Быстрый скан доступности + LUFS";
+  /* Пока идёт скан, вторая кнопка заблокирована — без параллельных проходов. */
+  $("radioLufsScan").disabled = !!st && !quick;
+  $("radioAvailScan").disabled = !!quick;
 }
 async function radioLufsScanFinish(completed, note){
   const st = radioLufsScanState;
@@ -2013,6 +2102,7 @@ async function radioLufsScanFinish(completed, note){
   await radioFavoritesRefresh();
   if (completed){ try { await radioControl("stop"); } catch(e){} }
   radioLufsScanButton();
+  radioDeadBtnUpdate();
   toast(note, completed ? "good" : "");
 }
 function radioLufsScanAdvance(){
@@ -2021,7 +2111,9 @@ function radioLufsScanAdvance(){
   ++st.done;
   ++st.i;
   if (st.i >= st.list.length){
-    void radioLufsScanFinish(true, "Скан LUFS завершён: " + st.done + " / " + st.total);
+    const dead = radioDeadUrls.size;
+    void radioLufsScanFinish(true, "Скан завершён: " + st.done + " / " +
+      st.total + (dead ? " · недоступных: " + dead : ""));
     return;
   }
   radioLufsScanButton();
@@ -2031,17 +2123,18 @@ function radioLufsScanNext(){
   const st = radioLufsScanState;
   if (!st) return;
   if (st.i >= st.list.length){
-    void radioLufsScanFinish(true, "Скан LUFS завершён: " + st.done + " / " + st.total);
+    void radioLufsScanFinish(true, "Скан завершён: " + st.done + " / " + st.total);
     return;
   }
   const s = st.list[st.i];
   st.startedAt = Date.now();
   void radioPlay(s.url, s.name, false);
 }
-async function radioLufsScanStart(){
+async function radioLufsScanStart(mode){
   if (radioLufsScanState) return;
   if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
-  const list = radioFavorites.filter(s => !s.lufs);
+  const list = mode === "quick" ? radioFavorites.slice()
+    : radioFavorites.filter(s => !lufsCalibrated(s.lufs));
   if (!list.length){ toast("Все станции уже откалиброваны", "good"); return; }
   if (!$("radioLufsSw").checked){
     /* Замер идёт только при включённом авто-уровне — включаем его сами. */
@@ -2049,7 +2142,8 @@ async function radioLufsScanStart(){
     catch(e){ toast(e.message, "bad"); return; }
     $("radioLufsSw").checked = true;
   }
-  radioLufsScanState = {list:list, i:0, total:list.length, done:0,
+  radioLufsScanState = {mode: mode === "quick" ? "quick" : "lufs",
+                        list:list, i:0, total:list.length, done:0,
                         timer:0, startedAt:0};
   radioLufsScanButton();
   radioLufsScanNext();
@@ -2058,31 +2152,93 @@ async function radioLufsScanStart(){
     if (!st) return;
     const s = st.list[st.i];
     if (!s) return;
-    const timedOut = Date.now() - st.startedAt > 15000;
+    const elapsed = Date.now() - st.startedAt;
+    const timedOut = elapsed > 20000;
+    const d = radioData || {};
+    const isCurrent = (d.requested_url || d.url || "") === s.url;
+    /* Ошибка эфира (сетевой таймаут / HTTP-ошибка / цикл редиректов):
+     * станция недоступна — красная метка ×, trim НЕ перезаписывается,
+     * поэтому её можно перепроверить позже, если сервер оживёт. */
+    if (d.state === "error" && isCurrent && elapsed > 2000){
+      radioDeadMark(s.url, true);
+      toast("Недоступна: " + s.name, "");
+      radioLufsScanAdvance();
+      return;
+    }
+    /* Станция ожила в этом же проходе — метка × снимается. */
+    if (d.state === "playing" && isCurrent && radioDeadUrls.has(s.url)){
+      radioDeadMark(s.url, false);
+    }
     /* Лёгкий опрос trim ОДНОЙ станции (?url=) вместо всего плейлиста. */
     api("/api/radio/favorites?url=" + encodeURIComponent(s.url))
       .then(r => {
         const item = r && r.items && r.items[0];
-        if (item && item.lufs) radioLufsScanAdvance();
-        else if (timedOut){
-          toast("Станция не ответила — пропускаем", "");
+        if (item && lufsCalibrated(item.lufs)){
+          if (radioDeadUrls.has(s.url)) radioDeadMark(s.url, false);
           radioLufsScanAdvance();
-        } else radioLufsScanButton();
+          return;
+        }
+        /* Быстрый скан: уже откалиброванная станция подтверждена как
+         * доступная, как только реально заиграла. */
+        if (st.mode === "quick" && lufsCalibrated(s.lufs) && isCurrent &&
+            (radioData || {}).state === "playing" && elapsed > 2500){
+          radioLufsScanAdvance();
+          return;
+        }
+        if (!timedOut){ radioLufsScanButton(); return; }
+        if ((radioData || {}).state === "playing" ||
+            (radioData || {}).state === "buffering"){
+          /* Жива, но не откалибровалась за отведённое время — пропускаем. */
+          toast("Не откалибровалась за отведённое время — пропускаем", "");
+        } else {
+          /* Не ответила за сетевой таймаут — недоступна. */
+          radioDeadMark(s.url, true);
+          toast("Недоступна: " + s.name, "");
+        }
+        radioLufsScanAdvance();
       })
-      .catch(() => { if (timedOut) radioLufsScanAdvance(); });
+      .catch(() => {
+        if (!timedOut) return;
+        radioDeadMark(s.url, true);
+        toast("Недоступна: " + s.name, "");
+        radioLufsScanAdvance();
+      });
   }, 1000);
 }
+function radioLufsScanStop(){
+  const st = radioLufsScanState;
+  if (!st) return;
+  try { clearInterval(st.timer); } catch(e){ /* харнесс без clearInterval */ }
+  radioLufsScanState = null;
+  radioLufsScanButton();
+  void radioControl("stop");
+  toast("Скан остановлен: " + st.done + " / " + st.total, "");
+}
 $("radioLufsScan").onclick = () => {
-  if (radioLufsScanState){
-    const st = radioLufsScanState;
-    try { clearInterval(st.timer); } catch(e){}
-    radioLufsScanState = null;
-    radioLufsScanButton();
-    void radioControl("stop");
-    toast("Скан LUFS остановлен: " + st.done + " / " + st.total, "");
-  } else {
-    void radioLufsScanStart();
+  if (radioLufsScanState) radioLufsScanStop();
+  else void radioLufsScanStart("lufs");
+};
+$("radioAvailScan").onclick = () => {
+  if (radioLufsScanState) radioLufsScanStop();
+  else void radioLufsScanStart("quick");
+};
+/* Очистка «трупов»: подтверждение + пакетное удаление из плейлиста. */
+$("deadRemoveBtn").onclick = async () => {
+  const urls = Array.from(radioDeadUrls);
+  if (!urls.length) return;
+  if (!confirm("Удалить " + urls.length +
+               " недоступных станций из плейлиста?")) return;
+  let removed = 0;
+  for (const u of urls){
+    try {
+      await api("/api/radio/favorites", {action:"remove", url:u});
+      ++removed;
+    } catch(e){ /* одна сбойная не должна рвать проход */ }
   }
+  radioDeadUrls.clear();
+  await radioFavoritesRefresh();
+  radioDeadBtnUpdate();
+  toast("Удалено недоступных: " + removed, removed ? "good" : "");
 };
 radioLufsScanButton();
 
@@ -2212,6 +2368,12 @@ function renderWifi(){
   $("rssiRow").classList.toggle("hide", !w.sta_connected);
   $("wifiRssi").textContent = (w.rssi || 0) + " dBm";
   wifiBars($("hdrWifi"), w.rssi || 0, !!w.sta_connected);
+  /* Цифровое значение уровня сигнала рядом с лесенкой (§Часть3). */
+  const dbmEl = $("hdrWifiDbm");
+  if (dbmEl){
+    dbmEl.classList.toggle("hide", !w.sta_connected);
+    dbmEl.textContent = (w.rssi || 0) + " dBm";
+  }
 
   /* Причина отказа: показываем только когда STA не подключён, но попытка была.
    * reason 0 = отключений не было, такой строке в UI делать нечего. */

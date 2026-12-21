@@ -104,6 +104,10 @@ int main(void)
     memset(&list, 0, sizeof(list));
     assert(omnia_radio_favorites_upsert(&list, "One", "https://one.example/x"));
     assert(omnia_radio_favorites_upsert(&list, "Two", "https://two.example/y"));
+    /* §Часть2: новая станция неоткалибрована — маркер INT8_MAX, а не 0
+     * (0 теперь легальная калибровка 0.0 дБ). */
+    assert(list.items[0].lufs_trim_half_db == INT8_MAX);
+    assert(list.items[1].lufs_trim_half_db == INT8_MAX);
     assert(omnia_radio_favorites_store_save(&list) == ESP_OK);
     /* Trim пишется sidecar-файлом, а не перезаписью всего плейлиста. */
     assert(omnia_radio_favorites_store_set_trim("https://one.example/x", -7) == ESP_OK);
@@ -149,7 +153,21 @@ int main(void)
     assert(current->items[0].lufs_trim_half_db == -7);
     assert(current->items[1].lufs_trim_half_db == 12);
 
-    /* Сброс из UI (trim=0) сохраняется как «не откалибрована». */
+    /* §Часть2: сброс из UI шлёт маркер INT8_MAX («не откалибрована») —
+     * станция принимает маркер, в sidecar не пишется и переживает
+     * перезагрузку как маркер (дефолт upsert). */
+    assert(omnia_radio_favorites_store_set_trim("https://one.example/x",
+                                                INT8_MAX) == ESP_OK);
+    current = omnia_radio_favorites_store_get();
+    assert(current->items[0].lufs_trim_half_db == INT8_MAX);
+    s_loaded = false;
+    assert(omnia_radio_favorites_store_init() == ESP_OK);
+    current = omnia_radio_favorites_store_get();
+    assert(current->items[0].lufs_trim_half_db == INT8_MAX);
+    assert(current->items[1].lufs_trim_half_db == 12);
+
+    /* Точный 0.0 дБ — легальная калибровка: пишется в sidecar (в отличие
+     * от маркера) и переживает перезагрузку. */
     assert(omnia_radio_favorites_store_set_trim("https://one.example/x", 0) == ESP_OK);
     s_loaded = false;
     assert(omnia_radio_favorites_store_init() == ESP_OK);

@@ -534,8 +534,11 @@ void omnia_radio_lufs_refresh(void)
             omnia_radio_lufs_apply();
             return;
         }
-        s_lufs_trim = trim;
-        if (trim != 0) s_lufs_measuring = false;
+        /* Маркер INT8_MAX = калибровка забыта/сброшена: поправка гаснет,
+         * замер стартует при следующем старте станции (lufs_session_start).
+         * Легальный 0.0 дБ — тоже гасит замер (откалибрована). */
+        s_lufs_trim = (trim == INT8_MAX) ? 0 : trim;
+        if (trim != INT8_MAX) s_lufs_measuring = false;
     }
     omnia_radio_lufs_apply();
 }
@@ -667,11 +670,14 @@ static void lufs_session_start(uint32_t native_hz)
     copy_text(s_lufs_url, sizeof(s_lufs_url), s_state.requested_url);
     portEXIT_CRITICAL(&s_state_mux);
     bool found = false;
-    s_lufs_trim = lufs_trim_lookup(s_lufs_url, &found);
+    const int8_t raw = lufs_trim_lookup(s_lufs_url, &found);
+    /* INT8_MAX — маркер «ещё не откалибрована» (§Часть2): в тракт не идёт,
+     * стартует замер; 0 — легальная калибровка 0.0 дБ, замер не нужен. */
+    s_lufs_trim = (raw == INT8_MAX) ? 0 : raw;
     s_lufs_session = found;
     s_lufs_measuring = false;
     s_lufs_windows = 0;
-    if (s_lufs_en && found && s_lufs_trim == 0) {
+    if (s_lufs_en && found && raw == INT8_MAX) {
         omnia_lufs_meter_reset(&s_lufs_meter, (float)native_hz);
         s_lufs_measuring = true;
         ESP_LOGI(TAG, "LUFS: старт авто-калибровки станции (3 окна по 1.5 с)");
@@ -949,7 +955,12 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
  * → 1500 мс. Audio-слой принимает разрешение только в авто-режиме — ручной
  * пресет 600/1500/2500 из NVS/Web никуда не сдвигается. Вызывается из
  * write_pcm_s32 на каждом кадре: критическая секция + сравнение с прошлым
- * разрешением дёшевы, реальный apply — только при смене кодека/битрейта. */
+ * разрешением дёшевы, реальный apply — только при смене кодека/битрейта.
+ * §Часть1-финал (дальний Hi-Res): первичный набор FLAC-подушки идёт по
+ * AUTO_FLAC_START_MS (1400 мс) — полные 2400 мс на медленном канале не
+ * укладываются в стартовый кап. После start_completed база поднимается до
+ * AUTO_FLAC_MS (2400 мс): PLAYING-гейт это не закрывает, а следующий underrun
+ * восстанавливается уже по полной цели; кольцо meanwhile добирает 2400 мс. */
 static void radio_auto_prebuffer_sync(void)
 {
     if (!omnia_audio_prebuffer_is_auto()) return;
@@ -963,7 +974,9 @@ static void radio_auto_prebuffer_sync(void)
     uint32_t want = OMNIA_PCM_PREBUFFER_BALANCED_MS; /* 1500 мс по умолчанию */
     const bool flac = strstr(codec, "FLAC") != NULL || strstr(codec, "flac") != NULL;
     if (flac && kbps > 700U) {
-        want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      /* 2400 мс */
+        want = s_start_wd.start_completed
+            ? OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS        /* 2400 мс — цель */
+            : OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS; /* 1400 мс — первый старт */
     } else if (kbps > 0U && kbps <= 192U) {
         want = OMNIA_PCM_PREBUFFER_AUTO_LOW_MS;       /* 800 мс */
     }
@@ -1328,7 +1341,7 @@ static void radio_decoder_task(void *arg)
          * вечного BUFFERING (залипание). Пауза и идущий ID3-пропуск — не
          * зависание: дедлайн заново взводится после них.
          * Этап 2.1: на этапе ЗАПУСКА этот watchdog выключен (гейт
-         * start_completed) — стартом ровно 10 с владеет единый стартовый
+         * start_completed) — стартом ровно 16 с владеет единый стартовый
          * watchdog, а Auto-Heal сюда приходит только из уже играющего эфира. */
         const bool buffering_stuck = s_start_wd.start_completed &&
             pcm_stream_ready && !s_paused &&

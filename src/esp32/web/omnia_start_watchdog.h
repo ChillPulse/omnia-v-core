@@ -4,7 +4,7 @@
  *
  * Правила (спека: любой MP3 стартует за разумное время, 24/7 без вечного
  * BUFFERING):
- *   — жёсткий потолок старта: 10 с с первого НЕ-тегового байта сессии;
+ *   — жёсткий потолок старта: 16 с с первого НЕ-тегового байта сессии;
  *     потолок переживает быстрые переподключения (overall cap);
  *   — мягкое окно прогресса: 6 с без роста pcm/compressed в стартовой
  *     фазе → ровно ОДНО быстрое переподключение, повторный stall — ERROR
@@ -43,11 +43,11 @@ extern "C" {
 #endif
 
 /* Жёсткий потолок старта: первый байт → звук (см. arm()). */
-#define OMNIA_START_TIMEOUT_US   (10LL * 1000000LL)
+#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)
 /* Мягкое окно «нет прогресса» в стартовой фазе. */
 #define OMNIA_STALL_WINDOW_US    (6LL * 1000000LL)
 /* Сетевая фаза старта — ОТДЕЛЬНЫЙ лимит: DNS + 302-редиректы + TLS handshake
- * до первых аудио-байтов (Radio locked) живут этими 8 с и НЕ едят кап 10 с
+ * до первых аудио-байтов (Radio locked) живут этими 8 с и НЕ едят кап 16 с
  * на набор PCM-подушки (дальние серверы: Чили/Тасмания — 3–4 с на соединение). */
 #define OMNIA_START_NET_BUDGET_US (8LL * 1000000LL)
 
@@ -65,7 +65,7 @@ static inline bool omnia_start_wd_net_expired(bool radio_locked,
 typedef enum {
     OMNIA_WD_OK = 0,
     OMNIA_WD_STALL = 1,    /* 6 с без роста прогресса до старта звука */
-    OMNIA_WD_EXPIRED = 2   /* потолок 10 с исчерпан, звук не пошёл */
+    OMNIA_WD_EXPIRED = 2   /* потолок 16 с исчерпан, звук не пошёл */
 } omnia_wd_action_t;
 
 typedef struct {
@@ -91,7 +91,7 @@ static inline void omnia_start_wd_init(omnia_start_wd_t *w)
 }
 
 /* Смена HTTP-поколения (быстрый реконнект/autо-heal): НОВЫЙ отсчёт
- * прогресса, но потолок 10 с и бюджет быстрого реконнекта — те же
+ * прогресса, но потолок 16 с и бюджет быстрого реконнекта — те же
  * (overall cap). После успешного старта новая сессия начинается с
  * чистого листа — см. omnia_start_wd_restart_after_success(). */
 static inline void omnia_start_wd_reconnect(omnia_start_wd_t *w)

@@ -1,6 +1,6 @@
 /*
  * test_start_watchdog.c — хост-тест omnia_start_watchdog.h (Stage-2 §5.4):
- * жёсткий потолок 10 с, окно прогресса 6 с с перезаводом по росту,
+ * жёсткий потолок 16 с, окно прогресса 6 с с перезаводом по росту,
  * ровно одно быстрое переподключение, снятие капа после старта звука.
  * Все временные константы — микросекунды.
  */
@@ -38,7 +38,7 @@ static void test_hard_cap_10s(void)
     CHECK(omnia_start_wd_tick(&w, 1000 + 9999999) == OMNIA_WD_OK,
           "9.999 с — ещё OK");
     CHECK(omnia_start_wd_tick(&w, 1000 + OMNIA_START_TIMEOUT_US) == OMNIA_WD_EXPIRED,
-          "10 с — EXPIRED");
+          "16 с — EXPIRED");
     CHECK(omnia_start_wd_tick(&w, 1000 + OMNIA_START_TIMEOUT_US + 5000000) ==
               OMNIA_WD_EXPIRED,
           "дальше тоже EXPIRED");
@@ -145,12 +145,12 @@ static void test_full_start_scenario(void)
 }
 
 /* Сетевая фаза старта — отдельный лимит 8 с (DNS + редиректы + TLS до
- * Radio locked): не ест кап 10 с и снимается локом/PLAYING. */
+ * Radio locked): не ест кап 16 с и снимается локом/PLAYING. */
 static void test_net_budget(void)
 {
     CHECK(OMNIA_START_NET_BUDGET_US == 8LL * 1000000LL, "бюджет ровно 8 с");
     CHECK(OMNIA_START_NET_BUDGET_US < OMNIA_START_TIMEOUT_US,
-          "сетевой бюджет строже капа 10 с");
+          "сетевой бюджет строже капа 16 с");
     CHECK(!omnia_start_wd_net_expired(false, false, 0, 999999999),
           "t0 == 0 — бюджет не взведён");
     CHECK(!omnia_start_wd_net_expired(false, false, 1000,

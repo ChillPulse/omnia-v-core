@@ -474,7 +474,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="lufsReset"', ui)
         self.assertIn('Сканирование: " + st.done', ui)
         self.assertIn('api("/api/radio/lufs", {enabled:true})', ui)
-        self.assertIn('action:"lufs", url:url, trim:0', ui)
+        # Сброс калибровки шлёт маркер INT8_MAX (127) — «не откалибрована».
+        self.assertIn('action:"lufs", url:url, trim:127', ui)
 
         # Хост-тест метера зарегистрирован в общем прогоне.
         self.assertIn('tests/test_lufs_trim.c', run_sh)
@@ -2058,9 +2059,10 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(radio,
                          r'#define RADIO_DECODER_YIELD_INTERVAL_US \(250LL \* 1000LL\)')
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
-        # Стартовые правила: минимум 600 мс подушки и кап 10 с.
+        # Стартовые правила: минимум 600 мс подушки и кап 16 с
+        # (§Часть1-финал: дальние Hi-Res FLAC из Чили не укладывались в 10 с).
         self.assertRegex(prebuffer, r'#define OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
-        self.assertIn('#define OMNIA_START_TIMEOUT_US   (10LL * 1000000LL)', watchdog)
+        self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', watchdog)
 
         # 3) Gapless: при FIN/RST с целой подушкой кольцо не сбрасывают.
         ah = radio[radio.index('static bool autoheal_wait('):
@@ -2728,6 +2730,67 @@ class ProjectContract(unittest.TestCase):
                       '--logo-fg:#FDBA74', '--logo-fg:#18181B',
                       '--logo-accent:#DC2626'):
             self.assertIn(token, ui)
+
+
+    def test_final_polish_hires_start_lufs_marker_and_ui(self):
+        """Финальная полировка: кап 16 с + ранний старт Hi-Res FLAC, маркер
+        INT8_MAX «не откалибрована», скан доступности с очисткой «трупов»,
+        логотип по референсу, Wi-Fi dBm в шапке, кнопки 40 px, авто-буфер."""
+        wd = (ROOT / 'src/esp32/web/omnia_start_watchdog.h').read_text()
+        pb_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+        settings = ui[ui.index('id="screen-settings"'):
+                      ui.index('id="screen-service"')]
+
+        # --- 1) Дальние Hi-Res FLAC: кап 16 с + раннее открытие 1400 мс. ---
+        self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', wd)
+        self.assertRegex(pb_h,
+                         r'#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS\s+1400U')
+        self.assertIn('s_start_wd.start_completed', radio)
+        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS;', radio)
+
+        # --- 2) Маркер INT8_MAX = «ещё не откалибрована». ---
+        self.assertIn('item->lufs_trim_half_db = INT8_MAX;', favorites)
+        self.assertIn('request->trim_half_db == INT8_MAX', favorites)
+        self.assertIn('!= INT8_MAX) ++count', store)
+        self.assertIn('half_db != INT8_MAX', store)
+        self.assertIn('raw == INT8_MAX', radio)
+        self.assertIn('trim == INT8_MAX', radio)
+        # Миграция старого дефолта 1500 → auto (одноразово).
+        self.assertIn('OMNIA_WEB_RADIO_BUF_MIG_KEY', web)
+        self.assertIn('"radio_buf_mig"', web)
+
+        # --- 3) UI: скан доступности, «трупы», микро-бейджи. ---
+        self.assertIn('id="radioAvailScan"', settings)
+        self.assertIn('id="deadRemoveBtn"', settings)
+        self.assertIn('Быстрый скан доступности + LUFS', settings)
+        self.assertIn('const LUFS_UNCAL = 127;', ui)
+        self.assertIn('function lufsCalibrated(', ui)
+        self.assertIn('radioDeadUrls', ui)
+        self.assertIn('!lufsCalibrated(s.lufs)', ui)
+        self.assertIn('className = "lufs-chip"', ui)
+        self.assertIn('className = "dead-x"', ui)
+        self.assertIn('Удалить недоступные', ui)
+        self.assertIn('action:"lufs", url:url, trim:127', ui)
+
+        # --- 4) Wi-Fi: лесенка + цифровой dBm в шапке. ---
+        self.assertIn('id="hdrWifiDbm"', header)
+        self.assertIn('dbmEl.textContent = (w.rssi || 0) + " dBm";', ui)
+
+        # --- 5) Единая высота 40 px контролов панели плейлиста. ---
+        self.assertIn('height:40px;white-space:nowrap;display:inline-flex', ui)
+
+        # --- 6) Логотип по референсу: капсула, слоган, точка-O 22 px. ---
+        self.assertIn('<rect x="12" y="20" width="72" height="34" rx="17"/>',
+                      header)
+        self.assertIn('A17,17 0 0 1 134,37', header)
+        self.assertIn('<circle cx="174" cy="81" r="11"', header)
+        self.assertIn('ALL-IN-ONE NETWORK STREAMER &amp; STUDIO DSP', header)
 
 
 if __name__ == '__main__':

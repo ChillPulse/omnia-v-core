@@ -296,6 +296,10 @@ void omnia_web_save_last_source(uint8_t src)
 }
 
 #define OMNIA_WEB_RADIO_BUF_KEY "radio_buf_ms"
+/* Одноразовый флаг миграции: старый дефолт 1500 (BALANCED) из прошивок до
+ * «Авто» трактуется как «значение не выбиралось» → auto; явно выбранный
+ * позже «Баланс (1500)» после флага переживает перезагрузки. */
+#define OMNIA_WEB_RADIO_BUF_MIG_KEY "radio_buf_mig"
 
 static bool s_radio_buf_loaded;
 static uint16_t s_radio_buf_ms = (uint16_t)OMNIA_PCM_PREBUFFER_AUTO_MS;
@@ -312,11 +316,24 @@ uint16_t omnia_web_radio_buffer_ms(void)
 {
     if (s_radio_buf_loaded) return s_radio_buf_ms;
     nvs_handle_t h;
-    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READONLY, &h) == ESP_OK) {
+    if (nvs_open(OMNIA_WEB_BL_NS, NVS_READWRITE, &h) == ESP_OK) {
         uint16_t saved = (uint16_t)OMNIA_PCM_PREBUFFER_DEFAULT_MS;
         if (nvs_get_u16(h, OMNIA_WEB_RADIO_BUF_KEY, &saved) == ESP_OK &&
             omnia_pcm_prebuffer_valid_preset_ms(saved)) {
             s_radio_buf_ms = saved;
+        }
+        /* Отсутствие ключа уже даёт auto (статическая инициализация);
+         * миграция ловит сохранённый старый дефолт 1500 — ровно один раз,
+         * чтобы явный выбор «Баланс (1500)» после неё не схлопывался. */
+        uint8_t migrated = 0;
+        (void)nvs_get_u8(h, OMNIA_WEB_RADIO_BUF_MIG_KEY, &migrated);
+        if (migrated != 1U) {
+            if (s_radio_buf_ms == (uint16_t)OMNIA_PCM_PREBUFFER_BALANCED_MS) {
+                s_radio_buf_ms = (uint16_t)OMNIA_PCM_PREBUFFER_AUTO_MS;
+                (void)nvs_set_u16(h, OMNIA_WEB_RADIO_BUF_KEY, s_radio_buf_ms);
+            }
+            (void)nvs_set_u8(h, OMNIA_WEB_RADIO_BUF_MIG_KEY, 1U);
+            (void)nvs_commit(h);
         }
         nvs_close(h);
     }
