@@ -324,8 +324,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('"/api/radio"', web)
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
-        self.assertIn('https://all.api.radio-browser.info/json/stations/search', ui)
-        self.assertIn('&limit=250&hidebroken=true', ui)
+        # §Часть3.1: каталог грузит браузер напрямую, порциями по 60 станций
+        # с ротацией зеркал all/de1/…/es1 (лимит 250 больше не используется).
+        self.assertIn('.api.radio-browser.info', ui)
+        self.assertIn('"/json/stations/search?"', ui)
+        self.assertIn('limit=60&offset=', ui)
+        self.assertIn('hidebroken=true', ui)
+        self.assertNotIn('limit=250', ui)
         # Тестовые пресеты убраны с главного экрана (приёмка Stage 1, Б4):
         # на первом экране остаются вкладки [ Поиск эфира ] / [ Плейлист ].
         self.assertNotIn('Radio Paradise', ui)
@@ -1531,7 +1536,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="pPlay"', player)
         self.assertIn('id="pTrack"', player)
         self.assertIn('id="srcBtns"', player)
-        self.assertIn('id="muteBtn"', player)
+        # §Часть2.3: MUTE переехал в Сервисное меню — на плеере его нет.
+        self.assertNotIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
         # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
         for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
@@ -1567,12 +1573,16 @@ class ProjectContract(unittest.TestCase):
         """Громкость — сразу под плеером; иконка транспорта меняется по MUTE."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
-        # Порядок важен для телефона: полоса источников — самой первой под шапкой,
-        # MUTE — компактно в строке транспорта рядом со Stop, освобождая всю ширину
-        # блока громкости под длинный и плавный ползунок.
+        # Порядок важен для телефона: полоса источников — самой первой под шапкой;
+        # MUTE (§Часть2.3) живёт в Сервисном меню рядом с тон-генератором, а
+        # блок громкости освобождён под длинный и плавный ползунок.
         self.assertLess(player.index('id="srcBtns"'), player.index('id="pPlay"'))
-        self.assertLess(player.index('id="pStop"'), player.index('id="muteBtn"'))
-        self.assertLess(player.index('id="muteBtn"'), player.index('id="vol"'))
+        self.assertLess(player.index('id="srcBtns"'), player.index('id="vol"'))
+        self.assertNotIn('id="muteBtn"', player)
+        service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
+        self.assertGreater(service.index('id="muteBtn"'),
+                           service.index('id="toneBtn"'),
+                           'MUTE sits next to the tone generator in Service')
         # Обе иконки в разметке, переключение — классом, а не генерацией SVG.
         self.assertIn('class="i-pause"', player)
         self.assertIn('class="i-play"', player)
@@ -1824,7 +1834,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="pPlay"', player)
         self.assertIn('id="pTrack"', player)
         self.assertIn('id="srcBtns"', player)
-        self.assertIn('id="muteBtn"', player)
+        # §Часть2.3: MUTE переехал в Сервисное меню — на плеере его нет.
+        self.assertNotIn('id="muteBtn"', player)
         self.assertIn('id="vol"', player)
         # Частота/кодек и честная цепочка сигнала — на самой карточке (§8.5).
         for badge in ('id="pFs"', 'id="pCodec"', 'id="pChain"'):
@@ -1885,8 +1896,12 @@ class ProjectContract(unittest.TestCase):
         """
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
-        for control in ('id="vol"', 'id="muteBtn"', 'id="srcBtns"'):
+        for control in ('id="vol"', 'id="srcBtns"'):
             self.assertIn(control, player)
+        # §Часть2.3: MUTE переехал в сервисное меню — рядом с тон-генератором.
+        self.assertNotIn('id="muteBtn"', player)
+        self.assertIn('id="muteBtn"',
+                      ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')])
         for control in ('id="toneBtn"', 'id="mclkSw"', 'id="dCpu"', 'id="wifiSave"',
                         'id="bl"', 'id="osd"'):
             self.assertNotIn(control, player)
@@ -2272,7 +2287,7 @@ class ProjectContract(unittest.TestCase):
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
         transport = player[player.index('class="transport"'):player.index('class="bar"')]
         self.assertIn('id="pStop"', transport)
-        self.assertIn('id="muteBtn"', transport)
+        self.assertNotIn('id="muteBtn"', transport)
         self.assertNotIn('id="pNote"', player)
         self.assertNotIn('Интернет-радио · MP3', player)
         self.assertNotIn('заготовки: кнопки отключены', player)
@@ -2715,15 +2730,22 @@ class ProjectContract(unittest.TestCase):
         for fmt in ('json', 'm3u', 'csv'):
             self.assertIn(f'radioExport("{fmt}")', ui)
 
-        # Фирменный inline-SVG логотип в шапке.
+        # Фирменный inline-SVG логотип в шапке (§Часть1.2: чистые контуры,
+        # viewBox 380×116 — без текстовых элементов и слогана).
         self.assertIn('aria-label="OMNIA V-CORE"', header)
-        self.assertIn('viewBox="0 0 360 110"', header)
-        self.assertIn('width="148" height="45"', header)
+        self.assertIn('viewBox="0 0 380 116"', header)
+        self.assertIn('width="164" height="50"', header)
         self.assertIn('stroke="var(--logo-fg)"', header)
         self.assertIn('stroke-width="6.5"', header)
         self.assertIn('fill="var(--logo-accent)"', header)
-        self.assertIn('>V - C</text>', header)
-        self.assertIn('>R E</text>', header)
+        self.assertIn('<rect x="16" y="18" width="58" height="36" rx="18"/>',
+                      header)
+        self.assertIn('A15,15 0 0 1 124,33', header)
+        self.assertIn('<circle cx="45" cy="36" r="4.2"', header)
+        self.assertIn('<path d="M78,76 L89,98 L100,76"/>', header)
+        self.assertIn('<circle cx="186" cy="87" r="10.5"', header)
+        self.assertNotIn('<text', header)
+        self.assertNotIn('ALL-IN-ONE', header)
         # Шесть тем задают --logo-fg/--logo-accent.
         for token in ('--logo-fg:#E0F2FE', '--logo-accent:#EF4444',
                       '--logo-fg:#F4F4F5', '--logo-accent:#10B981',
@@ -2785,12 +2807,136 @@ class ProjectContract(unittest.TestCase):
         # --- 5) Единая высота 40 px контролов панели плейлиста. ---
         self.assertIn('height:40px;white-space:nowrap;display:inline-flex', ui)
 
-        # --- 6) Логотип по референсу: капсула, слоган, точка-O 22 px. ---
-        self.assertIn('<rect x="12" y="20" width="72" height="34" rx="17"/>',
+        # --- 6) Логотип по референсу (§Часть1.2): капсула O + точка,
+        # арки M, плавная N, точка-I и шеврон-A — без слогана. ---
+        self.assertIn('<rect x="16" y="18" width="58" height="36" rx="18"/>',
                       header)
-        self.assertIn('A17,17 0 0 1 134,37', header)
-        self.assertIn('<circle cx="174" cy="81" r="11"', header)
-        self.assertIn('ALL-IN-ONE NETWORK STREAMER &amp; STUDIO DSP', header)
+        self.assertIn('M174,54 V26 Q174,18 182,18', header)
+        self.assertIn('M246,30 V54', header)
+        self.assertIn('M266,54 L295,18 L324,54', header)
+        self.assertIn('<path d="M16,68 H324" stroke-width="1.5" opacity="0.3"/>',
+                      header)
+        self.assertNotIn('ALL-IN-ONE NETWORK STREAMER &amp; STUDIO DSP', header)
+
+    def test_final_ux_marquee_search_sleep_logo_vector(self):
+        """Финальный UX-PR (§Части1–3): векторный логотип без текста,
+        сетка тем 2×3, единый syncMarquee для обеих строк «Сейчас играет»,
+        круглая ✓/+ и MUTE в Сервисном меню (транспорт из 4 кнопок),
+        бесконечный поиск порциями по 60 с зеркалами и фильтрами,
+        шапка плейлиста с жанром/случайной/таймером сна,
+        mediaSession и горячие клавиши ПК."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+
+        # --- Часть 1: логотип — только контуры, viewBox 380×116. ---
+        self.assertIn('viewBox="0 0 380 116"', header)
+        self.assertIn('width="164" height="50"', header)
+        self.assertNotIn('<text', header)
+        self.assertNotIn('ALL-IN-ONE', header)
+        # O: капсула rx=18 + точка (45,36); M: арки r=15, апекс y=18.
+        self.assertIn('<rect x="16" y="18" width="58" height="36" rx="18"/>',
+                      header)
+        self.assertIn('A15,15 0 0 1 124,33', header)
+        self.assertIn('A15,15 0 0 1 154,33', header)
+        # N: скруглённые переходы; I: штрих y=30..54 + точка сверху;
+        # A: шеврон без перекладины + точка у основания.
+        self.assertIn('M174,54 V26 Q174,18 182,18', header)
+        self.assertIn('M246,30 V54', header)
+        self.assertIn('M266,54 L295,18 L324,54', header)
+        self.assertIn('<circle cx="246" cy="18" r="4.2"', header)
+        self.assertIn('<circle cx="295" cy="48" r="4.2"', header)
+        # Разделитель y=68 (opacity 0.3) и подпись V-C•R E геометрическими
+        # контурами, отцентрированная по x=170 (крупная точка r=10.5).
+        self.assertIn('<path d="M16,68 H324" stroke-width="1.5" opacity="0.3"/>',
+                      header)
+        self.assertIn('<path d="M78,76 L89,98 L100,76"/>', header)
+        self.assertIn('<path d="M114,87 H126"/>', header)
+        self.assertIn('M159.4,79.9 A11,11 0 1 0 159.4,94.1', header)
+        self.assertIn('<path d="M262,76 H244 V98 H262 M244,87 H258"/>', header)
+        self.assertIn('<circle cx="186" cy="87" r="10.5"', header)
+
+        # --- Часть 1: сетка тем ровно 2×3 (Stealth Monochrome влезает). ---
+        self.assertIn('#personaBtns{grid-template-columns:repeat(3,1fr)}', ui)
+
+        # --- Часть 2: единый syncMarquee + ResizeObserver для двух строк. ---
+        self.assertIn('function syncMarquee(', ui)
+        self.assertIn('function setMarquee(', ui)
+        self.assertIn('new ResizeObserver', ui)
+        self.assertIn('.mq-in{display:inline-block', ui)
+        self.assertIn('mqRO.observe($("pTrack"))', ui)
+        self.assertIn('mqRO.observe($("pArtist"))', ui)
+        # Пауза по краям 2.5 с и при hover/touch.
+        self.assertIn('const hold = 2.5', ui)
+        self.assertIn('mouseenter', ui)
+        self.assertIn('touchstart', ui)
+
+        # --- Часть 2: ✓/+ — круглая 32×32 в стиле звёздочки. ---
+        self.assertIn('#radioNowAdd{width:32px;height:32px', ui)
+        self.assertIn('border-radius:50%;font-size:16px', ui)
+
+        # --- Часть 2: MUTE в Сервисном меню, транспорт ровно 4 кнопки. ---
+        transport = ui[ui.index('<div class="transport">'):ui.index('<div class="bar">')]
+        self.assertEqual(transport.count('<button'), 4,
+                         'transport must keep exactly 4 round buttons')
+        self.assertNotIn('muteBtn', transport)
+        self.assertIn('id="muteBtn"',
+                      ui[ui.index('id="screen-service"'):])
+        self.assertGreater(ui.index('id="muteBtn"'),
+                           ui.index('id="toneBtn"'),
+                           'MUTE sits next to the tone generator')
+
+        # --- Часть 3: бесконечный поиск — порции 60, зеркала, observer. ---
+        self.assertIn('limit=60&offset=', ui)
+        self.assertIn('radioSearchLoading', ui)
+        self.assertIn('radioSearchDone', ui)
+        self.assertIn('new IntersectionObserver', ui)
+        self.assertIn('function radioAttachSentinel(', ui)
+        self.assertIn('load-sentinel', ui)
+        for mirror in ('all', 'de1', 'nl1', 'at1'):
+            self.assertIn(f'"{mirror}"', ui)
+        self.assertIn('RADIO_MIRRORS', ui)
+
+        # --- Часть 3: селекты битрейт/страна/жанр + чипы в один клик. ---
+        for select_id in ('radioBitrate', 'radioCountry', 'radioGenre'):
+            self.assertIn(f'id="{select_id}"', ui)
+        for option in ('≥192', 'Lossless', '>RU<', '>DE<', '>JP<'):
+            self.assertIn(option, ui)
+        self.assertIn('id="genreChips"', ui)
+        self.assertIn('bitrateMin=192', ui)
+        self.assertIn('codec=flac', ui)
+        for genre in ('Synthwave', 'Retrowave', 'Lo-Fi', 'Ambient/Chillout',
+                      'Deep House', 'Drum & Bass', 'Classic Rock',
+                      'Soundtracks', 'Russian'):
+            self.assertIn(genre, ui)
+        # URL уже в плейлисте → «✓ В списке» без дубля.
+        self.assertIn('"✓ В списке"', ui)
+
+        # --- Часть 3: шапка плейлиста — жанр/категория + 🎲. ---
+        self.assertIn('id="radioGenreFilter"', ui)
+        self.assertIn('Жанр / Категория ▾', ui)
+        self.assertIn('★ Избранные', ui)
+        self.assertIn('Откалиброванные LUFS', ui)
+        self.assertIn('id="radioRandomBtn"', ui)
+        self.assertIn('radioVisibleFavorites', ui)
+
+        # --- Часть 3: таймер сна — 60-сек затухание и восстановление. ---
+        self.assertIn('id="sleepTimer"', ui)
+        for minutes in ('>15 мин<', '>30 мин<', '>45 мин<', '>60 мин<'):
+            self.assertIn(minutes, ui)
+        self.assertIn('function sleepCancel(', ui)
+        self.assertIn('function sleepTick(', ui)
+        self.assertIn('(-96 - sleepFadeFrom) * p', ui)
+        self.assertIn('if (restore && faded && from !== null) sendVolumeNow(from)',
+                      ui)
+
+        # --- Часть 3: mediaSession и горячие клавиши ПК. ---
+        self.assertIn('navigator.mediaSession.metadata', ui)
+        self.assertIn('new MediaMetadata', ui)
+        self.assertIn('"previoustrack"', ui)
+        self.assertIn('"nexttrack"', ui)
+        self.assertIn('event.code === "Space"', ui)
+        for key in ('ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'):
+            self.assertIn(key, ui)
 
 
 if __name__ == '__main__':

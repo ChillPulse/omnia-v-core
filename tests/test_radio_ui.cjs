@@ -114,6 +114,31 @@ assert(html.includes('<option value="vorbis">Vorbis</option>'), 'Vorbis filter o
 assert(html.includes('id="radioBufferSel"'), 'radioBufferSel select exists');
 assert(html.includes('value="auto" selected'), 'auto-by-stream is the default buffer mode');
 assert(html.includes('id="radioExportBtn"'), 'single Export dropdown button exists');
+/* §Части1–3 (финальный UX): векторный логотип без текста и слогана,
+   транспорт ровно из 4 круглых кнопок с MUTE в Сервисном меню,
+   бесконечный поиск порциями, шапка плейлиста и таймер сна. */
+const headerBlock = html.slice(html.indexOf('<header>'), html.indexOf('</header>'));
+assert(headerBlock.includes('viewBox="0 0 380 116"'), 'logo viewBox is 380x116');
+assert(!headerBlock.includes('<text'), 'logo has no text elements');
+assert(!headerBlock.includes('ALL-IN-ONE'), 'logo slogan removed');
+const transportBlock = html.slice(html.indexOf('<div class="transport">'),
+                                  html.indexOf('<div class="bar">'));
+assert.equal((transportBlock.match(/<button/g) || []).length, 4,
+  'transport keeps exactly 4 round buttons');
+assert(!transportBlock.includes('muteBtn'), 'MUTE moved out of transport');
+assert(html.indexOf('id="muteBtn"') > html.indexOf('id="toneBtn"'),
+  'MUTE sits next to the tone generator in Service menu');
+assert(html.includes('#radioNowAdd{width:32px;height:32px'),
+  'now-playing +/\\u2713 toggle is a round 32x32 button');
+assert(html.includes('#personaBtns{grid-template-columns:repeat(3,1fr)}'),
+  'persona grid is 2x3 so Stealth Monochrome fits');
+assert(html.includes('limit=60&offset='), 'search fetches pages of 60');
+assert(html.includes('radioSearchLoading'), 'load-more re-entry guard exists');
+assert(html.includes('new IntersectionObserver'), 'infinite scroll observer');
+assert(html.includes('id="sleepTimer"'), 'sleep timer select exists');
+assert(html.includes('id="radioGenreFilter"'), 'playlist genre select exists');
+assert(html.includes('id="radioRandomBtn"'), 'random station button exists');
+assert(html.includes('navigator.mediaSession.metadata'), 'mediaSession metadata');
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -385,5 +410,14 @@ vm.runInContext(`(async () => {
   assert.equal($('radioLufsScan').textContent, 'Автоскан LUFS', 'stop restores button');
   assert.equal(radioLufsScanState, null, 'scan state cleared on stop');
 
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан');
+  /* §Часть2.1: setMarquee кладёт текст во внутренний span; повтор с тем же
+   * текстом не перестраивает разметку (syncMarquee в стабе — ранний выход). */
+  setMarquee($('pTrack'), 'Длинное имя станции · live');
+  assert.equal($('pTrack').children.length, 1, 'marquee wraps text once');
+  assert.equal($('pTrack').textContent, 'Длинное имя станции · live',
+    'marquee text is readable through the wrapper');
+  setMarquee($('pTrack'), 'Длинное имя станции · live');
+  assert.equal($('pTrack').children.length, 1, 'same text does not rewrap');
+
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, финальный UX: вектор-логотип, 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

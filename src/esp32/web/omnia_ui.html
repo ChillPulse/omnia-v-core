@@ -149,6 +149,10 @@
   .net .lock{opacity:.75;font-size:13px}
   .radio-filter{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--dim);font-size:12px}
   .radio-filter input{accent-color:var(--acc)}
+  /* §Часть3.2: строка селектов битрейта/страны/жанра под «Формат эфира». */
+  .search-filters{justify-content:flex-start;flex-wrap:wrap}
+  .search-filters .radio-filter{flex:1;min-width:132px;margin-top:8px}
+  .search-filters select{flex:1;min-width:0}
   .setting-sel{width:100%;margin-top:8px;padding:10px 11px;border:1px solid var(--line);border-radius:10px;
     background:var(--card2);color:var(--txt);font:inherit;font-size:14px;cursor:pointer}
   .favorite-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center}
@@ -190,8 +194,10 @@
   #lufsBadge.lufs-active{border-color:var(--acc);color:#bfe8ff}
   #lufsReset{flex:0 0 auto;width:30px;height:30px;min-height:30px;padding:0;
     border-radius:9px;font-size:13px}
-  /* Компактный +/✓ справа от названия трека/станции (Apple Music/WiiM). */
-  #radioNowAdd{min-width:40px;font-size:22px;flex:0 0 auto}
+  /* §Часть2.2: компактный +/✓ справа от названия — круглая 32×32 в стиле
+   * звёздочки плейлиста (Apple Music/WiiM). */
+  #radioNowAdd{width:32px;height:32px;min-width:32px;padding:0;
+    border-radius:50%;font-size:16px;line-height:1;flex:0 0 auto}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
   #radioNowAdd[aria-pressed="true"]{background:var(--acc);color:#fff;
     border-color:var(--acc);font-weight:700}
@@ -202,6 +208,9 @@
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
   .src-strip .btns{grid-template-columns:repeat(4,1fr)}
   .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:10px 6px}
+  /* §Часть1.3: сетка тем — строго 2×3, чтобы «Stealth Monochrome»
+   * помещался в последний ряд целиком. */
+  #personaBtns{grid-template-columns:repeat(3,1fr)}
   .src-sub{display:flex;align-items:center;justify-content:space-between;gap:10px;
     flex-wrap:wrap;margin-top:9px}
   .src-sub .note{margin-top:0}
@@ -335,20 +344,44 @@
       radial-gradient(circle at 75% 80%,rgba(61,220,132,.20),transparent 55%),#10161b;
     border:1px solid #24303a;display:flex;align-items:center;justify-content:center;
     color:var(--dim);font-size:11px;letter-spacing:.22em;text-transform:uppercase}
-  .track{font-size:17px;font-weight:600;text-align:center;margin-bottom:2px}
-  .artist{font-size:12px;color:var(--dim);text-align:center;letter-spacing:.04em}
+  .track{font-size:17px;font-weight:600;text-align:center;margin-bottom:2px;
+    overflow:hidden}
+  .artist{font-size:12px;color:var(--dim);text-align:center;
+    letter-spacing:.04em;overflow:hidden}
+  /* §Часть2.1: бегущая строка «Сейчас играет» (трек + станция) — движение
+   * задаёт syncMarquee() через Web Animations API; здесь только clipping. */
+  .mq-in{display:inline-block;white-space:nowrap;will-change:transform}
+  .mq-on{text-align:left!important}
+  /* §Часть3.2: чипы жанров — один клик = мгновенный поиск по жанру. */
+  .genre-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+  .genre-chips button{font-size:12px;padding:5px 11px;border-radius:999px;
+    background:transparent;color:var(--dim);border:1px solid var(--line);
+    cursor:pointer}
+  .genre-chips button:hover{color:var(--fg);border-color:var(--acc)}
+  .genre-chips button.sel{background:var(--acc);border-color:var(--acc);
+    color:#fff}
+  /* §Часть3.3: шапка плейлиста (жанр/категория, случайная, таймер сна). */
+  .playlist-head{display:flex;align-items:center;gap:8px;margin-top:10px}
+  .playlist-head select{flex:1;min-width:0}
+  .playlist-head .rand-btn{flex:0 0 auto;min-width:44px;font-size:17px}
+  .playlist-head .sleep-box{display:flex;align-items:center;gap:6px;
+    flex:0 0 auto;color:var(--dim);font-size:12px}
+  /* §Часть3.1: сентинел бесконечной подгрузки в конце выдачи поиска. */
+  .load-sentinel{height:2px}
   .transport{display:flex;align-items:center;justify-content:center;gap:12px;margin:14px 0 6px}
   .transport button{width:54px;height:54px;border-radius:50%;padding:0;display:flex;
     align-items:center;justify-content:center;border-color:var(--line)}
   .transport button.play{width:64px;height:64px;border-color:var(--acc);
     background:rgba(56,189,248,.16);color:#bfe8ff}
   .transport svg{width:22px;height:22px;fill:currentColor;stroke:none}
-  .transport #muteBtn svg{fill:none;stroke:currentColor;stroke-width:2;
+  /* §Часть2.3: MUTE переехал из транспорта в Сервисное меню (рядом с
+   * тон-генератором) — селекторы больше не привязаны к .transport. */
+  #muteBtn svg{fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
-  .transport #muteBtn .i-mute{display:none}
-  .transport #muteBtn.is-muted .i-vol{display:none}
-  .transport #muteBtn.is-muted .i-mute{display:block}
-  .transport #muteBtn.is-muted:not(.sel){color:var(--dim);border-color:var(--line)}
+  #muteBtn .i-mute{display:none}
+  #muteBtn.is-muted .i-vol{display:none}
+  #muteBtn.is-muted .i-mute{display:block}
+  #muteBtn.is-muted:not(.sel){color:var(--dim);border-color:var(--line)}
   @media (max-width:400px){
     .transport{gap:8px}
     .transport button{width:46px;height:46px}
@@ -435,38 +468,37 @@
     <h1>OMNIA</h1>
     <!-- Фирменный знак (§Часть2.3): inline-SVG, цвета через --logo-fg/-accent,
          темы переключаются вместе с Personas. -->
-    <svg class="brand-logo" viewBox="0 0 360 110" width="148" height="45"
+    <svg class="brand-logo" viewBox="0 0 380 116" width="164" height="50"
          role="img" aria-label="OMNIA V-CORE">
-      <!-- Фирменный знак по референсу: широкая капсула O с центральной
-           акцентной точкой; открытые полукруглые арки M; плавная диагональ N
-           со скруглёнными переходами; вертикальная черта I с точкой строго
-           на уровне верхнего края; шеврон A без перекладины, скруглённая
-           вершина и точка у основания; ниже — подпись, отцентрированная по
-           геометрическому центру слова OMNIA: V - C•R E (вместо O — крупная
-           точка 22 px) и трекинговый слоган. -->
+      <!-- §Часть1.2: только векторные контуры — без текстовых элементов и
+           слогана. O — капсула
+           (rx=18) с центральной точкой; M — две полукруглые арки (r=15,
+           апекс y=18) с общим центральным штрихом; N — вертикали с плавной
+           диагональю и скруглёнными переходами; I — штрих y=30..54 с точкой
+           на уровне верхнего края; A — шеврон без перекладины, вершина
+           (295,18), точка у основания; ниже тонкий разделитель и
+           геометрическая подпись V - C•R E (крупная точка r=10.5),
+           отцентрированная по x=170. -->
       <g fill="none" stroke="var(--logo-fg)" stroke-width="6.5"
          stroke-linecap="round" stroke-linejoin="round">
-        <rect x="12" y="20" width="72" height="34" rx="17"/>
-        <path d="M100,54 V37 A17,17 0 0 1 134,37 V54 M134,37 A17,17 0 0 1 168,37 V54"/>
-        <path d="M182,54 L182,20 L216,54 L216,20"/>
-        <line x1="236" y1="26" x2="236" y2="54"/>
-        <path d="M254,54 L277,23 A3,3 0 0 1 283,23 L306,54"/>
-        <line x1="12" y1="68" x2="306" y2="68" stroke-width="1.2" opacity="0.35"/>
+        <rect x="16" y="18" width="58" height="36" rx="18"/>
+        <path d="M94,54 V33 A15,15 0 0 1 124,33 V54 M124,33 A15,15 0 0 1 154,33 V54"/>
+        <path d="M174,54 V26 Q174,18 182,18 L218,48 Q226,54 226,46 V18"/>
+        <path d="M246,30 V54"/>
+        <path d="M266,54 L295,18 L324,54"/>
+        <path d="M16,68 H324" stroke-width="1.5" opacity="0.3"/>
+        <g stroke-width="4">
+          <path d="M78,76 L89,98 L100,76"/>
+          <path d="M114,87 H126"/>
+          <path d="M159.4,79.9 A11,11 0 1 0 159.4,94.1"/>
+          <path d="M210,98 V76 H221 C225,76 230,79.5 230,84 C230,88.5 225,91 221,91 H210 M221,91 L230,98"/>
+          <path d="M262,76 H244 V98 H262 M244,87 H258"/>
+        </g>
       </g>
-      <circle cx="48" cy="37" r="5" fill="var(--logo-accent)"/>
-      <circle cx="236" cy="17" r="4.5" fill="var(--logo-accent)"/>
-      <circle cx="280" cy="45" r="5" fill="var(--logo-accent)"/>
-      <g fill="var(--logo-fg)"
-         font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif"
-         font-size="30" font-weight="600" letter-spacing="4">
-        <text x="152" y="92" text-anchor="end">V - C</text>
-        <text x="196" y="92" text-anchor="start">R E</text>
-      </g>
-      <circle cx="174" cy="81" r="11" fill="var(--logo-accent)"/>
-      <text x="159" y="105" text-anchor="middle" fill="var(--logo-fg)"
-            opacity="0.7"
-            font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif"
-            font-size="9.5" font-weight="500" letter-spacing="1.6">ALL-IN-ONE NETWORK STREAMER &amp; STUDIO DSP</text>
+      <circle cx="45" cy="36" r="4.2" fill="var(--logo-accent)"/>
+      <circle cx="246" cy="18" r="4.2" fill="var(--logo-accent)"/>
+      <circle cx="295" cy="48" r="4.2" fill="var(--logo-accent)"/>
+      <circle cx="186" cy="87" r="10.5" fill="var(--logo-accent)"/>
     </svg>
     <span>Network Audio Streamer</span>
   </div>
@@ -541,10 +573,8 @@
       <button id="pStop" aria-label="Стоп" title="Стоп радио">
         <svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>
       </button>
-      <button id="muteBtn" class="danger" aria-label="MUTE" aria-pressed="false" title="MUTE (выключить звук)">
-        <svg class="i-vol" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
-        <svg class="i-mute" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg>
-      </button>
+      <!-- §Часть2.3: ровно 4 круглые кнопки. MUTE живёт в Сервисном меню
+           рядом с тон-генератором (см. screen-service). -->
     </div>
     <div class="bar"><i id="pBar"></i></div>
     <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
@@ -581,9 +611,59 @@
         <option value="vorbis">Vorbis</option>
       </select>
     </label>
+    <!-- §Часть3.2: уточняющие селекты каталога — битрейт, страна, жанр. -->
+    <div class="row search-filters">
+      <label class="radio-filter">Битрейт
+        <select id="radioBitrate">
+          <option value="any" selected>Любой</option>
+          <option value="192">≥192</option>
+          <option value="320">320</option>
+          <option value="lossless">Lossless</option>
+        </select>
+      </label>
+      <label class="radio-filter">Страна
+        <select id="radioCountry">
+          <option value="" selected>Любая</option>
+          <option value="ru">RU</option>
+          <option value="de">DE</option>
+          <option value="us">US</option>
+          <option value="gb">GB</option>
+          <option value="au">AU</option>
+          <option value="fr">FR</option>
+          <option value="nl">NL</option>
+          <option value="jp">JP</option>
+        </select>
+      </label>
+      <label class="radio-filter">Жанр
+        <select id="radioGenre">
+          <option value="" selected>Все жанры</option>
+        </select>
+      </label>
+    </div>
+    <!-- §Часть3.2: лента чипов-жанров — один клик и поиск уже отфильтрован. -->
+    <div class="genre-chips" id="genreChips" role="group"
+         aria-label="Быстрый выбор жанра"></div>
     <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
     </div>
     <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
+    <!-- §Часть3.3: шапка плейлиста — жанр/категория, случайная станция и
+         таймер сна (затухание громкости в последние 60 секунд). -->
+    <div class="playlist-head">
+      <select id="radioGenreFilter" aria-label="Жанр / Категория">
+        <option value="all" selected>Жанр / Категория ▾</option>
+      </select>
+      <button id="radioRandomBtn" class="rand-btn" title="Случайная станция"
+              aria-label="Случайная станция из плейлиста">🎲</button>
+      <span class="sleep-box">Сон
+        <select id="sleepTimer" aria-label="Таймер сна">
+          <option value="0" selected>Выкл</option>
+          <option value="15">15 мин</option>
+          <option value="30">30 мин</option>
+          <option value="45">45 мин</option>
+          <option value="60">60 мин</option>
+        </select>
+      </span>
+    </div>
     <label class="radio-filter"><input id="radioStarredOnly" type="checkbox"> Только избранные ★</label>
     <label class="radio-filter"><input id="radioNumSw" type="checkbox"> Нумерация строк</label>
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
@@ -880,6 +960,13 @@
         источника до усилителя.</div>
       <div class="btns">
         <button id="toneBtn">Сквозной тон (10 с)</button>
+        <!-- §Часть2.3: MUTE переехал сюда из транспортного ряда — сосед
+             тон-генераторов в Сервисном меню, а не элемент плеера. -->
+        <button id="muteBtn" class="danger" aria-label="MUTE" aria-pressed="false" title="MUTE (выключить звук)">
+          <svg class="i-vol" viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+          <svg class="i-mute" viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg>
+          <span class="mute-lbl">MUTE</span>
+        </button>
       </div>
       <div class="note" id="toneNote">Старт занимает пару секунд: тракт
         разглучается плавной рампой.</div>
@@ -986,6 +1073,8 @@ let blDragging = false, blPending = null;
 let scanBusy = false, scanQuietUntil = 0;
 let wifiSelectedSsid = "", wifiSelectedBssid = "";
 let radioData = null, radioLastSelection = null, radioFavorites = [];
+/* §Часть3.3: строки, видимые после фильтра шапки плейлиста — пул для 🎲. */
+let radioVisibleFavorites = [];
 const SCAN_QUIET_MS = 3000;
 let audioCommandTail = Promise.resolve(), audioPendingCount = 0, muteDesired = null;
 /* Smart MUTE: красный — только по решению пользователя. Системный protective
@@ -1348,8 +1437,8 @@ function render(){
 
 /* ---------- экран «Плеер» ---------- */
 function renderPlayerOffline(){
-  $("pTrack").textContent = "Нет связи с аудиоядром";
-  $("pArtist").textContent = "источник: —";
+  setMarquee($("pTrack"), "Нет связи с аудиоядром");
+  setMarquee($("pArtist"), "источник: —");
   $("pBar").style.width = "0%";
   $("pPos").textContent = "—:—";
   $("pFs").textContent = "—";
@@ -1371,6 +1460,90 @@ function radioHumanName(raw){
       /^[0-9a-f]{32}$/i.test(bare)) return "";
   return s;
 }
+/* ═══ §Часть2.1: единый syncMarquee() для ОБЕИХ строк «Сейчас играет». ═══
+ * Текст кладётся через setMarquee() во внутренний <span class="mq-in">;
+ * если он влезает — строка строго по центру, без анимации. Если нет —
+ * плавный бегущий цикл: 2.5-сек пауза у каждого края, скорость 30 px/s,
+ * пауза при hover/touch. ResizeObserver пересчитывает обе строки. */
+const mqAnims = new WeakMap();
+function setMarquee(el, text){
+  if (el._mqText === text) return;
+  el._mqText = text;
+  let inner = el.firstElementChild;
+  if (!inner || !inner.classList || !inner.classList.contains("mq-in")){
+    el.textContent = "";
+    inner = document.createElement("span");
+    inner.className = "mq-in";
+    el.appendChild(inner);
+  }
+  inner.textContent = text;
+  syncMarquee(el);
+}
+function syncMarquee(el){
+  const inner = el.firstElementChild;
+  if (!inner || !inner.classList || !inner.classList.contains("mq-in")) return;
+  const over = inner.scrollWidth - el.clientWidth;
+  const prev = mqAnims.get(el);
+  if (over <= 1){
+    if (prev){ prev.anim.cancel(); mqAnims.delete(el); }
+    inner.style.transform = "";
+    el.classList.remove("mq-on");
+    return;
+  }
+  const key = inner.textContent + "|" + over + "|" + el.clientWidth;
+  if (prev && prev.key === key) return;      /* уже бежит с тем же текстом */
+  if (prev) prev.anim.cancel();
+  el.classList.add("mq-on");                /* от левого края, иначе центр обрезан */
+  const hold = 2.5, move = over / 30;       /* пауза 2.5 с, 30 px/с */
+  const dur = 2 * hold + 2 * move;
+  const anim = inner.animate([
+    {transform:"translateX(0)", offset:0},
+    {transform:"translateX(0)", offset:hold / dur},
+    {transform:"translateX(" + (-over) + "px)", offset:(hold + move) / dur},
+    {transform:"translateX(" + (-over) + "px)", offset:(hold + move + hold) / dur},
+    {transform:"translateX(0)", offset:1}
+  ], {duration:dur * 1000, iterations:Infinity, easing:"linear"});
+  mqAnims.set(el, {key, anim});
+  /* Пауза при наведении и касании — возобновление на уход курсора/пальца. */
+  if (!el._mqPauseBound){
+    el._mqPauseBound = true;
+    const pause = () => { const m = mqAnims.get(el); if (m) m.anim.pause(); };
+    const play = () => { const m = mqAnims.get(el); if (m) m.anim.play(); };
+    el.addEventListener("mouseenter", pause);
+    el.addEventListener("mouseleave", play);
+    el.addEventListener("touchstart", pause, {passive:true});
+    el.addEventListener("touchend", play, {passive:true});
+  }
+}
+if (typeof ResizeObserver !== "undefined"){
+  const mqRO = new ResizeObserver(() => {
+    syncMarquee($("pTrack"));
+    syncMarquee($("pArtist"));
+  });
+  mqRO.observe($("pTrack"));
+  mqRO.observe($("pArtist"));
+}
+let mediaSessionKey = "";
+function mediaSessionUpdate(){
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator) ||
+      typeof MediaMetadata === "undefined") return;
+  try {
+    const title = (radioData && (radioHumanName(radioData.title) ||
+      radioHumanName(radioData.station))) || "OMNIA";
+    const artist = (radioData && radioHumanName(radioData.station)) || "OMNIA V-CORE";
+    const playing = !!(radioData && radioData.state === "playing");
+    const paused = !!(radioData && radioData.state === "paused");
+    const key = title + "|" + artist + "|" + (playing ? "p" : paused ? "u" : "s");
+    if (key === mediaSessionKey) return;
+    mediaSessionKey = key;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: title, artist: artist, album: "OMNIA V-CORE"
+    });
+    navigator.mediaSession.playbackState = playing ? "playing"
+      : (paused ? "paused" : "none");
+  } catch(e){ /* mediaSession опционален */ }
+}
+
 function renderPlayer(){
   const st = state;
   const muted = (muteDesired !== null && audioPendingCount > 0)
@@ -1389,13 +1562,15 @@ function renderPlayer(){
     error:"ошибка"}[radioData.state] || radioData.state) : "";
   const stationName = radioHumanName(radioData ? radioData.station : "") || "Интернет-радио";
   const trackTitle = radioHumanName(radioData ? radioData.title : "");
-  $("pTrack").textContent = showRadioMeta
+  /* §Часть2.1: обе строки — через setMarquee (единый syncMarquee ниже). */
+  setMarquee($("pTrack"), showRadioMeta
     ? (trackTitle || stationName || "Подключаемся к станции…")
-    : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"));
-  $("pArtist").textContent = showRadioMeta
+    : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток")));
+  setMarquee($("pArtist"), showRadioMeta
     ? stationName + " · " + radioStateName +
       (radioData.state === "error" && radioData.error ? " · " + radioData.error : "")
-    : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "");
+    : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : ""));
+  mediaSessionUpdate();   /* §Часть3.3: метаданные для системного плеера */
   /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */
   $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!showRadioMeta && !muted) ? "100%" : "0%";
   $("pPos").textContent = radioPlaying ? "LIVE" : (radioStoppedWithStation ? "—:—" : (muted ? "—:—" : "LIVE"));
@@ -1495,7 +1670,8 @@ function radioIcon(text, label, action){
 }
 function radioAddButton(name, url){
   const saved = radioFavorites.some(item => item.url === url);
-  const button = radioIcon(saved ? "✓" : "+", saved ? "Уже в плейлисте" : "Добавить в плейлист",
+  /* §Часть3.2: URL уже в плейлисте → «✓ В списке», без повторного дубля. */
+  const button = radioIcon(saved ? "✓" : "+", saved ? "✓ В списке" : "Добавить в плейлист",
     () => radioFavoriteAdd(name, url));
   button.disabled = saved;
   return button;
@@ -1648,6 +1824,7 @@ async function radioFavoritesRefresh(){
   try {
     const result = await api("/api/radio/favorites");
     radioFavorites = Array.isArray(result.items) ? result.items : [];
+    radioPlaylistSyncCats();          /* §Часть3.3: жанры списка в шапке */
     radioFavoritesRender();
     if (radioSearchResults.length) radioRenderSearchResults();
     radioUpdateSelection();
@@ -1725,16 +1902,58 @@ function radioDragEnd(event){
     .then(() => radioFavoritesRefresh())
     .catch(e => { toast(e.message, "bad"); radioFavoritesRefresh(); });
 }
+/* §Часть3.3: категории шапки плейлиста — жанры из имён станций списка
+ * плюс спецкатегории (★/FLAC/320k/откалиброванные LUFS). */
+function radioCategoryMatch(station, cat){
+  if (!cat || cat === "all") return true;
+  if (cat === "starred") return !!station.starred;
+  if (cat === "flac") return /flac|lossless/i.test(String(station.name || ""));
+  if (cat === "320k") return /320/i.test(String(station.name || ""));
+  if (cat === "lufs") return lufsCalibrated(station.lufs);
+  return genreOf(station.name) === cat;
+}
+function radioPlaylistSyncCats(){
+  const sel = $("radioGenreFilter");
+  if (!sel) return;
+  const prev = sel.value || "all";
+  const genres = new Set();
+  for (const s of radioFavorites){
+    const g = genreOf(s.name);
+    if (g) genres.add(g);
+  }
+  sel.textContent = "";
+  const values = [];
+  const add = (value, text) => {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = text;
+    sel.appendChild(opt);
+    values.push(value);
+  };
+  add("all", "Жанр / Категория ▾");
+  for (const genreEntry of RADIO_GENRES){
+    if (genres.has(genreEntry[0])) add(genreEntry[0], genreEntry[1]);
+  }
+  add("starred", "★ Избранные");
+  add("flac", "FLAC");
+  add("320k", "320k");
+  add("lufs", "Откалиброванные LUFS");
+  sel.value = values.includes(prev) ? prev : "all";
+}
 function radioFavoritesRender(){
   const box = $("radioFavorites");
   box.textContent = "";
+  radioVisibleFavorites = [];
   if (!radioFavorites.length){
     box.textContent = "Пока нет сохранённых станций.";
     return;
   }
+  const category = $("radioGenreFilter") ? $("radioGenreFilter").value : "all";
   for (let idx = 0; idx < radioFavorites.length; ++idx){
     const station = radioFavorites[idx];
     if ($("radioStarredOnly").checked && !station.starred) continue;
+    if (!radioCategoryMatch(station, category)) continue;
+    radioVisibleFavorites.push(station);
     /* Нумерация строк: моноширинный «1.» перед названием (опция в localStorage). */
     const displayName = radioNumbering ? (idx + 1) + ". " + station.name : station.name;
     const row = radioMakeEntry(displayName, station.url, station.url);
@@ -1834,9 +2053,105 @@ async function radioFavoriteRemove(url){
     return true;
   } catch(e){ toast(e.message, "bad"); return false; }
 }
-/* Каталог Radio Browser: полная выдача (limit=250) без искусственного
- * обрезания, а уточняющая фильтрация — мгновенно в браузере по мере ввода. */
+/* ═══ §Часть3.1–3.2: каталог Radio Browser порциями по 60 станций. ═══
+ * Бесконечная загрузка: порция limit=60&offset=…, IntersectionObserver на
+ * сентинеле в конце списка, защита radioSearchLoading от параллельных
+ * запросов. Зеркала all/de1/de2/nl1/nl2/at1/at2/fi1/es1 — при отказе
+ * переключаемся на следующее; обрезания выдачи нет (список растёт),
+ * ESP32 в запрос не вовлечён — каталог грузит браузер напрямую. */
 let radioSearchResults = [];
+let radioSearchOffset = 0, radioSearchLoading = false, radioSearchDone = false;
+let radioSearchActive = false, radioSearchMirror = 0;
+const RADIO_MIRRORS = ["all", "de1", "de2", "nl1", "nl2", "at1", "at2", "fi1", "es1"];
+/* Жанровая сетка: ключ → метка; паттерны идут от частного к общему
+ * (Classic Rock проверяется раньше Rock). Ключи же — и значение селекта,
+ * и тег запроса к каталогу, и категория шапки плейлиста. */
+const RADIO_GENRES = [
+  ["synthwave", "Synthwave", ["synthwave"]],
+  ["retrowave", "Retrowave", ["retrowave", "synthpop", "synth pop", "outrun"]],
+  ["lofi", "Lo-Fi", ["lofi", "lo-fi", "lo fi"]],
+  ["ambient", "Ambient/Chillout", ["ambient", "chillout", "chill", "downtempo"]],
+  ["jazz", "Jazz", ["jazz"]],
+  ["lounge", "Lounge", ["lounge"]],
+  ["deephouse", "Deep House", ["deep house", "deephouse"]],
+  ["trance", "Trance", ["trance"]],
+  ["techno", "Techno", ["techno"]],
+  ["dnb", "Drum & Bass", ["drum and bass", "drum & bass", "dnb", "jungle"]],
+  ["classicrock", "Classic Rock", ["classic rock", "classic"]],
+  ["rock", "Rock", ["rock"]],
+  ["metal", "Metal", ["metal"]],
+  ["classical", "Classical", ["classical", "orchestra", "symphony"]],
+  ["blues", "Blues", ["blues"]],
+  ["soulfunk", "Soul/Funk", ["soul", "funk", "r&b"]],
+  ["reggae", "Reggae", ["reggae", "ska"]],
+  ["y2k", "80s/90s", ["80s", "90s", "80's", "90's"]],
+  ["soundtrack", "Soundtracks", ["soundtrack", "movie", "film", "cinema"]],
+  ["russian", "Russian", ["russian", "russia", "русск"]]
+];
+function genreOf(text){
+  const s = String(text || "").toLowerCase();
+  for (const entry of RADIO_GENRES){
+    for (const p of entry[2]) if (s.includes(p)) return entry[0];
+  }
+  return "";
+}
+/* HTTP-запрос каталога с ротацией зеркал: рабочее зеркало закрепляется
+ * для следующих порций, при ошибке пробуем следующее по списку. */
+async function radioFetchJson(path){
+  let lastErr = null;
+  for (let i = 0; i < RADIO_MIRRORS.length; ++i){
+    const idx = (radioSearchMirror + i) % RADIO_MIRRORS.length;
+    try {
+      const response = await fetch(
+        "https://" + RADIO_MIRRORS[idx] + ".api.radio-browser.info" + path,
+        {headers:{"Accept":"application/json"}});
+      if (!response.ok){ lastErr = new Error("HTTP " + response.status); continue; }
+      radioSearchMirror = idx;
+      return await response.json();
+    } catch(e){ lastErr = e; }
+  }
+  throw lastErr || new Error("нет доступных зеркал каталога");
+}
+function radioSearchPath(offset){
+  const query = $("radioSearch").value.trim();
+  const genre = $("radioGenre").value;
+  const country = $("radioCountry").value;
+  const bit = $("radioBitrate").value || "any";
+  const params = ["limit=60&offset=" + offset, "hidebroken=true",
+                  "order=clickcount", "reverse=true"];
+  if (query) params.push("name=" + encodeURIComponent(query));
+  if (genre) params.push("tag=" + encodeURIComponent(genre));
+  if (country) params.push("country=" + encodeURIComponent(country.toUpperCase()));
+  if (bit === "192") params.push("bitrateMin=192");
+  else if (bit === "320") params.push("bitrateMin=320");
+  else if (bit === "lossless") params.push("codec=flac");
+  return "/json/stations/search?" + params.join("&");
+}
+function radioMapStation(station){
+  const codec = String(station.codec || "").toLowerCase();
+  const urlValue = station.url_resolved || station.url || "";
+  const tags = String(station.tags || "");
+  const meta = (codec + " " + String(station.name || "") + " " + tags).toLowerCase();
+  return {
+    name: station.name || urlValue || "Станция",
+    url: urlValue,
+    tags: tags,
+    bitrate: Number(station.bitrate || 0),
+    country: String(station.countrycode || "").toLowerCase(),
+    details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "",
+              station.country, tags].filter(Boolean).join(" · "),
+    format: codec.includes("mp3") || codec.includes("mpeg") ? "mp3"
+      : (codec.includes("aac") ? "aac"
+      : (codec.includes("flac") ? "flac"
+      : (codec.includes("opus") ? "opus"
+      : (codec.includes("vorbis") ? "vorbis"
+      : (codec.includes("ogg") ? (meta.includes("flac") ? "flac"
+        : (meta.includes("opus") ? "opus" : "vorbis")) : "other"))))),
+    /* Этап 2.1: lossless-фильтр по codec + названию + тегам — так в выдачу
+     * попадают JB Radio-2, Mother Earth Radio, Naim, SuperStereo и др. */
+    flac: meta.includes("flac")
+  };
+}
 function radioRenderSearchResults(){
   const box = $("radioResults");
   box.textContent = "";
@@ -1844,12 +2159,22 @@ function radioRenderSearchResults(){
   /* Stage-2 §5.7: фильтр формата (MP3/AAC/FLAC) вместо грубого «Только
    * MP3» — полезные потоки с иными кодеками не отсеиваются одной фразой. */
   const format = $("radioFormat").value || "all";
+  const bit = $("radioBitrate").value || "any";
+  const country = $("radioCountry").value;
+  const genre = $("radioGenre").value;
   const visible = radioSearchResults.filter(entry => {
     if (format === "flac") {
       /* Этап 2.1: FLAC-фильтр шире codec === "flac" — тег/название со
        * словом flac тоже считаются lossless-станцией. */
       if (!(entry.flac || entry.format === "flac")) return false;
     } else if (format !== "all" && entry.format !== format) return false;
+    /* §Часть3.2: битрейт — «Любой/≥192/320/Lossless»; станции без
+     * заявленного битрейта не отрезаем (честнее, чем молча прятать). */
+    if (bit === "192" && entry.bitrate && entry.bitrate < 192 && !entry.flac) return false;
+    if (bit === "320" && entry.bitrate && entry.bitrate < 320 && !entry.flac) return false;
+    if (bit === "lossless" && !(entry.flac || entry.format === "flac")) return false;
+    if (country && entry.country !== country) return false;
+    if (genre && genreOf(entry.tags + " " + entry.name) !== genre) return false;
     if (query && !entry.name.toLowerCase().includes(query) &&
         !entry.details.toLowerCase().includes(query)) return false;
     return true;
@@ -1866,45 +2191,72 @@ function radioRenderSearchResults(){
     box.appendChild(row);
   }
   radioUpdateSelection();
+  radioAttachSentinel(box);
 }
-async function radioSearch(){
+/* Сентинел бесконечной подгрузки: последний ребёнок списка; при входе во
+ * viewport грузим следующую порцию (offset += 60) с теми же параметрами. */
+let radioSentinelObserver = null, radioSentinelNode = null;
+function radioAttachSentinel(box){
+  if (radioSentinelNode){
+    if (radioSentinelObserver) radioSentinelObserver.unobserve(radioSentinelNode);
+    radioSentinelNode.remove();
+    radioSentinelNode = null;
+  }
+  if (radioSearchDone || !radioSearchActive) return;
+  if (typeof IntersectionObserver === "undefined") return;
+  if (!radioSentinelObserver){
+    radioSentinelObserver = new IntersectionObserver(entries => {
+      for (const entry of entries){
+        if (entry.isIntersecting) radioSearch(false);
+      }
+    }, {root:box, rootMargin:"240px"});
+  }
+  radioSentinelNode = document.createElement("div");
+  radioSentinelNode.className = "load-sentinel";
+  box.appendChild(radioSentinelNode);
+  radioSentinelObserver.observe(radioSentinelNode);
+}
+async function radioSearch(reset){
+  if (reset === undefined) reset = true;
   const query = $("radioSearch").value.trim();
-  if (!query){ toast("Введите название станции", "bad"); return; }
-  const box = $("radioResults");
-  box.textContent = "Ищем станции…";
+  const genre = $("radioGenre").value;
+  const country = $("radioCountry").value;
+  const bit = $("radioBitrate").value || "any";
+  /* Пустой запрос допустим, когда задан хотя бы один фильтр каталога —
+   * иначе это не «поиск», а случайная выдача. */
+  if (!query && !genre && !country && bit === "any"){
+    toast("Введите название станции", "bad");
+    return;
+  }
+  if (radioSearchLoading) return;
+  if (reset){
+    radioSearchResults = [];
+    radioSearchOffset = 0;
+    radioSearchDone = false;
+    radioSearchActive = false;
+    $("radioResults").textContent = "Ищем станции…";
+  } else if (radioSearchDone) return;
+  radioSearchLoading = true;
   try {
-    const url = "https://all.api.radio-browser.info/json/stations/search?name=" +
-      encodeURIComponent(query) + "&limit=250&hidebroken=true&order=clickcount&reverse=true";
-    const response = await fetch(url, {headers:{"Accept":"application/json"}});
-    if (!response.ok) throw new Error("Radio Browser HTTP " + response.status);
-    const stations = await response.json();
-    radioSearchResults = (Array.isArray(stations) ? stations : []).map(station => {
-      const codec = String(station.codec || "").toLowerCase();
-      const urlValue = station.url_resolved || station.url || "";
-      const tags = String(station.tags || "");
-      const meta = (codec + " " + String(station.name || "") + " " + tags).toLowerCase();
-      return {
-        name: station.name || urlValue || "Станция",
-        url: urlValue,
-        tags: tags,
-        details: [station.codec, station.bitrate ? station.bitrate + " kbps" : "",
-                  station.country, tags].filter(Boolean).join(" · "),
-        format: codec.includes("mp3") || codec.includes("mpeg") ? "mp3"
-          : (codec.includes("aac") ? "aac"
-          : (codec.includes("flac") ? "flac"
-          : (codec.includes("opus") ? "opus"
-          : (codec.includes("vorbis") ? "vorbis"
-          : (codec.includes("ogg") ? (meta.includes("flac") ? "flac"
-            : (meta.includes("opus") ? "opus" : "vorbis")) : "other"))))),
-        /* Этап 2.1: lossless-фильтр по codec + названию + тегам — так в выдачу
-         * попадают JB Radio-2, Mother Earth Radio, Naim, SuperStereo и др.,
-         * у которых codec ≠ "FLAC", а FLAC заявлен в имени/тегах. */
-        flac: meta.includes("flac")
-      };
-    }).filter(entry => radioIsHttpUrl(entry.url));
-    if (!radioSearchResults.length){ box.textContent = "Ничего не найдено."; return; }
+    const stations = await radioFetchJson(radioSearchPath(radioSearchOffset));
+    const batch = (Array.isArray(stations) ? stations : [])
+      .map(radioMapStation).filter(entry => radioIsHttpUrl(entry.url));
+    radioSearchResults = radioSearchResults.concat(batch);
+    radioSearchOffset += batch.length;
+    radioSearchDone = batch.length < 60;   /* короткая порция = конец каталога */
+    radioSearchActive = true;
+    if (!radioSearchResults.length){
+      $("radioResults").textContent = "Ничего не найдено.";
+      return;
+    }
     radioRenderSearchResults();
-  } catch(e){ box.textContent = "Каталог недоступен из браузера: " + e.message; }
+  } catch(e){
+    if (reset) $("radioResults").textContent =
+      "Каталог недоступен из браузера: " + e.message;
+    else toast("Подгрузка прервана: " + e.message, "bad");
+  } finally {
+    radioSearchLoading = false;
+  }
 }
 function radioExport(format){
   window.location.href = "/api/radio/favorites?format=" + encodeURIComponent(format);
@@ -1974,6 +2326,14 @@ for (const id of ["radioSearchTab", "radioPlaylistTab"]){
   };
 }
 $("radioStarredOnly").onchange = radioFavoritesRender;
+/* §Часть3.3: фильтр шапки плейлиста и случайная станция из видимого списка. */
+$("radioGenreFilter").addEventListener("change", radioFavoritesRender);
+$("radioRandomBtn").onclick = () => {
+  const pool = radioVisibleFavorites.length ? radioVisibleFavorites : radioFavorites;
+  if (!pool.length){ toast("Плейлист пуст", "bad"); return; }
+  const pick = pool[Math.floor(Math.random() * pool.length)];
+  radioPlay(pick.url, pick.name, false);
+};
 $("radioNowAdd").onclick = async () => {
   /* Тумблер «Сейчас играет» (Б7): «+» добавляет текущую станцию, «✓» —
    * повторное нажатие снимает её из плейлиста. Идентичность — исходный URL
@@ -1992,8 +2352,8 @@ $("radioNowAdd").onclick = async () => {
     await radioFavoriteAdd(name, url);
   }
 };
-$("radioSearchBtn").onclick = radioSearch;
-$("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radioSearch(); });
+$("radioSearchBtn").onclick = () => radioSearch(true);
+$("radioSearch").addEventListener("keydown", e => { if (e.key === "Enter") radioSearch(true); });
 /* Уточнение поиска — мгновенно, по уже загруженной выдаче, без запросов. */
 $("radioSearch").addEventListener("input", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
@@ -2001,6 +2361,35 @@ $("radioSearch").addEventListener("input", () => {
 $("radioFormat").addEventListener("change", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
 });
+/* ═══ §Часть3.2: селекты каталога + лента чипов-жанров. ═══ Смена любого
+ * фильтра перезапускает поиск с нулевой порции (offset=0); чип — один
+ * клик и выдача уже отобрана по жанру, повторный клик снимает фильтр. */
+function radioSyncChips(){
+  const current = $("radioGenre").value;
+  for (const b of document.querySelectorAll("#genreChips button")){
+    b.classList.toggle("sel", b.dataset.genre === current);
+  }
+}
+for (const genreEntry of RADIO_GENRES){
+  const key = genreEntry[0], label = genreEntry[1];
+  const opt = document.createElement("option");
+  opt.value = key;
+  opt.textContent = label;
+  $("radioGenre").appendChild(opt);
+  const chip = document.createElement("button");
+  chip.type = "button";
+  chip.dataset.genre = key;
+  chip.textContent = label;
+  chip.onclick = () => {
+    $("radioGenre").value = ($("radioGenre").value === key) ? "" : key;
+    radioSyncChips();
+    radioSearch(true);
+  };
+  $("genreChips").appendChild(chip);
+}
+for (const id of ["radioBitrate", "radioCountry", "radioGenre"]){
+  $(id).addEventListener("change", () => { radioSyncChips(); radioSearch(true); });
+}
 $("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);
 $("radioSavePlay").onclick = async () => {
   const url = $("radioUrl").value.trim(), name = $("radioName").value.trim() || "Моя станция";
@@ -2715,6 +3104,150 @@ function radioMove(delta){
 }
 $("pPrev").onclick = () => radioMove(-1);
 $("pNext").onclick = () => radioMove(1);
+
+/* ═══ §Часть3.3: Таймер сна — затухание громкости в последние 60 секунд. ═══
+ * Выкл/15/30/45/60 мин. За минуту до конца громкость плавно (каждые 0.5 с)
+ * уходит к −96 дБ; по истечении воспроизведение останавливается, а громкость
+ * ВОССТАНАВЛИВАЕТСЯ до значения, с которого началось затухание — устройство
+ * остаётся готовым к следующему прослушиванию. Ручная остановка эфира тоже
+ * возвращает громкость («восстановление после остановки»). */
+let sleepEndsAt = 0, sleepFadeId = null, sleepTickId = null;
+let sleepFading = false, sleepFadeFrom = null;
+function sendVolumeNow(v){
+  /* Прямая отправка цели (тот же протокол, что и ползунок): вид слайдера
+   * синхронизируем без oninput, подтверждение придёт EVT_STATUS. */
+  const slider = $("vol");
+  if (slider) slider.value = String(v);
+  $("volTxt").textContent = v.toFixed(1);
+  volTargetDb = v;
+  volAckPending = true;
+  volAckReceived = false;
+  const generation = ++volCommandGeneration;
+  api("/api/volume", {db:v})
+    .then(() => {
+      if (generation === volCommandGeneration){
+        volAckReceived = true;
+        confirmVolumeStatus(generation);
+      }
+    })
+    .catch(() => {
+      if (generation === volCommandGeneration){
+        volAckPending = false;
+        volAckReceived = false;
+      }
+    });
+}
+function sleepCancel(restore){
+  if (sleepTickId){ clearInterval(sleepTickId); sleepTickId = null; }
+  if (sleepFadeId){ clearInterval(sleepFadeId); sleepFadeId = null; }
+  const faded = sleepFading, from = sleepFadeFrom;
+  sleepEndsAt = 0;
+  sleepFading = false;
+  sleepFadeFrom = null;
+  const sel = $("sleepTimer");
+  if (sel && sel.value !== "0") sel.value = "0";
+  if (restore && faded && from !== null) sendVolumeNow(from);
+}
+function sleepTick(){
+  const left = sleepEndsAt - Date.now();
+  if (left <= 0){
+    if (radioData && radioData.state !== "stopped") radioControl("stop");
+    sleepCancel(true);
+    toast("Таймер сна: эфир остановлен, громкость восстановлена", "good");
+    return;
+  }
+  if (left <= 60000 && !sleepFading){
+    sleepFading = true;
+    sleepFadeFrom = Number.isFinite(state.vol_target_db) && state.vol_target_db >= -96
+      ? state.vol_target_db
+      : (Number.isFinite(state.vol_db) && state.vol_db >= -96 ? state.vol_db
+        : Number($("vol").value));
+    const started = Date.now();
+    sleepFadeId = setInterval(() => {
+      const p = Math.min(1, (Date.now() - started) / 60000);
+      sendVolumeNow(sleepFadeFrom + (-96 - sleepFadeFrom) * p);
+    }, 500);
+  }
+}
+$("sleepTimer").addEventListener("change", () => {
+  const minutes = Number($("sleepTimer").value);
+  if (sleepTickId){ clearInterval(sleepTickId); sleepTickId = null; }
+  if (sleepFadeId){ clearInterval(sleepFadeId); sleepFadeId = null; }
+  sleepFading = false;
+  sleepFadeFrom = null;
+  sleepEndsAt = 0;
+  if (!minutes){ toast("Таймер сна выключен", "good"); return; }
+  sleepEndsAt = Date.now() + minutes * 60000;
+  sleepSawPlayback = false;
+  sleepTickId = setInterval(sleepTick, 1000);
+  toast("Таймер сна: " + minutes + " мин (затухание 60 с в конце)", "good");
+});
+/* Остановка эфира вручную во время таймера — громкость возвращаем сразу.
+ * Транзиция ловится только ПОСЛЕ реально увиденного эфира (спящий при
+ * уже остановленном плеере таймер не отменяется сам собой). */
+let sleepSawPlayback = false;
+setInterval(() => {
+  if (!sleepEndsAt) { sleepSawPlayback = false; return; }
+  if (radioData && (radioData.state === "playing" ||
+      radioData.state === "buffering" || radioData.state === "connecting")){
+    sleepSawPlayback = true;
+  } else if (sleepSawPlayback && radioData && radioData.state === "stopped"){
+    sleepSawPlayback = false;
+    sleepCancel(true);
+  }
+}, 2000);
+
+/* ═══ §Часть3.3: navigator.mediaSession — метаданные и кнопки системы. ═══ */
+if ("mediaSession" in navigator){
+  const msSet = (action, handler) => {
+    try { navigator.mediaSession.setActionHandler(action, handler); }
+    catch(e){ /* действие не поддерживается браузером */ }
+  };
+  msSet("play", () => {
+    if (radioData && radioData.state === "paused") radioControl("resume");
+    else if (radioLastSelection) radioPlay(radioLastSelection.url, radioLastSelection.name, false);
+  });
+  msSet("pause", () => {
+    if (radioData && radioData.state === "playing") radioControl("pause");
+  });
+  msSet("stop", () => radioControl("stop"));
+  msSet("previoustrack", () => radioMove(-1));
+  msSet("nexttrack", () => radioMove(1));
+}
+
+/* ═══ §Часть3.3: горячие клавиши ПК. ═══ Space — play/pause, ↑/↓ —
+ * громкость ±2 дБ, ←/→ — предыдущая/следующая станция плейлиста.
+ * В фокусе на полях ввода/селектах клавиши не перехватываются. */
+function hotkeyVolumeStep(delta){
+  const cur = Number.isFinite(state.vol_target_db) && state.vol_target_db >= -96
+    ? state.vol_target_db
+    : (Number.isFinite(state.vol_db) && state.vol_db >= -96 ? state.vol_db
+      : Number($("vol").value));
+  const v = Math.max(-96, Math.min(0, Math.round((cur + delta) * 2) / 2));
+  sendVolumeNow(v);
+}
+document.addEventListener("keydown", event => {
+  const target = event.target;
+  if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" ||
+      target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.code === "Space"){
+    event.preventDefault();
+    $("pPlay").click();
+  } else if (event.key === "ArrowUp"){
+    event.preventDefault();
+    hotkeyVolumeStep(2);
+  } else if (event.key === "ArrowDown"){
+    event.preventDefault();
+    hotkeyVolumeStep(-2);
+  } else if (event.key === "ArrowLeft"){
+    event.preventDefault();
+    radioMove(-1);
+  } else if (event.key === "ArrowRight"){
+    event.preventDefault();
+    radioMove(1);
+  }
+});
 
 document.querySelectorAll("button[data-fs]").forEach(b => {
   b.onclick = () => {
