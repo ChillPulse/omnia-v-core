@@ -10,6 +10,9 @@
 #include "esp_partition.h"
 #include "esp_spiffs.h"
 
+#include "omnia_station_id.h" /* FNV-1a 64: ключ LUFS-sidecar по URL станции */
+#include "omnia_lufs.h"       /* OMNIA_LUFS_TRIM_*: рамки trim-записей */
+
 #ifndef OMNIA_RADIO_STORAGE_PATH
 #define OMNIA_RADIO_STORAGE_PATH "/spiffs"
 #endif
@@ -17,15 +20,29 @@
 #define RADIO_FAVORITES_SLOT1 OMNIA_RADIO_STORAGE_PATH "/radio-favorites-1.bin"
 #define RADIO_FAVORITES_HEADER_SIZE 20U
 #define RADIO_FAVORITES_VERSION 2U
+/* LUFS-sidecar: та же двухслотовая схема, но компактные записи
+ * [station_id: u64][trim: i8] только для станций с ненулевой поправкой —
+ * ≤18 КиБ на 2048 станций, поэтому запись переживает стриминг. */
+#define RADIO_LUFS_SLOT0 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-0.bin"
+#define RADIO_LUFS_SLOT1 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-1.bin"
+#define RADIO_LUFS_HEADER_SIZE 20U
+#define RADIO_LUFS_VERSION 1U
+#define RADIO_LUFS_ENTRY_SIZE 9U
 
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
+static const uint8_t s_lufs_magic[8] = {'O', 'M', 'N', 'I', 'A', 'L', 'U', '1'};
 EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;
 #define RADIO_PARTITION_PROBE_BYTES 1024U
 static bool s_storage_ready;
 static bool s_loaded;
 static uint32_t s_generation;
 static unsigned s_active_slot = 1U;
+/* Состояние LUFS-sidecar — тоже в Octal PSRAM: нулевой рост внутреннего SRAM. */
+EXT_RAM_BSS_ATTR static uint32_t s_lufs_generation;
+EXT_RAM_BSS_ATTR static unsigned s_lufs_active_slot = 1U;
+
+static bool generation_is_newer(uint32_t lhs, uint32_t rhs);
 
 static uint16_t get_le16(const uint8_t *p)
 {
@@ -82,6 +99,179 @@ static uint32_t favorites_checksum(const omnia_radio_favorites_t *favorites, uin
 static bool read_exact(FILE *file, void *dst, size_t len)
 {
     return file && dst && fread(dst, 1U, len, file) == len;
+}
+
+/* ---------------- LUFS-sidecar (station_id + trim, двух слота) ------------- */
+
+static uint64_t get_le64(const uint8_t *p)
+{
+    uint64_t value = 0U;
+    for (int i = 7; i >= 0; --i) value = (value << 8U) | p[i];
+    return value;
+}
+
+static void put_le64(uint8_t *p, uint64_t value)
+{
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(value >> (i * 8));
+}
+
+/* Штамп поколения слота: header-only, для выбора победителя двух слотов. */
+static bool lufs_peek(const char *path, uint32_t *generation)
+{
+    if (!path || !generation) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    uint8_t header[RADIO_LUFS_HEADER_SIZE];
+    const bool ok = read_exact(file, header, sizeof(header)) &&
+                    memcmp(header, s_lufs_magic, sizeof(s_lufs_magic)) == 0 &&
+                    get_le16(&header[8]) == RADIO_LUFS_VERSION;
+    if (ok) *generation = get_le32(&header[12]);
+    (void)fclose(file);
+    return ok;
+}
+
+/* Применение записей sidecar к RAM-списку: только станции, которые ещё
+ * есть в плейлисте (чужие/удалённые id просто отбрасываются). Контрольная
+ * сумма копится по тем же байтам, что и при записи. */
+static bool lufs_apply_file(const char *path)
+{
+    if (!path) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    bool valid = false;
+    uint8_t header[RADIO_LUFS_HEADER_SIZE];
+    if (!read_exact(file, header, sizeof(header)) ||
+        memcmp(header, s_lufs_magic, sizeof(s_lufs_magic)) != 0 ||
+        get_le16(&header[8]) != RADIO_LUFS_VERSION) goto done;
+    const uint16_t count = get_le16(&header[10]);
+    const uint32_t expected = get_le32(&header[16]);
+    if (count > OMNIA_RADIO_FAVORITES_MAX) goto done;
+    uint32_t hash = 2166136261U;
+    hash = hash_byte(hash, (uint8_t)count);
+    hash = hash_byte(hash, (uint8_t)(count >> 8U));
+    for (uint16_t i = 0U; i < count; ++i) {
+        uint8_t entry[RADIO_LUFS_ENTRY_SIZE];
+        if (!read_exact(file, entry, sizeof(entry))) goto done;
+        for (size_t k = 0U; k < RADIO_LUFS_ENTRY_SIZE; ++k)
+            hash = hash_byte(hash, entry[k]);
+        const int8_t trim = (int8_t)entry[8];
+        if (trim < OMNIA_LUFS_TRIM_MIN_HALF || trim > OMNIA_LUFS_TRIM_MAX_HALF)
+            goto done;
+        const uint64_t id = get_le64(entry);
+        for (size_t j = 0U; j < s_favorites.count; ++j) {
+            if (omnia_station_id_hash(s_favorites.items[j].url) == id) {
+                s_favorites.items[j].lufs_trim_half_db = trim;
+                break;
+            }
+        }
+    }
+    if (fgetc(file) != EOF || ferror(file) || hash != expected) goto done;
+    valid = true;
+done:
+    (void)fclose(file);
+    return valid;
+}
+
+/* Запись sidecar из RAM-копии: только ненулевые trim текущего списка.
+ * Порядок записей = порядок списка (и для checksum, и для файла). */
+static esp_err_t lufs_save(void)
+{
+    uint16_t count = 0U;
+    for (size_t i = 0U; i < s_favorites.count; ++i)
+        if (s_favorites.items[i].lufs_trim_half_db != 0) ++count;
+
+    uint32_t hash = 2166136261U;
+    hash = hash_byte(hash, (uint8_t)count);
+    hash = hash_byte(hash, (uint8_t)(count >> 8U));
+    for (size_t i = 0U; i < s_favorites.count; ++i) {
+        const int8_t trim = s_favorites.items[i].lufs_trim_half_db;
+        if (trim == 0) continue;
+        uint8_t entry[RADIO_LUFS_ENTRY_SIZE];
+        put_le64(entry, omnia_station_id_hash(s_favorites.items[i].url));
+        entry[8] = (uint8_t)trim;
+        for (size_t k = 0U; k < RADIO_LUFS_ENTRY_SIZE; ++k)
+            hash = hash_byte(hash, entry[k]);
+    }
+
+    const unsigned target_slot = (s_lufs_active_slot == 0U) ? 1U : 0U;
+    const char *path = target_slot == 0U ? RADIO_LUFS_SLOT0 : RADIO_LUFS_SLOT1;
+    const uint32_t next_generation = s_lufs_generation + 1U;
+    uint8_t header[RADIO_LUFS_HEADER_SIZE] = {0};
+    memcpy(header, s_lufs_magic, sizeof(s_lufs_magic));
+    put_le16(&header[8], RADIO_LUFS_VERSION);
+    put_le16(&header[10], count);
+    put_le32(&header[12], next_generation);
+    put_le32(&header[16], hash);
+
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        ESP_LOGE(TAG, "cannot open LUFS slot %u", target_slot);
+        return ESP_FAIL;
+    }
+    bool ok = fwrite(header, 1U, sizeof(header), file) == sizeof(header);
+    uint8_t entries[64U * RADIO_LUFS_ENTRY_SIZE];
+    uint16_t written = 0U;
+    while (ok && written < count) {
+        uint16_t filled = 0U;
+        uint16_t seen = 0U;
+        const uint16_t take = (uint16_t)(count - written) > 64U
+            ? 64U : (uint16_t)(count - written);
+        for (size_t i = 0U; i < s_favorites.count && filled < take; ++i) {
+            const int8_t trim = s_favorites.items[i].lufs_trim_half_db;
+            if (trim == 0) continue;
+            if (seen >= written) {
+                put_le64(&entries[(size_t)filled * RADIO_LUFS_ENTRY_SIZE],
+                         omnia_station_id_hash(s_favorites.items[i].url));
+                entries[(size_t)filled * RADIO_LUFS_ENTRY_SIZE + 8U] = (uint8_t)trim;
+                ++filled;
+            }
+            ++seen;
+        }
+        ok = filled > 0U &&
+             fwrite(entries, RADIO_LUFS_ENTRY_SIZE, filled, file) == filled;
+        written = (uint16_t)(written + filled);
+    }
+    if (fflush(file) != 0) ok = false;
+    if (fclose(file) != 0) ok = false;
+    if (!ok) {
+        (void)remove(path);
+        ESP_LOGE(TAG, "failed to write LUFS slot %u", target_slot);
+        return ESP_FAIL;
+    }
+    s_lufs_generation = next_generation;
+    s_lufs_active_slot = target_slot;
+    return ESP_OK;
+}
+
+/* Победитель двух слотов применяется к RAM-списку (после загрузки списка). */
+static void lufs_load(void)
+{
+    uint32_t generation0 = 0U;
+    uint32_t generation1 = 0U;
+    const bool valid0 = lufs_peek(RADIO_LUFS_SLOT0, &generation0);
+    const bool valid1 = lufs_peek(RADIO_LUFS_SLOT1, &generation1);
+    const char *winner = NULL;
+    if (valid0 && valid1) {
+        if (generation_is_newer(generation1, generation0)) {
+            winner = RADIO_LUFS_SLOT1;
+            s_lufs_generation = generation1;
+            s_lufs_active_slot = 1U;
+        } else {
+            winner = RADIO_LUFS_SLOT0;
+            s_lufs_generation = generation0;
+            s_lufs_active_slot = 0U;
+        }
+    } else if (valid0) {
+        winner = RADIO_LUFS_SLOT0;
+        s_lufs_generation = generation0;
+        s_lufs_active_slot = 0U;
+    } else if (valid1) {
+        winner = RADIO_LUFS_SLOT1;
+        s_lufs_generation = generation1;
+        s_lufs_active_slot = 1U;
+    }
+    if (winner && !lufs_apply_file(winner))
+        ESP_LOGW(TAG, "LUFS sidecar failed to apply; trims stay as loaded");
 }
 
 static bool load_slot(const char *path, omnia_radio_favorites_t *out,
@@ -230,6 +420,9 @@ esp_err_t omnia_radio_favorites_store_init(void)
         s_active_slot = 1U;
         ESP_LOGI(TAG, "no valid favorites file; starting with an empty list");
     }
+    /* LUFS-trim переживает перезагрузку в sidecar-файле (после списка:
+     * применяется только к станциям, которые в нём есть). */
+    lufs_load();
     s_loaded = true;
     ESP_LOGI(TAG, "loaded %u radio favorites (slot %u, generation %lu)",
              (unsigned)s_favorites.count, s_active_slot,
@@ -287,10 +480,29 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         return ESP_FAIL;
     }
 
-    s_favorites = *favorites;
+    if (favorites != &s_favorites) s_favorites = *favorites;
     s_generation = next_generation;
     s_active_slot = target_slot;
+    /* Список мог прийти с нулевыми trim (replace-импорт) — заново накладываем
+     * sidecar: калибровка станций не теряется при реордерах/импортах. */
+    lufs_load();
     ESP_LOGI(TAG, "saved %u radio favorites (generation %lu)",
              (unsigned)s_favorites.count, (unsigned long)s_generation);
     return ESP_OK;
+}
+
+esp_err_t omnia_radio_favorites_store_set_trim(const char *url, int8_t half_db)
+{
+    if (!s_storage_ready || !s_loaded || !url || !url[0]) return ESP_ERR_INVALID_STATE;
+    if (half_db < OMNIA_LUFS_TRIM_MIN_HALF || half_db > OMNIA_LUFS_TRIM_MAX_HALF)
+        return ESP_ERR_INVALID_ARG;
+    for (size_t i = 0U; i < s_favorites.count; ++i) {
+        if (strcmp(s_favorites.items[i].url, url) != 0) continue;
+        if (s_favorites.items[i].lufs_trim_half_db == half_db) return ESP_OK;
+        s_favorites.items[i].lufs_trim_half_db = half_db;
+        /* Компактная запись (≤18 КиБ): переживает стриминг, в отличие от
+         * полного перезаписа списка на 2048 станций. */
+        return lufs_save();
+    }
+    return ESP_ERR_NOT_FOUND;
 }

@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "omnia_lufs.h" /* OMNIA_LUFS_TRIM_*: рамки trim-поля станции */
+
 typedef struct {
     const char *cursor;
     const char *end;
@@ -332,6 +334,7 @@ bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,
     if (favorites->count >= OMNIA_RADIO_FAVORITES_MAX) return false;
     omnia_radio_favorite_t *item = &favorites->items[favorites->count++];
     item->starred = false;
+    item->lufs_trim_half_db = 0; /* новая станция — не откалибрована */
     omnia_radio_copy_text(item->name, sizeof(item->name), normalized_name);
     omnia_radio_copy_text(item->url, sizeof(item->url), url);
     return true;
@@ -361,6 +364,28 @@ static bool parse_bool(json_cursor_t *json, bool *value)
         *value = false; json->cursor += 5; return true;
     }
     return false;
+}
+
+/* Целое JSON-число (для lufs-trim: -24..+24). Без дробной части. */
+static bool parse_json_int(json_cursor_t *json, int *value)
+{
+    skip_space(json);
+    if (json->cursor >= json->end) return false;
+    bool negative = false;
+    if (*json->cursor == '-') {
+        negative = true;
+        ++json->cursor;
+    }
+    if (json->cursor >= json->end || *json->cursor < '0' || *json->cursor > '9')
+        return false;
+    long result = 0;
+    while (json->cursor < json->end && *json->cursor >= '0' && *json->cursor <= '9') {
+        result = result * 10 + (*json->cursor - '0');
+        if (result > 1000000L) return false; /* защита от мусора */
+        ++json->cursor;
+    }
+    *value = (int)(negative ? -result : result);
+    return true;
 }
 
 bool omnia_radio_favorites_remove(omnia_radio_favorites_t *favorites,
@@ -394,6 +419,50 @@ bool omnia_radio_favorites_rename(omnia_radio_favorites_t *favorites,
         }
     }
     return false;
+}
+
+bool omnia_radio_favorites_move(omnia_radio_favorites_t *favorites,
+                                const char *url, const char *before)
+{
+    if (!favorites || !url || !url[0] || favorites->count > OMNIA_RADIO_FAVORITES_MAX)
+        return false;
+    if (!before) before = "";
+    size_t from = favorites->count;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) == 0) { from = i; break; }
+    }
+    if (from == favorites->count) return false; /* станции нет */
+    if (before[0] == '\0') {
+        /* В конец: вырезаем и дописываем. */
+        omnia_radio_favorite_t moved = favorites->items[from];
+        (void)memmove(&favorites->items[from], &favorites->items[from + 1U],
+                      (favorites->count - from - 1U) * sizeof(moved));
+        --favorites->count;
+        favorites->items[favorites->count++] = moved;
+        return true;
+    }
+    size_t to = favorites->count;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, before) == 0) { to = i; break; }
+    }
+    if (to == favorites->count) return false; /* опорной станции нет */
+    if (to == from) return true;              /* уже на месте */
+    omnia_radio_favorite_t moved = favorites->items[from];
+    (void)memmove(&favorites->items[from], &favorites->items[from + 1U],
+                  (favorites->count - from - 1U) * sizeof(moved));
+    --favorites->count;
+    /* После удаления индекс before пересчитываем поиском — без арифметики. */
+    size_t insert = favorites->count;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, before) == 0) { insert = i; break; }
+    }
+    /* before был найден до удаления и != url — поиск обязан пройти; на
+     * всякий случай список не теряет станцию (добавляем в конец). */
+    (void)memmove(&favorites->items[insert + 1U], &favorites->items[insert],
+                  (favorites->count - insert) * sizeof(moved));
+    favorites->items[insert] = moved;
+    ++favorites->count;
+    return true;
 }
 
 bool omnia_radio_favorites_validate(const omnia_radio_favorites_t *favorites)
@@ -531,6 +600,8 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     bool url_seen = false;
     bool items_seen = false;
     bool star_seen = false;
+    bool before_seen = false;
+    bool trim_seen = false;
     skip_space(&json);
     if (json.cursor < json.end && *json.cursor == '}') return false;
     for (;;) {
@@ -548,6 +619,13 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
             if (url_seen || !parse_json_string(&json, request->url,
                                                sizeof(request->url))) return false;
             url_seen = true;
+        } else if (strcmp(key, "before") == 0) {
+            if (before_seen || !parse_json_string(&json, request->before,
+                                                  sizeof(request->before))) return false;
+            before_seen = true;
+        } else if (strcmp(key, "trim") == 0) {
+            if (trim_seen || !parse_json_int(&json, &request->trim_half_db)) return false;
+            trim_seen = true;
         } else if (strcmp(key, "starred") == 0) {
             if (star_seen || !parse_bool(&json, &request->starred)) return false;
             star_seen = true;
@@ -570,7 +648,10 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     if (json.cursor != json.end || !action_seen) return false;
     request->has_items = items_seen;
     if (strcmp(request->action, "star") == 0) {
-        return star_seen && !items_seen && !name_seen && url_seen &&
+        /* Чужие ключи (trim/before) молча игнорировать нельзя — иначе
+         * опечатка в теле выглядит как успех. */
+        return star_seen && !items_seen && !name_seen && !before_seen &&
+               !trim_seen && url_seen &&
                omnia_radio_url_is_http((const uint8_t *)request->url, strlen(request->url));
     }
     if (star_seen) return false;
@@ -590,6 +671,25 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     if (strcmp(request->action, "remove") == 0) {
         return !items_seen && url_seen && omnia_radio_url_is_http((const uint8_t *)request->url,
                                                                    strlen(request->url));
+    }
+    if (strcmp(request->action, "move") == 0) {
+        /* Drag-and-drop: {action:"move", url, before} — before пуст/отсутствует
+         * означает «в конец». Оба URL — валидные http(s). */
+        if (items_seen || name_seen || star_seen || !url_seen ||
+            !omnia_radio_url_is_http((const uint8_t *)request->url,
+                                     strlen(request->url))) return false;
+        if (!before_seen) return true; /* request->before уже "" (memset) */
+        return request->before[0] == '\0' ||
+               omnia_radio_url_is_http((const uint8_t *)request->before,
+                                       strlen(request->before));
+    }
+    if (strcmp(request->action, "lufs") == 0) {
+        /* LUFS-trim: {action:"lufs", url, trim} — trim в половинах дБ. */
+        return !items_seen && !name_seen && !star_seen && trim_seen && url_seen &&
+               request->trim_half_db >= OMNIA_LUFS_TRIM_MIN_HALF &&
+               request->trim_half_db <= OMNIA_LUFS_TRIM_MAX_HALF &&
+               omnia_radio_url_is_http((const uint8_t *)request->url,
+                                       strlen(request->url));
     }
     if (strcmp(request->action, "clear") == 0) return !items_seen && !name_seen && !url_seen;
     if (strcmp(request->action, "replace") == 0) return items_seen && !name_seen && !url_seen;

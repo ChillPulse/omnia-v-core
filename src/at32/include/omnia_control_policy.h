@@ -43,7 +43,7 @@ static inline bool omnia_policy_volume(const omnia_cmd_volume_t *v)
 {
     return v && omnia_policy_finite(v->volume_db) && omnia_policy_finite(v->replaygain_db) &&
            omnia_policy_finite(v->balance) && v->volume_db >= -96.0f && v->volume_db <= 0.0f &&
-           v->replaygain_db >= -18.0f && v->replaygain_db <= 6.0f &&
+           v->replaygain_db >= -18.0f && v->replaygain_db <= 12.0f &&
            v->balance >= -1.0f && v->balance <= 1.0f;
 }
 static inline bool omnia_policy_word_bits(uint8_t bits)

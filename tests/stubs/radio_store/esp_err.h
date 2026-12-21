@@ -5,5 +5,7 @@ typedef int esp_err_t;
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_ARG -2
 #define ESP_ERR_INVALID_STATE -3
+/* Как в esp_err.h IDF: «не найдено» — положительный код. */
+#define ESP_ERR_NOT_FOUND 0x105
 static inline const char *esp_err_to_name(esp_err_t err) { (void)err; return "stub"; }
 #endif

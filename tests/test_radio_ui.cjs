@@ -23,6 +23,8 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = value; }
   append(...children) { for (const child of children) { this.children.push(child); child.parent = this; } }
   appendChild(child) { this.append(child); }
+  /* Ручка ⋮⋮ вставляется ПЕРЕД инфо-кнопкой (production: Element.prepend). */
+  prepend(...children) { this.children.unshift(...children); for (const child of children) child.parent = this; }
   addEventListener() {}
   focus() { this.focused = true; }
   querySelector(selector) { return this.children.find(c => c.classList.contains(selector.slice(1))); }
@@ -36,7 +38,7 @@ class Element {
 const nodes = Object.create(null);
 const $ = id => nodes[id] ||= new Element();
 $('radioFormat').value = 'all';
-let items = [], plays = 0, radio = {state:'stopped'};
+let items = [], plays = 0, radio = {state:'stopped'}, lufsEnabled = false;
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
   toast() {}, confirm: () => true, prompt: () => 'Renamed', sendMute() {},
@@ -45,6 +47,16 @@ const context = vm.createContext({
     querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children]
   },
   async api(path, body) {
+    if (path === '/api/radio/lufs') {
+      if (body && typeof body.enabled === 'boolean') lufsEnabled = body.enabled;
+      return {ok:true, enabled:lufsEnabled};
+    }
+    if (path.startsWith('/api/radio/favorites?')) {
+      /* Лёгкий ?url=... — опрос trim одной станции (автоскан LUFS). */
+      const url = decodeURIComponent(path.split('url=')[1] || '');
+      const hit = items.find(s => s.url === url);
+      return {items: hit ? [{...hit}] : []};
+    }
     if (path === '/api/radio/favorites') {
       if (body) {
         if (body.action === 'add' && !items.some(s => s.url === body.url)) items.push({...body, starred:false});
@@ -52,6 +64,15 @@ const context = vm.createContext({
         if (body.action === 'rename') items.find(s => s.url === body.url).name = body.name;
         if (body.action === 'remove') items = items.filter(s => s.url !== body.url);
         if (body.action === 'clear') items = [];
+        if (body.action === 'move') {
+          const from = items.findIndex(s => s.url === body.url);
+          if (from >= 0) {
+            const moved = items.splice(from, 1)[0];
+            const to = body.before ? items.findIndex(s => s.url === body.before) : items.length;
+            items.splice(to < 0 ? items.length : to, 0, moved);
+          }
+        }
+        if (body.action === 'lufs') items.find(s => s.url === body.url).lufs = body.trim;
       }
       return {items: items.map(s => ({...s}))};
     }
@@ -119,20 +140,22 @@ vm.runInContext(`(async () => {
   radioData.state = 'paused'; radioUpdateSelection();
   assert.equal(row.classList.contains('is-playing'), false);
   assert.equal(row.classList.contains('is-selected'), true);
+  /* Строки плейлиста теперь: [0] ручка ⋮⋮, [1] инфо, [2] ★, [3] ✎, [4] ✕. */
   let saved = $('radioFavorites').children[0];
-  await saved.children[1].click();
+  assert.equal(saved.children[0].className, 'pl-grip', 'drag handle is first');
+  await saved.children[2].click();
   assert.equal(getPlays(), 1, 'star must not play');
   assert.equal(radioFavorites[0].starred, true);
   $('radioStarredOnly').checked = true; radioFavoritesRender();
   assert.equal($('radioFavorites').children.length, 1);
-  await $('radioFavorites').children[0].children[2].click();
+  await $('radioFavorites').children[0].children[3].click();
   assert.equal(radioFavorites[0].name, 'Renamed');
   assert.equal(getPlays(), 1, 'rename must not play');
-  await $('radioFavorites').children[0].children[1].click();
+  await $('radioFavorites').children[0].children[2].click();
   assert.equal($('radioFavorites').children.length, 0, 'unstar removes filtered row only');
   assert.equal(radioFavorites.length, 1, 'unstar must keep playlist membership');
   $('radioStarredOnly').checked = false; radioFavoritesRender();
-  await $('radioFavorites').children[0].children[3].click();
+  await $('radioFavorites').children[0].children[4].click();
   assert.equal(radioFavorites.length, 0);
   assert.equal(getPlays(), 1, 'remove must not play');
   assert.equal($('radioNowAdd').textContent, '+');
@@ -298,5 +321,59 @@ vm.runInContext(`(async () => {
   await radioRefresh();
   assert.ok(radioLastSelection && radioLastSelection.url,
     'radioRefresh must hydrate radioLastSelection for stopped station relaunch');
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж');
+
+  /* --- Флагманский UX: нумерация, drag-and-drop, LUFS-бейдж, автоскан --- */
+  radioFavoritesRender();
+  let plRow = $('radioFavorites').children[0];
+  assert.equal(plRow.children[0].className, 'pl-grip', 'drag handle ⋮⋮ is first child');
+  /* «Нумерация строк»: моноширинный префикс «1.» перед названием станции. */
+  radioNumbering = true; radioFavoritesRender();
+  plRow = $('radioFavorites').children[0];
+  assert.ok(plRow.children[1].textContent.startsWith('1. '), 'numbering prefix in name');
+  radioNumbering = false; radioFavoritesRender();
+
+  /* Drag-and-drop: pointerdown/pointerup переносят станцию в конец,
+   * локальный порядок меняется сразу, сервер получает move. */
+  await radioFavoriteAdd('First', 'https://first.example/x');
+  await radioFavoriteAdd('Second', 'https://second.example/x');
+  const beforeOrder = radioFavorites.map(s => s.url);
+  const dragStation = radioFavorites[0];
+  const dragRow = $('radioFavorites').children[0];
+  radioDragStart({button:0, preventDefault(){}, stopPropagation(){}, target:null},
+                 dragStation, dragRow);
+  radioDragEnd({preventDefault(){}});
+  assert.notEqual(radioFavorites[0].url, beforeOrder[0], 'drag reordered the playlist');
+  assert.equal(radioFavorites[radioFavorites.length - 1].url, beforeOrder[0],
+    'dragged station moved to the end');
+  await radioFavoritesRefresh(); /* дождаться подтверждения move на сервере */
+
+  /* LUFS-бейдж рядом со слайдером: −3.5 дБ виден, сброс — тоже;
+   * trim=0 (не откалибрована) — бейдж скрыт. */
+  const badgeStation = radioFavorites.find(s => s.url === 'https://first.example/x');
+  badgeStation.lufs = -7;
+  radioData = {state:'playing', station:badgeStation.name, url:badgeStation.url,
+    requested_url:badgeStation.url};
+  radioUpdateSelection();
+  assert.equal($('lufsBadge').classList.contains('hide'), false, 'LUFS badge visible');
+  assert.ok($('lufsBadge').textContent.includes('-3.5'), 'badge shows -3.5 дБ');
+  assert.equal($('lufsReset').classList.contains('hide'), false, 'reset button visible');
+  badgeStation.lufs = 0;
+  radioUpdateSelection();
+  assert.equal($('lufsBadge').classList.contains('hide'), true,
+    'badge hidden for uncalibrated station');
+
+  /* Автоскан LUFS: авто-включает тумблер сервера, считает только
+   * некалиброванные, прогресс «Сканирование: 0 / 1...», кнопка-стоп. */
+  for (const s of radioFavorites) s.lufs = 5;
+  radioFavorites[0].lufs = 0;
+  $('radioLufsSw').checked = false;
+  await radioLufsScanStart();
+  assert.equal($('radioLufsSw').checked, true, 'scan auto-enables LUFS toggle');
+  assert.ok($('radioLufsScan').textContent.includes('Сканирование: 0 / 1'),
+    'progress counts uncalibrated stations only');
+  $('radioLufsScan').onclick();
+  assert.equal($('radioLufsScan').textContent, 'Автоскан LUFS', 'stop restores button');
+  assert.equal(radioLufsScanState, null, 'scan state cleared on stop');
+
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

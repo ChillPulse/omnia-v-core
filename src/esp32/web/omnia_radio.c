@@ -29,6 +29,9 @@
 #include "omnia_resample.h"          /* Stage-2: выход44,1/48 из любой Fs */
 #include "omnia_start_watchdog.h"    /* Stage-2: кап10 с / окно 6 с */
 #include "omnia_diag.h"              /* телеметрия [DIAG]/[DIAG-EVT] в UART */
+#include "omnia_lufs.h"              /* LUFS-автоуровень: K-weighting + trim */
+#include "omnia_web.h"               /* omnia_web_volume_db(): пользовательский ползунок */
+#include "omnia_radio_favorites_store.h" /* trim станции живёт в плейлисте */
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 _Static_assert(CONFIG_FREERTOS_HZ == 1000,
@@ -97,6 +100,9 @@ static const char *TAG = "omnia_radio";
  * подаче питания, если в настройках включён «Автозапуск при включении». */
 #define RADIO_NVS_LAST_URL             "last_url"
 #define RADIO_NVS_LAST_NAME            "last_name"
+/* LUFS-автоуровень: переключатель «Авто-уровень громкости (LUFS)» (выключен
+ * по умолчанию; читается в omnia_radio_init — декодер к Flash/NVS не ходит). */
+#define RADIO_NVS_LUFS_EN              "lufs_en"
 #define RADIO_PCM_SAMPLES_PER_FRAME    1152U
 /* Аудит §3.6 (P1): отсутствие входных данных дольше 8 с подряд при живом
  * сокете — реальный обрыв сессии. Короткий таймаут esp_http_client_read()
@@ -246,6 +252,18 @@ static omnia_start_wd_t s_start_wd;
 static bool    s_radio_locked;
 static int64_t s_radio_locked_us;
 static int64_t s_net_phase_t0_us;
+/* LUFS-автоуровень текущей сессии. Всё новое состояние — в Octal PSRAM
+ * (EXT_RAM_BSS_ATTR): внутренний SRAM на флагманский UX не тратим.
+ * s_lufs_en — RAM-копия NVS radio_cfg/lufs_en (подгружается в init,
+ * декодер и httpd к Flash за значением не обращаются). */
+EXT_RAM_BSS_ATTR static omnia_lufs_meter_t s_lufs_meter;
+EXT_RAM_BSS_ATTR static char s_lufs_url[OMNIA_RADIO_URL_CAP];
+EXT_RAM_BSS_ATTR static bool    s_lufs_en;
+EXT_RAM_BSS_ATTR static bool    s_lufs_session;   /* станция из плейлиста играет */
+EXT_RAM_BSS_ATTR static bool    s_lufs_measuring; /* сбор трёх окон по 1.5 с */
+EXT_RAM_BSS_ATTR static uint8_t s_lufs_windows;   /* валидных окон (0..3) */
+EXT_RAM_BSS_ATTR static float   s_lufs_values[3];
+EXT_RAM_BSS_ATTR static int8_t  s_lufs_trim;      /* trim станции (половины дБ) */
 /* Выход плагинов и выход ресамплера — статика в PSRAM (см. sdkconfig:
  * CONFIG_SPIRAM_USE_MALLOC выделяет BSS в PSRAM при нехватке внутренней). */
 EXT_RAM_BSS_ATTR static int32_t s_plugin_out[RADIO_PLUGIN_MAX_FRAMES * 2U];
@@ -443,6 +461,173 @@ static bool has_suffix_ci(const char *text, const char *suffix)
     return true;
 }
 
+/* ===================== LUFS-автоуровень станции ========================== *
+ * Замер K-weighted RMS (BS.1770) идёт в декодере на PCM ДО ресампера:
+ * 3 окна по 1.5 с → медиана → trim в половинах дБ → sidecar-файл плейлиста.
+ * Итог на AT32: volume_db = ползунок пользователя, replaygain_db =
+ * clamp(user+trim, -96, 0) (см. omnia_lufs_replaygain_db). NVS-флаг
+ * radio_cfg/lufs_en подгружается в omnia_radio_init (Flash только там). */
+
+static int8_t lufs_trim_lookup(const char *url, bool *found)
+{
+    if (found) *found = false;
+    const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
+    if (!favorites || !url || !url[0]) return 0;
+    for (size_t i = 0U; i < favorites->count; ++i) {
+        if (strcmp(favorites->items[i].url, url) == 0) {
+            if (found) *found = true;
+            return favorites->items[i].lufs_trim_half_db;
+        }
+    }
+    return 0;
+}
+
+void omnia_radio_lufs_apply(void)
+{
+    const float user_db = omnia_web_volume_db();
+    const float rg = omnia_lufs_replaygain_db(
+        user_db, s_lufs_session ? s_lufs_trim : 0);
+    (void)omnia_at32_set_volume(user_db, rg, 0.0f, 40U);
+}
+
+int8_t omnia_radio_lufs_trim_half_db(void)
+{
+    return s_lufs_session ? s_lufs_trim : 0;
+}
+
+void omnia_radio_lufs_refresh(void)
+{
+    /* Сброс trim из веба: перечитываем значение текущей станции и шлём
+     * SET_VOLUME заново. Повторный замер не стартуем здесь (общий мерж
+     * состояния с декодером) — после сброса станция измерится при СЛЕДУЮЩЕМ
+     * запуске (trim снова 0). */
+    if (s_lufs_session && s_lufs_url[0]) {
+        bool found = false;
+        const int8_t trim = lufs_trim_lookup(s_lufs_url, &found);
+        if (!found) {
+            /* Станцию удалили из плейлиста во время эфира — поправка гаснет. */
+            s_lufs_session = false;
+            s_lufs_measuring = false;
+            s_lufs_trim = 0;
+            s_lufs_url[0] = '\0';
+            omnia_radio_lufs_apply();
+            return;
+        }
+        s_lufs_trim = trim;
+        if (trim != 0) s_lufs_measuring = false;
+    }
+    omnia_radio_lufs_apply();
+}
+
+/* Конец сессии (стоп/обрыв): trim гаснет, чтобы поправка прошлой станции
+ * не влияла на другие источники (USB/тон/локальный файл). */
+static void lufs_deactivate(void)
+{
+    const bool was_active = s_lufs_session;
+    s_lufs_session = false;
+    s_lufs_measuring = false;
+    s_lufs_windows = 0;
+    s_lufs_trim = 0;
+    s_lufs_url[0] = '\0';
+    if (was_active) omnia_radio_lufs_apply(); /* volume=ползунок, rg=0 */
+}
+
+static void lufs_load_enabled(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(RADIO_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t on = 0U;
+    if (nvs_get_u8(h, RADIO_NVS_LUFS_EN, &on) == ESP_OK) s_lufs_en = on != 0U;
+    nvs_close(h);
+}
+
+bool omnia_radio_lufs_enabled(void)
+{
+    return s_lufs_en;
+}
+
+void omnia_radio_lufs_set_enabled(bool on)
+{
+    s_lufs_en = on;
+    nvs_handle_t h; /* вызывается из httpd-задачи — Flash разрешён */
+    if (nvs_open(RADIO_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, RADIO_NVS_LUFS_EN, on ? 1U : 0U) == ESP_OK)
+        (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Три окна → медиана → trim; вызывается из декодера. */
+static void lufs_finish_calibration(void)
+{
+    const float median = omnia_lufs_median3(s_lufs_values[0],
+                                            s_lufs_values[1],
+                                            s_lufs_values[2]);
+    const int8_t trim = omnia_lufs_trim_half_db(OMNIA_LUFS_TARGET_DB, median);
+    s_lufs_measuring = false;
+    s_lufs_windows = 0;
+    s_lufs_trim = trim;
+    /* Сохранение — компактный sidecar (≤18 КиБ): переживает стриминг,
+     * в отличие от полного перезаписа плейлиста на 2048 станций. */
+    const esp_err_t err = omnia_radio_favorites_store_set_trim(s_lufs_url, trim);
+    const int tenths = (int)trim * 5;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "LUFS: trim не сохранён (%s), значение осталось в RAM",
+                 esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "LUFS: медиана %.1f LUFS -> trim %d.%d дБ",
+             (double)median, tenths / 10,
+             (tenths < 0 ? -(tenths % 10) : tenths % 10));
+    omnia_diag_event("LUFS: автоуровень станции %d.%d дБ",
+                     tenths / 10, (tenths < 0 ? -(tenths % 10) : tenths % 10));
+    omnia_radio_lufs_apply();
+}
+
+/* Подача PCM в замер (стерео int32 до ресампера). Окно тишины обнуляет
+ * серию — мёртвый поток не должен выставлять +12 дБ. */
+static void lufs_meter_step(const int32_t *pcm, size_t frames, uint32_t hz)
+{
+    if (s_lufs_meter.fs != (float)hz) {
+        omnia_lufs_meter_reset(&s_lufs_meter, (float)hz);
+        s_lufs_windows = 0;
+    }
+    size_t off = 0U;
+    while (s_lufs_measuring && off < frames) {
+        const uint32_t before = s_lufs_meter.fed_frames;
+        omnia_lufs_meter_feed(&s_lufs_meter, pcm + off * 2U, frames - off, 2U);
+        const uint32_t after = s_lufs_meter.fed_frames;
+        off += (after > before) ? (size_t)(after - before) : (frames - off);
+        if (!omnia_lufs_meter_window_done(&s_lufs_meter)) break;
+        const float lufs = omnia_lufs_meter_lufs(&s_lufs_meter);
+        omnia_lufs_meter_restart_window(&s_lufs_meter);
+        if (!(lufs > OMNIA_LUFS_SILENCE_FLOOR)) {
+            s_lufs_windows = 0; /* тишина — серия заново */
+            continue;
+        }
+        s_lufs_values[s_lufs_windows++] = lufs;
+        if (s_lufs_windows >= 3U) lufs_finish_calibration();
+    }
+}
+
+/* Первый PCM сессии: станция, trim, замер (если авто-уровень включён) и
+ * ОБЯЗАТЕЛЬНОЕ применение громкости — чистит поправку прошлой станции. */
+static void lufs_session_start(uint32_t native_hz)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    copy_text(s_lufs_url, sizeof(s_lufs_url), s_state.requested_url);
+    portEXIT_CRITICAL(&s_state_mux);
+    bool found = false;
+    s_lufs_trim = lufs_trim_lookup(s_lufs_url, &found);
+    s_lufs_session = found;
+    s_lufs_measuring = false;
+    s_lufs_windows = 0;
+    if (s_lufs_en && found && s_lufs_trim == 0) {
+        omnia_lufs_meter_reset(&s_lufs_meter, (float)native_hz);
+        s_lufs_measuring = true;
+        ESP_LOGI(TAG, "LUFS: старт авто-калибровки станции (3 окна по 1.5 с)");
+    }
+    omnia_radio_lufs_apply();
+}
+
 static void set_state(omnia_radio_state_t state, const char *error)
 {
     portENTER_CRITICAL(&s_state_mux);
@@ -481,7 +666,8 @@ static void fail_stream(uint32_t generation, const char *message)
      * the HTTP client on its own. No cross-thread client calls: they raced
      * esp_http_client_cleanup() and double-freed the TLS state (tlsf_free:
      * block already marked as free). */
-    (void)record_stream_error(generation, message);
+    if (record_stream_error(generation, message))
+        lufs_deactivate(); /* обрыв эфира: trim гаснет, rg=0 для прочих источников */
 }
 
 /* Человеческое имя станции: непустое и не служебный идентификатор. UUID
@@ -762,9 +948,14 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
                      station[0] ? station : "Internet Radio",
                      content_type[0] ? content_type : "unknown",
                      (unsigned long)native_hz, (unsigned long)hz);
+            /* LUFS: станция сессии, её trim на тракт и, при включённом
+             * авто-уровне, старт замера (3 окна по 1.5 с). */
+            lufs_session_start(native_hz);
         }
     }
     if (s_paused || !stream_active(generation)) return;
+    /* LUFS-замер копит PCM до ресампера (нативная частота потока). */
+    if (s_lufs_measuring) lufs_meter_step(pcm, frames, native_hz);
     /* Этап 2.1: снятие стартового капа переехало в radio_decoder_task —
      * здесь (первый PCM-кадр) звук ещё НЕ пошёл: adaptive prebuffer-гейт
      * не пропустил кольцо в I2S. Ранний снимок капа на первом кадре как раз
@@ -2365,6 +2556,7 @@ static void radio_task(void *arg)
             s_paused = false;
             s_pause_muted = false;
             xSemaphoreGive(s_submit_lock);
+            lufs_deactivate(); /* явный стоп: поправка станции не переживает эфир */
             continue;
         }
 
@@ -2389,6 +2581,10 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
         return ESP_ERR_NO_MEM;
     }
     if (s_queue) return s_pools == pools ? ESP_OK : ESP_ERR_INVALID_STATE;
+
+    /* NVS-флаг авто-уровня — RAM-копия; дальше к Flash за ним не ходим
+     * (декодер/радио-задачи к Flash не обращаются — см. комментарий стеков). */
+    lufs_load_enabled();
 
     QueueHandle_t queue = xQueueCreate(1U, sizeof(radio_cmd_t));
     SemaphoreHandle_t submit_lock = xSemaphoreCreateMutex();

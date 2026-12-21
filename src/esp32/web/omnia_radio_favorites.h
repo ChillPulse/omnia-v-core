@@ -10,20 +10,25 @@
 extern "C" {
 #endif
 
-/* Флагманская ёмкость избранного: 512 станций (storage-раздел 8 МиБ, двухслотовое
- * хранение; лимит выбирается под бюджет PSRAM-буферов, а не «для порядка»).
- * Ограничение скорее защитное: типовой плейлист в сотни станций помещается
- * целиком, одним запросом и одной записью на Flash. */
-#define OMNIA_RADIO_FAVORITES_MAX         512U
-/* Тело запроса импорта: весь плейлист (.json/.m3u) за один запрос.
- * 256 КиБ — сотни станций с запасом на длинные имена/URL. */
-#define OMNIA_RADIO_FAVORITES_JSON_MAX (256U * 1024U)
+/* Флагманская ёмкость избранного: 2048 станций. Массив живёт строго в Octal
+ * PSRAM (EXT_RAM_BSS_ATTR в store/web), во Flash — компактный переменно-длинный
+ * файл + sidecar LUFS-trim; внутренняя SRAM и NVS на рост не тратятся.
+ * Ограничение скорее защитное: типовой плейлист целиком помещается в один
+ * запрос и одну запись на Flash. */
+#define OMNIA_RADIO_FAVORITES_MAX         2048U
+/* Тело запроса импорта: весь плейлист (.json/.m3u/.csv) за один запрос.
+ * 512 КиБ — 2048 станций со средними именами/URL и запасом. */
+#define OMNIA_RADIO_FAVORITES_JSON_MAX (512U * 1024U)
 #define OMNIA_RADIO_FAVORITE_ACTION_CAP      16U
 
 typedef struct {
     char name[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
     bool starred; /* Playlist membership and favorite mark are independent. */
+    /* LUFS-поправка станции: половины дБ, [-24..+24] = [-12.0..+12.0] дБ.
+     * 0 = не откалибрована / нейтрально. 1 байт на станцию (2 КБ на 2048);
+     * переживает перезагрузку в sidecar-файле store (station_id + trim). */
+    int8_t lufs_trim_half_db;
 } omnia_radio_favorite_t;
 
 typedef struct {
@@ -35,6 +40,10 @@ typedef struct {
     char action[OMNIA_RADIO_FAVORITE_ACTION_CAP];
     char name[OMNIA_RADIO_STATION_CAP];
     char url[OMNIA_RADIO_URL_CAP];
+    /* move: станция, перед которой вставить url (пусто — в конец). */
+    char before[OMNIA_RADIO_URL_CAP];
+    /* lufs: поправка в половинах дБ (OMNIA_LUFS_TRIM_*). */
+    int trim_half_db;
     bool starred;
     bool has_items;
 } omnia_radio_favorite_request_t;
@@ -50,13 +59,18 @@ bool omnia_radio_favorites_remove(omnia_radio_favorites_t *favorites,
                                   const char *url);
 bool omnia_radio_favorites_rename(omnia_radio_favorites_t *favorites,
                                   const char *url, const char *name);
+/* Drag-and-drop порядок: переместить url перед before (before[0] == '\0' —
+ * в конец списка). Обе станции должны существовать; иначе false. */
+bool omnia_radio_favorites_move(omnia_radio_favorites_t *favorites,
+                                const char *url, const char *before);
 /* Copy a complete list after validating every entry and the capacity limit. */
 bool omnia_radio_favorites_replace(omnia_radio_favorites_t *dst,
                                    const omnia_radio_favorites_t *src);
 /* Validate every entry and reject duplicate URLs; no copy, no normalization. */
 bool omnia_radio_favorites_validate(const omnia_radio_favorites_t *favorites);
 
-/* Parse a bounded POST body. Actions: add, remove, rename, clear, replace.
+/* Parse a bounded POST body. Actions: add, remove, rename, clear, replace,
+ * star, move (drag-and-drop порядок), lufs (LUFS-trim станции).
  * replace expects {"items":[{"name":"…","url":"https://…"},…]} and writes
  * the replacement list to `items`; the caller persists it only after success.
  * JSON escapes (including UTF-16 surrogate pairs) are decoded without heap use. */
