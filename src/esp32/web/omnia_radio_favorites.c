@@ -308,12 +308,16 @@ static bool valid_name(const char *name, char *normalized, size_t cap)
 }
 
 static bool valid_entry(const char *name, const char *url,
-                       char *normalized_name, size_t name_cap)
+                        char *normalized_name, size_t name_cap)
 {
     if (!valid_name(name, normalized_name, name_cap) || !url) return false;
+    /* Потолок — компактная запись хранилища (FAV_URL_CAP): URL, который не
+     * влезает в элемент списка, отклоняется целиком, без тихого усечения —
+     * усечённый URL не проигрывался бы. Старые слоты Flash с длинными URL
+     * при загрузке усекает store (см. load_slot). */
     size_t url_len = 0U;
-    while (url_len < OMNIA_RADIO_URL_CAP && url[url_len] != '\0') ++url_len;
-    return url_len > 0U && url_len < OMNIA_RADIO_URL_CAP &&
+    while (url_len < OMNIA_RADIO_FAV_URL_CAP && url[url_len] != '\0') ++url_len;
+    return url_len > 0U && url_len < OMNIA_RADIO_FAV_URL_CAP &&
            omnia_radio_url_is_http((const uint8_t *)url, url_len);
 }
 

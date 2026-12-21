@@ -9,6 +9,8 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_spiffs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "omnia_station_id.h" /* FNV-1a 64: ключ LUFS-sidecar по URL станции */
 #include "omnia_lufs.h"       /* OMNIA_LUFS_TRIM_*: рамки trim-записей */
@@ -22,7 +24,7 @@
 #define RADIO_FAVORITES_VERSION 2U
 /* LUFS-sidecar: та же двухслотовая схема, но компактные записи
  * [station_id: u64][trim: i8] только для станций с ненулевой поправкой —
- * ≤18 КиБ на 2048 станций, поэтому запись переживает стриминг. */
+ * ≤9 КиБ на 1024 станции, поэтому запись переживает стриминг. */
 #define RADIO_LUFS_SLOT0 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-0.bin"
 #define RADIO_LUFS_SLOT1 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-1.bin"
 #define RADIO_LUFS_HEADER_SIZE 20U
@@ -38,6 +40,12 @@ static bool s_storage_ready;
 static bool s_loaded;
 static uint32_t s_generation;
 static unsigned s_active_slot = 1U;
+/* Рекурсивный мьютекс единой RAM-копии: httpd-задача правит структуру
+ * (upsert/remove/move/replace/импорт), декодер ходит по списку и пишет
+ * trim-байт (store_set_trim). Рекурсивный — обработчики веба берут лок на
+ * весь разбор/правку, а store_save/store_set_trim вкладываются внутрь. */
+static SemaphoreHandle_t s_lock;
+static StaticSemaphore_t s_lock_buffer;
 /* Состояние LUFS-sidecar — тоже в Octal PSRAM: нулевой рост внутреннего SRAM. */
 EXT_RAM_BSS_ATTR static uint32_t s_lufs_generation;
 EXT_RAM_BSS_ATTR static unsigned s_lufs_active_slot = 1U;
@@ -72,6 +80,12 @@ static void put_le32(uint8_t *p, uint32_t value)
 static uint32_t hash_byte(uint32_t hash, uint8_t value)
 {
     return (hash ^ value) * 16777619U;
+}
+
+static uint32_t hash_update(uint32_t hash, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0U; i < len; ++i) hash = hash_byte(hash, data[i]);
+    return hash;
 }
 
 static uint32_t favorites_checksum(const omnia_radio_favorites_t *favorites, uint16_t version)
@@ -295,31 +309,54 @@ static bool load_slot(const char *path, omnia_radio_favorites_t *out,
     const uint32_t expected_checksum = get_le32(&header[16]);
     if (count > OMNIA_RADIO_FAVORITES_MAX) goto done;
 
+    /* Контрольная сумма считается по СЫРЫМ байтам файла по мере чтения
+     * (тот же FNV-1a, что favorites_checksum, но без построения строки):
+     * так слоты, записанные при большой записи URL (до 1024 Б), проходят
+     * проверку целостности, хотя в RAM сохранается компактное усечение
+     * до FAV_URL_CAP. Порядок байт совпадает с форматом: star, lengths,
+     * name, url. */
+    uint32_t hash = 2166136261U;
+    hash = hash_byte(hash, (uint8_t)count);
+    hash = hash_byte(hash, (uint8_t)(count >> 8U));
+
     for (uint16_t i = 0U; i < count; ++i) {
         uint8_t star = version == 1U ? 1U : 0U;
         if (version >= 2U && (!read_exact(file, &star, 1U) || star > 1U)) goto done;
+        if (version >= 2U) hash = hash_byte(hash, star);
         uint8_t lengths[4];
         if (!read_exact(file, lengths, sizeof(lengths))) goto done;
+        hash = hash_update(hash, lengths, sizeof(lengths));
         const uint16_t name_len = get_le16(lengths);
         const uint16_t url_len = get_le16(&lengths[2]);
-        if (name_len == 0U || name_len >= OMNIA_RADIO_STATION_CAP ||
+        /* Потолок имени — компактная запись; потолок URL — формат-потолок
+         * старого большого элемента (OMNIA_RADIO_URL_CAP): длиннее в файлах
+         * не бывает, в RAM усекается ниже. */
+        if (name_len == 0U || name_len >= OMNIA_RADIO_FAV_NAME_CAP ||
             url_len == 0U || url_len >= OMNIA_RADIO_URL_CAP) goto done;
 
-        char name[OMNIA_RADIO_STATION_CAP];
+        char name[OMNIA_RADIO_FAV_NAME_CAP];
         char url[OMNIA_RADIO_URL_CAP];
         if (!read_exact(file, name, name_len) || !read_exact(file, url, url_len) ||
             memchr(name, '\0', name_len) != NULL || memchr(url, '\0', url_len) != NULL) {
             goto done;
         }
+        hash = hash_update(hash, (const uint8_t *)name, name_len);
+        hash = hash_update(hash, (const uint8_t *)url, url_len);
         name[name_len] = '\0';
         url[url_len] = '\0';
+        if (url_len >= OMNIA_RADIO_FAV_URL_CAP) {
+            /* Старый сверхдлинный URL: усечение хвоста сохраняет плейлист
+             * целиком (сам URL без хвоста не проигрывается, но станция и
+             * её ★/trim не теряются). */
+            url[OMNIA_RADIO_FAV_URL_CAP - 1U] = '\0';
+        }
         if (!omnia_radio_favorites_upsert(out, name, url) ||
             out->count != (size_t)i + 1U) goto done;
         out->items[i].starred = star != 0U; /* Preserve the old favorites on migration. */
     }
 
-    if (fgetc(file) != EOF || ferror(file) ||
-        favorites_checksum(out, version) != expected_checksum) goto done;
+    if (fgetc(file) != EOF || ferror(file) || hash != expected_checksum)
+        goto done;
     *generation = file_generation;
     valid = true;
 
@@ -367,6 +404,7 @@ static bool storage_partition_is_erased(void)
 esp_err_t omnia_radio_favorites_store_init(void)
 {
     if (s_storage_ready && s_loaded) return ESP_OK;
+    if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutexStatic(&s_lock_buffer);
     if (!s_storage_ready) {
         esp_vfs_spiffs_conf_t config = {
             .base_path = "/spiffs",
@@ -399,7 +437,8 @@ esp_err_t omnia_radio_favorites_store_init(void)
     /* Один рабочий буфер и «перечитывание» победителя: сначала читаем slot0,
      * потом slot1 поверх него (поколение slot0 уже сохранено). Если по
      * поколению новее slot0 — перечитываем его ещё раз. Никаких вторых
-     * статических копий списка на 2.2 МиБ PSRAM (2048 × 1122 Б). */
+     * статических копий списка: единственная копия 1024 × 482 Б ≈ 482 КиБ
+     * в Octal PSRAM. */
     bool valid0 = load_slot(RADIO_FAVORITES_SLOT0, &s_favorites, &generation0);
     const bool valid1 = load_slot(RADIO_FAVORITES_SLOT1, &s_favorites, &generation1);
     if (valid1 && (!valid0 || generation_is_newer(generation1, generation0))) {
@@ -433,6 +472,48 @@ esp_err_t omnia_radio_favorites_store_init(void)
 const omnia_radio_favorites_t *omnia_radio_favorites_store_get(void)
 {
     return (s_storage_ready && s_loaded) ? &s_favorites : NULL;
+}
+
+void omnia_radio_favorites_store_lock(void)
+{
+    if (s_lock) (void)xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+}
+
+void omnia_radio_favorites_store_unlock(void)
+{
+    if (s_lock) (void)xSemaphoreGiveRecursive(s_lock);
+}
+
+/* Откат RAM-копии из активного слота после сбоя разбора replace/импорта:
+ * список в RAM писался по мере разбора и мог оказаться частичным, а активный
+ * слот Flash всегда содержит последнюю успешную запись. */
+esp_err_t omnia_radio_favorites_store_reload(void)
+{
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+    omnia_radio_favorites_store_lock();
+    const char *active = s_active_slot == 0U ? RADIO_FAVORITES_SLOT0
+                                             : RADIO_FAVORITES_SLOT1;
+    const char *other = s_active_slot == 0U ? RADIO_FAVORITES_SLOT1
+                                            : RADIO_FAVORITES_SLOT0;
+    uint32_t generation = s_generation;
+    bool ok = load_slot(active, &s_favorites, &generation);
+    unsigned slot = s_active_slot;
+    if (!ok) {
+        ok = load_slot(other, &s_favorites, &generation);
+        slot = s_active_slot == 0U ? 1U : 0U;
+    }
+    if (ok) {
+        s_generation = generation;
+        s_active_slot = slot;
+        lufs_load(); /* trim-поля в RAM затёр load_slot — наложить заново */
+        ESP_LOGW(TAG, "favorites reloaded from slot %u after failed parse "
+                      "(generation %lu)", slot, (unsigned long)s_generation);
+    } else {
+        memset(&s_favorites, 0, sizeof(s_favorites));
+        ESP_LOGE(TAG, "favorites reload failed; RAM copy is empty");
+    }
+    omnia_radio_favorites_store_unlock();
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favorites)
@@ -480,12 +561,19 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         return ESP_FAIL;
     }
 
+    /* Публикация под мьютексом: копия в RAM, поколение/слот и наложение
+     * sidecar (lufs_load читает файлы SPIFFS — конкурирует с lufs_save
+     * декодера) должны атомарно увидеть читатели. Сама flash-запись выше
+     * идёт без лока: структуру она не меняет, а блокировка на секунды
+     * (сотни КиБ) остановила бы декодер. */
+    omnia_radio_favorites_store_lock();
     if (favorites != &s_favorites) s_favorites = *favorites;
     s_generation = next_generation;
     s_active_slot = target_slot;
     /* Список мог прийти с нулевыми trim (replace-импорт) — заново накладываем
      * sidecar: калибровка станций не теряется при реордерах/импортах. */
     lufs_load();
+    omnia_radio_favorites_store_unlock();
     ESP_LOGI(TAG, "saved %u radio favorites (generation %lu)",
              (unsigned)s_favorites.count, (unsigned long)s_generation);
     return ESP_OK;
@@ -496,13 +584,23 @@ esp_err_t omnia_radio_favorites_store_set_trim(const char *url, int8_t half_db)
     if (!s_storage_ready || !s_loaded || !url || !url[0]) return ESP_ERR_INVALID_STATE;
     if (half_db < OMNIA_LUFS_TRIM_MIN_HALF || half_db > OMNIA_LUFS_TRIM_MAX_HALF)
         return ESP_ERR_INVALID_ARG;
+    /* Под мьютексом: итерация по списку и trim-байт не должны наткнуться
+     * на структурную правку (memmove/remove) из httpd-задачи, а запись
+     * sidecar — на lufs_save/lufs_load параллельного сохранения списка. */
+    omnia_radio_favorites_store_lock();
+    esp_err_t result = ESP_ERR_NOT_FOUND;
     for (size_t i = 0U; i < s_favorites.count; ++i) {
         if (strcmp(s_favorites.items[i].url, url) != 0) continue;
-        if (s_favorites.items[i].lufs_trim_half_db == half_db) return ESP_OK;
-        s_favorites.items[i].lufs_trim_half_db = half_db;
-        /* Компактная запись (≤18 КиБ): переживает стриминг, в отличие от
-         * полного перезаписа списка на 2048 станций. */
-        return lufs_save();
+        if (s_favorites.items[i].lufs_trim_half_db == half_db) {
+            result = ESP_OK;
+        } else {
+            s_favorites.items[i].lufs_trim_half_db = half_db;
+            /* Компактная запись (≤9 КиБ): переживает стриминг, в отличие от
+             * полного перезаписа списка на 1024 станции. */
+            result = lufs_save();
+        }
+        break;
     }
-    return ESP_ERR_NOT_FOUND;
+    omnia_radio_favorites_store_unlock();
+    return result;
 }

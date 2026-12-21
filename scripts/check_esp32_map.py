@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Проверка линковки ESP32-S3 по map-файлу и ELF приложения (idf.py build).
 
-Зачем: хотфикс внутренней SRAM после расширения плейлиста 512 → 2048
-станций. Контракт памяти, который держит CI:
+Зачем: хотфикс переполнения Octal PSRAM — статика плейлиста 2048 × 1122 Б
+(две копии + 512 КиБ тело импорта) раздувала .ext_ram.bss до 5.77 МБ, PSRAM
+(8 МиБ) не хватало под динамические аудиоколцы, и аллокатор откатывался во
+внутреннюю SRAM (INTERNAL=0 КБ, wifi:mem fail). Контракт памяти, который
+держит CI:
 
 1) Крупные буферы плейлиста/радио живут строго в Octal PSRAM
-   (.ext_ram.bss), а не во внутреннем .dram0.bss — включая обе копии
-   omnia_radio_favorites_t (s_favorites, s_radio_favorites_work),
-   512-КиБ тело импорта и workspace httpd (проверяется по .symtab ELF —
-   GNU ld map не печатает локальные/статические символы).
-2) Внутренний .dram0.bss не превышает уровень PR #56: измерено на main
+   (.ext_ram.bss), а не во внутреннем .dram0.bss — единственная копия
+   omnia_radio_favorites_t (s_favorites), 128-КиБ тело импорта и workspace
+   httpd (проверяется по .symtab ELF — GNU ld map не печатает
+   локальные/статические символы).
+2) Общий .ext_ram.bss ≤ 2.2 МБ: статика плейлиста сжата до ~0.5 МиБ,
+   ~2.5–3.0 МиБ PSRAM остаётся под будущий USB/SD-плейлист (дерево папок,
+   очередь треков) и динамические буферы.
+3) Внутренний .dram0.bss не превышает уровень PR #56: измерено на main
    после #57 — 8800 Б; бюджет 32 КиБ фиксирует, что резерв
    INTERNAL >= 75 КБ / DMA >= 68 КБ на старте не съеден статикой.
 
@@ -30,17 +36,17 @@ import sys
 # запас на мелкие правки; любая крупная статика (класс «избранного в
 # .bss») бюджет провалит, а ссылка такой величины не пройдёт и линковкой.
 DRAM0_BSS_BUDGET = 32 * 1024
-# Обе копии omnia_radio_favorites_t (2 × ~2.19 МиБ) + 512 КиБ тела импорта
-# дают > 5 МиБ .ext_ram.bss (факт CI: 5771692 Б); 4 МиБ — нижняя граница
-# «крупные буферы действительно в ext_ram» (одна копия + тело ≈ 3.1 МиБ
-# не проходит).
-EXT_RAM_BSS_MIN = 4 * 1024 * 1024
+# Бюджет .ext_ram.bss после хотфикса сжатия плейлиста: статика радио
+# ~0.5 МиБ (1024 × 482 Б) + 128 КиБ тело импорта + ~0.65 МиБ прочих буферов
+# ≈ 1.28 МиБ;2.2 МБ (2_200_000 — «МБ» десятичные, как 5.77 МБ в отчёте
+# стенда) — жёсткий потолок с запасом: превышение = статика снова раздулась
+# и динамическим аудиоколцам USB/SD-плеера PSRAM не хватит.
+EXT_RAM_BSS_MAX = 2_200_000
 
 # Символы, которые ОБЯЗАНЫ жить в .ext_ram.bss (проверка по .symtab ELF).
 REQUIRED_IN_EXT_RAM = (
     "s_favorites",                    # omnia_radio_favorites_store.c
-    "s_radio_favorites_work",         # omnia_web.c: рабочая копия списка
-    "s_radio_favorites_post_body",    # 512 КиБ: тело POST /favorites/import
+    "s_radio_favorites_post_body",    # 128 КиБ: тело POST /favorites/import
     "s_radio_get_workspace",          # workspace обработчиков радио
     "s_worker",                       # radio_worker_buffers_t
     "s_parser",                       # omnia_radio_parser_t
@@ -250,10 +256,12 @@ def check(map_path, elf_path=None):
         problems.append(
             "нет выходной секции .ext_ram.bss — EXT_RAM_BSS_ATTR не попал "
             "в линковку (проверьте CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)")
-    elif ext_bss < EXT_RAM_BSS_MIN:
+    elif ext_bss > EXT_RAM_BSS_MAX:
         problems.append(
-            f".ext_ram.bss = {ext_bss} Б < ожидаемых {EXT_RAM_BSS_MIN} Б — "
-            "крупные буферы плейлиста не в Octal PSRAM")
+            f".ext_ram.bss = {ext_bss} Б > бюджета {EXT_RAM_BSS_MAX} Б "
+            "(2.2 МБ) — статика плейлиста не освободила Octal PSRAM: "
+            "динамическим аудиоколцам (и будущему USB/SD-плейлисту) "
+            "места не хватит, аллокатор снова откатится во внутреннюю SRAM")
 
     in_ext, not_found, wrong = [], [], []
     if elf_path:
@@ -287,7 +295,7 @@ def check(map_path, elf_path=None):
     emit(f"map={os.path.basename(map_path)} "
          f".dram0.bss={dram0_bss} Б (бюджет {DRAM0_BSS_BUDGET} Б, "
          f"уровень PR #56) .dram0.data={dram0_data} Б "
-         f".ext_ram.bss={ext_bss} Б (минимум {EXT_RAM_BSS_MIN} Б) "
+         f".ext_ram.bss={ext_bss} Б (максимум {EXT_RAM_BSS_MAX} Б) "
          f"ext_ram-символы: {len(in_ext)}/{len(REQUIRED_IN_EXT_RAM)}")
     if not_found:
         emit("не найдены в симтабле (имя могло быть переименовано — "
