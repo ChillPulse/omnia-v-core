@@ -42,7 +42,9 @@ extern "C" {
 typedef struct {
     uint32_t window_frames;   /* целевая длина окна в кадрах */
     uint32_t fed_frames;      /* кадров накоплено в текущем окне */
-    double   sumsq;           /* Σ y² после K-взвешивания (оба канала) */
+    uint8_t  channels;        /* каналов последней подачи (1..2): BS.1770
+                               * делит сумму квадратов на кадры × каналы */
+    double   sumsq;           /* Σ y² после K-взвешивания (все каналы) */
     float    shelf_b[3], shelf_a[3];  /* a[0] == 1 */
     float    hp_b[3], hp_a[3];
     float    shelf_z1[2], shelf_z2[2];
@@ -57,6 +59,7 @@ static inline void omnia_lufs_meter_design(omnia_lufs_meter_t *m, float fs)
     m->fs = fs;
     m->window_frames = (uint32_t)(fs * OMNIA_LUFS_WINDOW_SEC + 0.5f);
     m->fed_frames = 0U;
+    m->channels = 0U; /* заполнится первой подачей (feed) */
     m->sumsq = 0.0;
     m->shelf_z1[0] = m->shelf_z1[1] = 0.0f;
     m->shelf_z2[0] = m->shelf_z2[1] = 0.0f;
@@ -119,6 +122,7 @@ static inline void omnia_lufs_meter_feed(omnia_lufs_meter_t *m,
                                          unsigned channels)
 {
     if (!m || !pcm || frames == 0U || channels == 0U || channels > 2U) return;
+    m->channels = (uint8_t)channels; /* запоминаем для mean_sq BS.1770 */
     const float scale = 1.0f / 2147483648.0f;
     for (size_t i = 0U; i < frames; ++i) {
         for (unsigned ch = 0U; ch < channels; ++ch) {
@@ -147,7 +151,12 @@ static inline bool omnia_lufs_meter_window_done(const omnia_lufs_meter_t *m)
 static inline float omnia_lufs_meter_lufs(const omnia_lufs_meter_t *m)
 {
     if (!m || m->fed_frames == 0U || m->sumsq <= 0.0) return -200.0f;
-    const double mean_sq = m->sumsq / (double)m->fed_frames;
+    /* ITU-R BS.1770: mean square считается на ОДИН канал — sumsq всех
+     * каналов делится на (кадры × каналы). Деление только на fed_frames
+     * для стерео завышало уровень ровно на 10·log10(2) = +3.01 дБ.
+     * channels == 0 (метер не кормили) — защита от деления на ноль. */
+    const double ch = m->channels ? (double)m->channels : 1.0;
+    const double mean_sq = m->sumsq / ((double)m->fed_frames * ch);
     return -0.691f + 10.0f * (float)log10(mean_sq);
 }
 
