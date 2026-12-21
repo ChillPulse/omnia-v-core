@@ -399,7 +399,7 @@ esp_err_t omnia_radio_favorites_store_init(void)
     /* Один рабочий буфер и «перечитывание» победителя: сначала читаем slot0,
      * потом slot1 поверх него (поколение slot0 уже сохранено). Если по
      * поколению новее slot0 — перечитываем его ещё раз. Никаких вторых
-     * статических копий списка на 550 КиБ PSRAM. */
+     * статических копий списка на 2.2 МиБ PSRAM (2048 × 1122 Б). */
     bool valid0 = load_slot(RADIO_FAVORITES_SLOT0, &s_favorites, &generation0);
     const bool valid1 = load_slot(RADIO_FAVORITES_SLOT1, &s_favorites, &generation1);
     if (valid1 && (!valid0 || generation_is_newer(generation1, generation0))) {

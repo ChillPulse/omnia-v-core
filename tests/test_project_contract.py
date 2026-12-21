@@ -472,6 +472,74 @@ class ProjectContract(unittest.TestCase):
         # Хост-тест метера зарегистрирован в общем прогоне.
         self.assertIn('tests/test_lufs_trim.c', run_sh)
 
+    def test_favorites_ext_ram_bss_and_lufs_channels_hotfix(self):
+        """Хотфикс внутренней SRAM и формулы BS.1770 (PR после #57):
+        1) все экземпляры omnia_radio_favorites_t и крупные буферы
+           избранного — строго EXT_RAM_BSS_ATTR (Octal PSRAM): ни один
+           массив на 2048 станций не живёт во внутренней .bss;
+        2) LUFS-метер хранит число каналов и делит sumsq на
+           fed_frames × channels (ITU-R BS.1770) — без завышения
+           стерео-уровня на 10·log10(2) = +3.01 дБ;
+        3) CI проверяет линковку/map-файл (scripts/check_esp32_map.py):
+           .dram0.bss в бюджете уровня PR #56, буферы в .ext_ram.bss.
+        """
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        lufs_h = (ROOT / 'src/esp32/web/omnia_lufs.h').read_text()
+        lufs_test = (ROOT / 'tests/test_lufs_trim.c').read_text()
+        workflow = (ROOT / '.github/workflows/build.yml').read_text()
+        checker = (ROOT / 'scripts/check_esp32_map.py').read_text()
+
+        # 1) Хранилище избранного, рабочая копия и тело импорта — в PSRAM.
+        self.assertIn(
+            'EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;',
+            store)
+        self.assertIn(
+            'EXT_RAM_BSS_ATTR static omnia_radio_favorites_t '
+            's_radio_favorites_work;', web)
+        self.assertIn(
+            'EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body'
+            '[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];', web)
+        # Ни один файловый экземпляр списка в src/esp32 не может остаться
+        # в обычной .bss: объявление без атрибута на той же строке — фейл.
+        decl = re.compile(r'\bomnia_radio_favorites_t\s+\w+\s*;')
+        sources = list((ROOT / 'src/esp32').rglob('*.c')) + \
+            list((ROOT / 'src/esp32').rglob('*.cpp'))
+        for path in sources:
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if decl.search(line) and 'EXT_RAM_BSS_ATTR' not in line:
+                    self.fail(f'{path}:{number}: omnia_radio_favorites_t '
+                              f'без EXT_RAM_BSS_ATTR: {line.strip()}')
+        # Крупная статика радио/LUFS-состояния — тоже PSRAM (примеры).
+        self.assertIn('EXT_RAM_BSS_ATTR static omnia_lufs_meter_t '
+                      's_lufs_meter;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static radio_worker_buffers_t '
+                      's_worker;', radio)
+        # Массивы > 256 Б в src/esp32 без атрибута не остаются: буфер
+        # приёмника RMT (80 × 4 Б = 320 Б) — приём без DMA, ISR-копия.
+        ir = (ROOT / 'src/esp32/ir_receiver.c').read_text()
+        self.assertIn('EXT_RAM_BSS_ATTR static rmt_symbol_word_t '
+                      'ir_symbols[80];', ir)
+
+        # 2) BS.1770: каналы хранятся в метере, mean_sq = sumsq/(fed×ch).
+        self.assertIn('uint8_t  channels;', lufs_h)
+        self.assertIn('m->channels = (uint8_t)channels;', lufs_h)
+        self.assertIn('(double)m->fed_frames * ch', lufs_h)
+        # Хост-тест обновлён под новую формулу: стерео-векторы с учётом
+        # каналов и явная проверка запомненного channels == 2.
+        self.assertIn('m.channels = 2U;', lufs_test)
+        self.assertIn('-6.7116', lufs_test)
+        self.assertIn('assert(m.channels == 2U);', lufs_test)
+
+        # 3) CI: карта линковки проверяется после сборки ESP32-прошивки.
+        self.assertIn('scripts/check_esp32_map.py', workflow)
+        self.assertIn('python3 scripts/check_esp32_map.py build', workflow)
+        self.assertIn('DRAM0_BSS_BUDGET', checker)
+        self.assertIn('EXT_RAM_BSS_MIN', checker)
+        self.assertIn('"s_favorites"', checker)
+        self.assertIn('"s_radio_favorites_work"', checker)
+
     def test_radio_pipeline_decouples_http_decode_and_rebuffers_after_underrun(self):
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()

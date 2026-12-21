@@ -3,6 +3,7 @@
 #include "omnia_ir_nec.h"
 #include "driver/rmt_rx.h"
 #include "driver/gpio.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -14,7 +15,10 @@
 static const char *TAG = "omnia_ir";
 static rmt_channel_handle_t ir_chan;
 static QueueHandle_t ir_queue;
-static rmt_symbol_word_t ir_symbols[80];
+/* 80 × 4 Б = 320 Б (> 256 Б) — в Octal PSRAM: канал приёма работает без
+ * DMA (with_dma не задан), символы копирует ISR из RMT RAM в буфер по кэшу
+ * CPU, поэтому внутренний SRAM на буфер приёмника не тратим. */
+EXT_RAM_BSS_ATTR static rmt_symbol_word_t ir_symbols[80];
 static portMUX_TYPE learn_lock = portMUX_INITIALIZER_UNLOCKED;
 static char learn_name[16];
 static int64_t learn_until_us;

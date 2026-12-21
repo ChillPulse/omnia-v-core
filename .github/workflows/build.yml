@@ -118,6 +118,12 @@ jobs:
           target: esp32s3
           # Скрипт переносит ошибки в аннотации: сам лог job'а бывает недоступен.
           command: bash scripts/ci_build_esp32.sh idf
+      - name: Check ESP32 Map (favorites in Octal PSRAM, .dram0.bss at PR #56 level)
+        # Хотфикс внутренней SRAM: линковка/map обязаны показывать, что обе
+        # копии omnia_radio_favorites_t и 512-КиБ тело импорта живут в
+        # .ext_ram.bss (Octal PSRAM), а внутренний .dram0.bss вернулся к
+        # уровню PR #56 (runtime: INTERNAL >= 75 КБ, DMA >= 68 КБ на старте).
+        run: python3 scripts/check_esp32_map.py build
       - name: Upload ESP32-S3 Firmware Artifacts
         uses: actions/upload-artifact@v4
         with:

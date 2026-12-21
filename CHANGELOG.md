@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+### Хотфикс: внутренняя SRAM после плейлиста 2048 и формула LUFS (BS.1770)
+
+- **Аудит размещения буферов избранного:** обе копии
+  `omnia_radio_favorites_t` (`s_favorites` в store, `s_radio_favorites_work`
+  в web), 512-КиБ тело импорта и workspace httpd уже лежат в Octal PSRAM
+  (`EXT_RAM_BSS_ATTR`); перенесён последний массив > 256 Б без атрибута —
+  буфер приёмника RMT `ir_symbols[80]` (320 Б; приём без DMA, копирование
+  делает ISR по кэшу CPU, поэтому PSRAM безопасна). Контракт
+  `test_project_contract.py` теперь запрещает любые экземпляры
+  `omnia_radio_favorites_t` в обычной `.bss` src/esp32.
+- **CI проверяет линковку:** `scripts/check_esp32_map.py` после сборки
+  ESP-IDF читает `build/omnia-v-core.map`: внутренний `.dram0.bss` ≤
+  бюджета уровня PR #56, `.ext_ram.bss` ≥ 4 МиБ, ключевые буферы
+  избранного/радио находятся в `.ext_ram.bss`; размеры секций
+  дублируются в аннотацию CI и GITHUB_STEP_SUMMARY.
+- **Формула LUFS исправлена (ITU-R BS.1770):** `omnia_lufs_meter_t`
+  хранит `channels`, `omnia_lufs_meter_lufs()` делит `sumsq` на
+  `fed_frames × channels` — стерео-замер больше не завышает уровень
+  ровно на 10·log10(2) = **+3.01 дБ**. `tests/test_lufs_trim.c`
+  обновлён: стерео-векторы −3.7013 / −6.7116 LUFS и проверка
+  `channels == 2` после `feed()`.
+
 ### Этап 2: FLAC и AAC в эфирном тракте (аудит §5)
 
 - **Единый push-ABI плагинов:** `src/esp32/web/omnia_decoder.h` (v1) +

@@ -39,16 +39,28 @@ static void test_filter_design(void)
 
 static void test_lufs_scale_and_median(void)
 {
-    /* Нормированная шкала BS.1770: полный синус (mean_sq 1.0) ≈ −0.691
-     * LUFS, полуватт (0.5) ≈ −3.70, тишина уходит ниже пола. */
+    /* Нормированная шкала BS.1770: sumsq копится по всем каналам, а
+     * mean_sq считается на канал — sumsq / (fed_frames × channels).
+     * Стерео (channels = 2): Σ одного заполненного канала (sumsq = N)
+     * даёт mean_sq 0.5 ≈ −3.70 LUFS; без /channels метер делил только на
+     * кадры и завышал стерео-уровень ровно на 10·log10(2) = +3.01 дБ. */
     omnia_lufs_meter_t m;
     memset(&m, 0, sizeof(m));
+    m.channels = 2U; /* стерео: число каналов хранит сам метер */
     m.window_frames = 1000U;
     m.fed_frames = 1000U;
     m.sumsq = 1.0 * 1000.0;
+    assert(fabs(omnia_lufs_meter_lufs(&m) - (-3.7013f)) < 1e-3);
+    m.sumsq = 0.5 * 1000.0; /* mean_sq 0.25 */
+    assert(fabs(omnia_lufs_meter_lufs(&m) - (-6.7116f)) < 1e-3);
+    /* Полный синус на ОБОИХ каналах: sumsq = 2×N → mean_sq 1.0. */
+    m.sumsq = 1.0 * 1000.0 * 2.0;
     assert(fabs(omnia_lufs_meter_lufs(&m) - (-0.691f)) < 1e-4);
+    /* Моно-эквивалент того же mean_sq 0.5 при channels = 1. */
+    m.channels = 1U;
     m.sumsq = 0.5 * 1000.0;
     assert(fabs(omnia_lufs_meter_lufs(&m) - (-3.7013f)) < 1e-3);
+    m.channels = 2U;
     m.sumsq = 0.0;
     assert(omnia_lufs_meter_lufs(&m) <= OMNIA_LUFS_SILENCE_FLOOR);
 
@@ -113,13 +125,14 @@ static void test_meter_three_windows(void)
     /* Тишина: окно собирается, но уровень ниже пола → не валидно. */
     static int32_t zeros[24000U * 2U];
     omnia_lufs_meter_feed(&m, zeros, 24000U, 2U);
+    assert(m.channels == 2U); /* feed запоминает число каналов (BS.1770) */
     assert(omnia_lufs_meter_window_done(&m));
     assert(!(omnia_lufs_meter_lufs(&m) > OMNIA_LUFS_SILENCE_FLOOR));
     omnia_lufs_meter_restart_window(&m);
     assert(!omnia_lufs_meter_window_done(&m));
 
-    /* Громкая сирена ±1e6 (K-weighted ≈ −60 LUFS): ровно 3 окна по 1.5 с,
-     * медиана → trim упирается в +12 дБ. */
+    /* Громкая сирена ±1e6 (K-weighted ≈ −63 LUFS после деления на каналы):
+     * ровно 3 окна по 1.5 с, медиана → trim упирается в +12 дБ. */
     static int32_t loud[24000U * 3U * 2U];
     for (size_t i = 0U; i < 24000U * 3U; ++i) {
         const int32_t v = (i & 1U) ? 1000000 : -1000000;
