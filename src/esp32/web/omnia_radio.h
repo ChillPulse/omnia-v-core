@@ -75,5 +75,11 @@ void omnia_radio_lufs_apply(void);
 /* Смена trim извне (сброс в вебе): перечитать trim текущей станции из
  * плейлиста и применить к тракту. */
 void omnia_radio_lufs_refresh(void);
+/* Отложенная запись LUFS-trim во Flash (§Часть1.1): калибровка копит
+ * (url, trim) в слоте EXT_RAM_BSS из задачи декодера (PSRAM-стек, Flash
+ * запрещён), реальный fopen() выполняется здесь — из главного цикла
+ * app_main() со стеком во внутренней SRAM. Безопасно вызывать на каждом
+ * тике (нет работы — мгновенный выход). */
+void omnia_radio_lufs_flush_pending(void);
 
 #endif

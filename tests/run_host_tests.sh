@@ -216,12 +216,12 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 -Isrc/e
   tests/test_radio_pacing.c -o /tmp/omnia-test-radio-pacing-san
 /tmp/omnia-test-radio-pacing-san
 
-echo "== Host: микро-фейд 20 мс (fade-in/out PCM, анти-поп на УНЧ) =="
+echo "== Host: микро-фейд 45 мс S-кривой (fade-in/out PCM, анти-поп на УНЧ) =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
-  tests/test_fade.c -o /tmp/omnia-test-fade
+  tests/test_fade.c -o /tmp/omnia-test-fade -lm
 /tmp/omnia-test-fade
 gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 \
-  -Isrc/esp32/include tests/test_fade.c -o /tmp/omnia-test-fade-san
+  -Isrc/esp32/include tests/test_fade.c -o /tmp/omnia-test-fade-san -lm
 /tmp/omnia-test-fade-san
 
 echo "== Host: формат строки [DIAG] (телеметрия тракта 250 мс) =="

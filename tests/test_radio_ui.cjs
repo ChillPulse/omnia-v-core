@@ -44,7 +44,10 @@ const context = vm.createContext({
   toast() {}, confirm: () => true, prompt: () => 'Renamed', sendMute() {},
   document: {
     createElement: tag => new Element(tag),
-    querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children]
+    querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children],
+    /* Вешание глобальных обработчиков (закрытие меню «Экспорт ▾» по клику
+     * вне) — в проде всегда есть; в стабе просто no-op. */
+    addEventListener() {}
   },
   async api(path, body) {
     if (path === '/api/radio/lufs') {
@@ -109,7 +112,8 @@ assert(html.includes('"?mode=" + mode'), 'import request carries ?mode=');
 assert(html.includes('<option value="opus">Opus</option>'), 'Opus filter option exists');
 assert(html.includes('<option value="vorbis">Vorbis</option>'), 'Vorbis filter option exists');
 assert(html.includes('id="radioBufferSel"'), 'radioBufferSel select exists');
-assert(html.includes('value="1500" selected'), '1500 ms balanced preset is default');
+assert(html.includes('value="auto" selected'), 'auto-by-stream is the default buffer mode');
+assert(html.includes('id="radioExportBtn"'), 'single Export dropdown button exists');
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();

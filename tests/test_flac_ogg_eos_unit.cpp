@@ -369,6 +369,127 @@ void test_ogg_eos_and_cross_codec_bos()
     assert(g_psram_live.empty() && g_psram_cur_bytes == 0U);
 }
 
+/* ── §Часть1.2a: мгновенный ресинк Ogg-FLAC после Auto-Heal ───────────────
+ * omnia_flac_reset_session() обязан полностью обнулять Ogg-демью
+ * (OggDemuxer::reset(): stream_serial_/stream_initialized_), поэтому НОВЫЙ
+ * serialno с BOS после реконнекта подхватывается сразу, без ожидания
+ * страниц старого потока; кэшированный STREAMINFO при этом сохраняется. */
+
+/* Ogg CRC-32 (полином 0x04C11DB7, без отражения) — как в ogg_demuxer.cpp. */
+static uint32_t ogg_crc_update(uint32_t crc, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= static_cast<uint32_t>(p[i]) << 24;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80000000U) ? ((crc << 1) ^ 0x04C11DB7U) : (crc << 1);
+        }
+    }
+    return crc;
+}
+
+/* Копия потока с переписанным serialno и пересчитанными CRC страниц. */
+static std::vector<uint8_t> ogg_stream_rebind_serial(const std::vector<uint8_t> &src,
+                                                     uint32_t serial)
+{
+    std::vector<uint8_t> out = src;
+    size_t pos = 0U;
+    while (pos + 27U <= out.size()) {
+        assert(std::memcmp(out.data() + pos, "OggS", 4) == 0);
+        const size_t nseg = out[pos + 26U];
+        size_t page = 27U + nseg;
+        for (size_t i = 0; i < nseg && pos + 27U + i < out.size(); ++i) {
+            page += out[pos + 27U + i];
+        }
+        assert(pos + page <= out.size()); /* фрагментарный файл не поддерживаем */
+        out[pos + 14U] = static_cast<uint8_t>(serial & 0xFFU);
+        out[pos + 15U] = static_cast<uint8_t>((serial >> 8) & 0xFFU);
+        out[pos + 16U] = static_cast<uint8_t>((serial >> 16) & 0xFFU);
+        out[pos + 17U] = static_cast<uint8_t>((serial >> 24) & 0xFFU);
+        out[pos + 22U] = out[pos + 23U] = out[pos + 24U] = out[pos + 25U] = 0U;
+        uint32_t crc = ogg_crc_update(0U, out.data() + pos, 22U);
+        crc = ogg_crc_update(crc, out.data() + pos + 26U, page - 26U);
+        out[pos + 22U] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+        out[pos + 23U] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+        out[pos + 24U] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+        out[pos + 25U] = static_cast<uint8_t>(crc & 0xFFU);
+        pos += page;
+    }
+    assert(pos == out.size()); /* поток разобрался постранично, без мусора */
+    return out;
+}
+
+/* Докормить декодер данными [data, data+size), вернуть число кадров. */
+static size_t feed_flac_bytes(const omnia_decoder_ops_t *ops,
+                              const uint8_t *data,
+                              size_t from, size_t limit, size_t stop_frames,
+                              omnia_decoder_format_t *fmt,
+                              int32_t *out, bool *saw_foreign_eof)
+{
+    size_t pos = from;
+    size_t frames = 0U;
+    size_t guard = 0U;
+    /* Зеркало цикла test_ogg_eos_and_cross_codec_bos: включая финальный
+     * вызов с avail == 0 (сброс окна — из него выходит накопленный PCM). */
+    while (pos <= limit && guard++ < 100000U) {
+        if (stop_frames > 0U && frames >= stop_frames) break; /* точка обрыва */
+        size_t consumed = 0U, produced = 0U;
+        const size_t avail = std::min<size_t>(1024U, limit - pos);
+        const uint8_t *ptr = (avail > 0U) ? (data + pos) : nullptr;
+        const omnia_decoder_result_t r = ops->decode_chunk(
+            nullptr, ptr, avail, &consumed, out, 4096U, &produced, fmt);
+        assert(r != OMNIA_DECODER_ERROR);
+        if (r == OMNIA_DECODER_EOF) {
+            /* Чужой BOS (cross-codec) в тесте ресинка быть не должен. */
+            assert(avail >= 4U && std::memcmp(data + pos, "OggS", 4) == 0);
+            if (saw_foreign_eof) *saw_foreign_eof = true;
+            break;
+        }
+        pos += consumed;
+        frames += produced;
+        if (r == OMNIA_DECODER_NEED_INPUT && avail == 0U && consumed == 0U) break;
+    }
+    return frames;
+}
+
+void test_reset_session_new_serial_resync()
+{
+    const std::vector<uint8_t> seg = read_file("tests/fixtures/tone_44k1_16.ogg");
+    assert(seg.size() > 4096U);
+    /* Тот же трек, опубликованный сервером под НОВЫМ serialno (реконнект). */
+    const std::vector<uint8_t> rebind = ogg_stream_rebind_serial(seg, 0xA1B2C3D4U);
+    assert(rebind.size() == seg.size());
+
+    const omnia_decoder_ops_t *ops = omnia_flac_ops();
+    ops->reset(nullptr);
+    omnia_decoder_format_t fmt{};
+    static int32_t out[4096 * 2];
+
+    /* Фаза 1: начало потока serial A до середины кадров — сессия «живая»,
+     * обрыв на середине эфира (как при обрыве TLS). */
+    bool eof = false;
+    const size_t frames1 =
+        feed_flac_bytes(ops, seg.data(), 0U, seg.size(), 1000U, &fmt, out, &eof);
+    assert(!eof && frames1 >= 1000U);
+
+    /* Ресинк Auto-Heal: полный сброс сессии (STREAMINFO остаётся в кэше). */
+    omnia_flac_reset_session();
+
+    /* Фаза 2: новый serialno + BOS с нулевого байта — принимается сразу. */
+    eof = false;
+    const size_t frames2 =
+        feed_flac_bytes(ops, rebind.data(), 0U, rebind.size(), 0U,
+                        &fmt, out, &eof);
+    assert(!eof);                    /* не упёрлись в страницы старого serialno */
+    /* Свежий декодер на всём файле даёт 17640 кадров — после reset_session
+     * ресинк НОВОГО serialno обязан дать столько же (ничего не потеряно). */
+    assert(frames2 > 16000U);        /* весь файл декодирован заново */
+
+    ops->reset(nullptr);
+    assert(g_psram_live.empty() && g_psram_cur_bytes == 0U);
+    std::printf("[OK] reset_session: новый serialno/BOS ресинкается мгновенно "
+                "(frames %zu + %zu)\n", frames1, frames2);
+}
+
 void test_negative_headers_and_truncation()
 {
     const omnia_decoder_ops_t *ops = omnia_flac_ops();
@@ -443,6 +564,7 @@ int main()
 {
     test_192k_24bit_lpc12_and_large_picture();
     test_ogg_eos_and_cross_codec_bos();
+    test_reset_session_new_serial_resync();
     test_negative_headers_and_truncation();
     test_resample_box_bit_exact();
     std::printf("[OK] FLAC 192/24 LPC-12 + Ogg EOS/cross-codec BOS + PSRAM hook (peak=%zu B, allocs=%zu) + resample box\n",

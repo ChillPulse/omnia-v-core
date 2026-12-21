@@ -30,7 +30,8 @@ uint32_t omnia_pcm_prebuffer_clamp_ms(uint32_t ms)
 
 bool omnia_pcm_prebuffer_valid_preset_ms(uint32_t ms)
 {
-    return ms == OMNIA_PCM_PREBUFFER_FAST_MS ||
+    return ms == OMNIA_PCM_PREBUFFER_AUTO_MS ||
+           ms == OMNIA_PCM_PREBUFFER_FAST_MS ||
            ms == OMNIA_PCM_PREBUFFER_BALANCED_MS ||
            ms == OMNIA_PCM_PREBUFFER_STRONG_MS;
 }

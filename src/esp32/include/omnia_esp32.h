@@ -100,8 +100,12 @@ void      omnia_audio_pcm_stream_reset(bool accept_writes);
 bool      omnia_audio_pcm_is_buffering(void);
 /* Текущее заполнение PCM-кольца в стерео-кадрах (диагностика buffering-стадий). */
 size_t    omnia_audio_pcm_filled_frames(void);
-/* Настраиваемый стартовый/восстановительный порог PCM-буфера (600/1500/2500 мс). */
+/* Настраиваемый стартовый/восстановительный порог PCM-буфера (600/1500/2500 мс)
+ * либо авто-режим OMNIA_PCM_PREBUFFER_AUTO_MS (0): базу по кодеку/битрейту
+ * потока тогда задаёт радио через set_prebuffer_auto_ms(). */
 void      omnia_audio_set_prebuffer_ms(uint32_t ms);
+void      omnia_audio_set_prebuffer_auto_ms(uint32_t ms);
+bool      omnia_audio_prebuffer_is_auto(void);
 uint32_t  omnia_audio_get_prebuffer_ms(void);
 
 /* ── Телеметрия тракта для [DIAG] (omnia_diag.c, UART каждые 250 мс) ─────── */

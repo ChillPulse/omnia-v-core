@@ -248,6 +248,10 @@ void app_main(void)
         /* Тон: таймаут и аварийное глушение. PING живёт в at32_bridge.c
          * (keepalive работает всегда, а не только при активном тоне). */
         omnia_tone_poll();
+        /* LUFS Flash Crash (§Часть1.1): запись trim-слота из калибровки
+         * декодера (PSRAM-стек) — во Flash только отсюда, стек app_main
+         * во внутренней SRAM. Тик 100 мс, без работы — мгновенный выход. */
+        omnia_radio_lufs_flush_pending();
         vTaskDelay(pdMS_TO_TICKS(100));
 
         /* Лог и экран — раз в 5 с, чтобы не забивать UART0 и не гонять кадр LCD. */

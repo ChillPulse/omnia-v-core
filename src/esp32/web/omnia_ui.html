@@ -8,8 +8,10 @@
 <style>
   :root{
     --bg:#0d1114; --card:#161d23; --card2:#1e272f; --line:#2a3742;
-    --txt:#e8eef3; --dim:#8fa3b3; --acc:#4cc2ff; --warn:#ffb454; --err:#ff5f56;
+    --txt:#e8eef3; --dim:#8fa3b3; --acc:#38BDF8; --warn:#ffb454; --err:#ff5f56;
     --ok:#3ddc84;
+    /* Тема по умолчанию — Obsidian Cyan&Red (§Часть2.3): цвета логотипа. */
+    --logo-fg:#E0F2FE; --logo-accent:#EF4444;
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   body{margin:0;background:var(--bg);color:var(--txt);
@@ -22,6 +24,30 @@
    * и состояние, поэтому переключение экранов ничего не стоит устройству. */
   .brand{display:flex;flex-direction:column;line-height:1.05;margin-right:auto}
   .brand span{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim)}
+  /* Текстовый h1 остаётся для семантики/поиска — визуальный знак в шапке
+   * это inline-SVG логотип OMNIA V-CORE (у него свой aria-label). */
+  .brand h1{position:absolute;width:1px;height:1px;overflow:hidden;
+    clip:rect(0 0 0 0);white-space:nowrap;margin:0}
+  .brand-logo{display:block;margin-bottom:3px}
+  /* Wi-Fi-сигнал: ровная лесенка столбиков, низ по align-items:flex-end —
+   * одинаково в шапке и в списке сетей (§Часть2.2). */
+  .wifi-ico{display:inline-flex;align-items:flex-end;gap:2px;height:15px;
+    vertical-align:middle}
+  .wifi-ico i{width:3px;border-radius:1.5px;background:var(--line);
+    display:block}
+  .wifi-ico i:nth-child(1){height:4px}
+  .wifi-ico i:nth-child(2){height:7px}
+  .wifi-ico i:nth-child(3){height:11px}
+  .wifi-ico i:nth-child(4){height:15px}
+  .wifi-ico i.on{background:var(--acc)}
+  /* «Экспорт ▾»: одна кнопка вместо трёх, меню всплывает вверх. */
+  .export-menu{position:relative;display:inline-flex}
+  .export-pop{position:absolute;bottom:calc(100% + 6px);left:0;z-index:30;
+    display:flex;flex-direction:column;gap:6px;min-width:148px;padding:8px;
+    background:var(--card);border:1px solid var(--line);border-radius:11px;
+    box-shadow:0 10px 26px rgba(0,0,0,.4)}
+  .export-pop[hidden]{display:none}
+  .export-pop button{width:100%}
   .statusline{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
   #link{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--dim);
     white-space:nowrap}
@@ -29,7 +55,7 @@
   #link.off{color:var(--err);background:rgba(255,95,86,.12)}
   #tr{font-size:11px;padding:3px 8px;border-radius:999px;background:var(--card2);color:var(--dim);
     letter-spacing:.06em;white-space:nowrap}
-  #tr.ws{color:#bfe8ff;background:rgba(76,194,255,.14)}
+  #tr.ws{color:#bfe8ff;background:rgba(56,189,248,.14)}
   #tr.http{color:var(--warn);background:rgba(255,180,84,.14)}
   /* Навигация: три экрана, переключение мгновенное, без перезагрузки. */
   nav{display:flex;gap:4px;background:var(--card2);border:1px solid var(--line);
@@ -37,7 +63,7 @@
   nav button{background:transparent;border:0;border-radius:9px;padding:7px 10px;color:var(--dim);
     line-height:1;display:flex;align-items:center}
   nav button:hover{color:var(--txt)}
-  nav button.sel{background:rgba(76,194,255,.16);color:#bfe8ff}
+  nav button.sel{background:rgba(56,189,248,.16);color:#bfe8ff}
   nav svg{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.7;
     stroke-linecap:round;stroke-linejoin:round}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
@@ -48,14 +74,18 @@
   input[type=range]{-webkit-appearance:none;width:100%;height:34px;background:transparent;margin:6px 0}
   input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:var(--card2)}
   input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:26px;height:26px;margin-top:-9px;
-    border-radius:50%;background:var(--acc);border:0;box-shadow:0 2px 8px rgba(76,194,255,.45)}
+    border-radius:50%;background:var(--acc);border:0;box-shadow:0 2px 8px rgba(56,189,248,.45)}
   input[type=range]::-moz-range-track{height:8px;border-radius:4px;background:var(--card2)}
   input[type=range]::-moz-range-thumb{width:26px;height:26px;border:0;border-radius:50%;background:var(--acc)}
   .btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:8px}
-  button{font:inherit;font-size:15px;padding:13px 8px;border-radius:11px;border:1px solid var(--line);
+  /* Единая геометрия кнопок (§Часть2.2): min-height 38px, одинаковые
+   * padding и border-radius у всех обычных кнопок. Иконки-кружки
+   * (transport/nav/lufsReset) задают собственную геометрию ниже. */
+  button{font:inherit;font-size:15px;min-height:38px;padding:10px 12px;border-radius:11px;
+    border:1px solid var(--line);
     background:var(--card2);color:var(--txt);cursor:pointer;transition:.14s}
   button:active{transform:scale(.97)}
-  button.sel{border-color:var(--acc);background:rgba(76,194,255,.16);color:#bfe8ff}
+  button.sel{border-color:var(--acc);background:rgba(56,189,248,.16);color:#bfe8ff}
   button.danger.sel{border-color:var(--err);background:rgba(255,95,86,.18);color:#ffb3ae}
   button:disabled{opacity:.4;cursor:not-allowed}
   .big{font-size:17px;padding:17px 8px}
@@ -71,7 +101,7 @@
     border-radius:999px;transition:.18s}
   .sw span::after{content:"";position:absolute;width:22px;height:22px;border-radius:50%;
     background:#8496a5;left:3px;top:3px;transition:.18s}
-  .sw input:checked+span{background:rgba(76,194,255,.22);border-color:var(--acc)}
+  .sw input:checked+span{background:rgba(56,189,248,.22);border-color:var(--acc)}
   .sw input:checked+span::after{background:var(--acc);transform:translateX(22px)}
   .sw input:disabled+span{opacity:.45}
   input[type=text],input[type=password],input[type=search],input[type=url]{width:100%;font:inherit;font-size:16px;padding:12px;
@@ -96,6 +126,7 @@
   .net:hover{border-color:#3b82f6}
   .net b{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .net small{opacity:.65;font-size:12px;white-space:nowrap}
+  .net .sig{display:inline-flex;align-items:flex-end;gap:5px}
   .net .lock{opacity:.75;font-size:13px}
   .radio-filter{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--dim);font-size:12px}
   .radio-filter input{accent-color:var(--acc)}
@@ -134,12 +165,12 @@
     background:transparent;border:1px solid var(--line);color:var(--dim)}
   .radio-entry .pl-grip:active{cursor:grabbing;color:var(--acc);border-color:var(--acc)}
   .radio-entry.drop-before{outline:2px dashed var(--acc);outline-offset:-2px}
-  /* Строка «Авто-уровень громкости (LUFS)» + автоскан в управлении плейлистом. */
+  /* Строка «Авто-уровень громкости (LUFS)» + автоскан — в разделе Настройки. */
   .lufs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}
   .lufs-row .sw{flex:0 0 auto}
   #lufsBadge.lufs-active{border-color:var(--acc);color:#bfe8ff}
-  #lufsReset{flex:0 0 auto;width:30px;height:30px;padding:0;border-radius:9px;
-    font-size:13px}
+  #lufsReset{flex:0 0 auto;width:30px;height:30px;min-height:30px;padding:0;
+    border-radius:9px;font-size:13px}
   /* Компактный +/✓ справа от названия трека/станции (Apple Music/WiiM). */
   #radioNowAdd{min-width:40px;font-size:22px;flex:0 0 auto}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
@@ -151,7 +182,7 @@
     white-space:nowrap;margin-bottom:0}
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
   .src-strip .btns{grid-template-columns:repeat(4,1fr)}
-  .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:12px 4px}
+  .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:10px 6px}
   .src-sub{display:flex;align-items:center;justify-content:space-between;gap:10px;
     flex-wrap:wrap;margin-top:9px}
   .src-sub .note{margin-top:0}
@@ -159,7 +190,7 @@
     border:1px solid var(--line);background:var(--card2);flex:0 0 auto}
   .net-mode button{font-size:12px;line-height:1.2;padding:5px 10px;border-radius:7px;
     border:0;background:transparent;color:var(--dim)}
-  .net-mode button.sel{background:rgba(76,194,255,.16);color:#bfe8ff}
+  .net-mode button.sel{background:rgba(56,189,248,.16);color:#bfe8ff}
   .net-mode button.stub{border:0;opacity:.5}
   body[data-persona="daylight"] .net-mode{background:#eceff3}
   body[data-persona="daylight"] .net-mode button{background:transparent}
@@ -177,14 +208,17 @@
   body[data-persona="mcintosh"]{
     --bg:#050708; --card:#0c1113; --card2:#121a1d; --line:#1d2a2e;
     --txt:#f2fbf6; --dim:#8fb3a4; --acc:#00e676; --warn:#40c4ff;
+    --logo-fg:#F4F4F5; --logo-accent:#10B981;   /* Hi-Fi Midnight Glass */
   }
   body[data-persona="amber"]{
     --bg:#0f0b08; --card:#191210; --card2:#221814; --line:#34241c;
-    --txt:#fff4e8; --dim:#c0a48d; --acc:#ff9e3d; --warn:#ffcf80;
+    --txt:#fff4e8; --dim:#c0a48d; --acc:#F59E0B; --warn:#ffcf80;
+    --logo-fg:#FDBA74; --logo-accent:#EF4444;   /* Warm Tube Amber */
   }
   body[data-persona="pure"]{
     --bg:#18191c; --card:#202125; --card2:#282a2f; --line:#3a3d44;
     --txt:#f4f4f6; --dim:#a8abb3; --acc:#ff5722; --warn:#ffb454;
+    --logo-fg:#F4F4F5; --logo-accent:#EF4444;   /* Dieter Pure Dark */
   }
   /* Светлая тема. Тёмные акценты (rgba) в общем CSS пришлось бы дублировать,
      поэтому здесь переопределены и они — иначе текст на светлом фоне «слепнет». */
@@ -192,6 +226,7 @@
     --bg:#f3f5f7; --card:#ffffff; --card2:#eef1f4; --line:#d7dde3;
     --txt:#12181d; --dim:#5d6b77; --acc:#0b7ea8; --warn:#a86200;
     --ok:#0f8a4d; --err:#c0392b;
+    --logo-fg:#18181B; --logo-accent:#DC2626;   /* Pure Light */
   }
   body[data-persona="daylight"] #link{background:#eceff3}
   body[data-persona="daylight"] #link.on{background:rgba(15,138,77,.12)}
@@ -224,6 +259,21 @@
   body[data-persona="daylight"] #toast{background:#ffffff;border-color:#cfd8df;color:var(--txt)}
   body[data-persona="daylight"] #osd{background:rgba(255,255,255,.93);border-color:#cfd8df}
   body[data-persona="daylight"] #osd .osd-head{color:#0a5f7d}
+
+  /* 6-я тема (§Часть2.3): Stealth Monochrome — нейтральный графит
+   * и красная фирменная точка логотипа. */
+  body[data-persona="stealth"]{
+    --bg:#0f0f11; --card:#17171a; --card2:#1e1e22; --line:#2e2e33;
+    --txt:#f4f4f5; --dim:#a1a1aa; --acc:#ef4444; --warn:#d4d4d8;
+    --err:#ef4444;
+    --logo-fg:#F4F4F5; --logo-accent:#EF4444;
+  }
+  body[data-persona="stealth"] button.sel,
+  body[data-persona="stealth"] nav button.sel{
+    background:rgba(239,68,68,.14);color:#fecaca}
+  body[data-persona="stealth"] .sw input:checked+span{
+    background:rgba(239,68,68,.20);border-color:var(--acc)}
+  body[data-persona="stealth"] #tr.ws{color:#fecaca;background:rgba(239,68,68,.12)}
 
   /* Скроллбар пальцеориентированный: 12 px, scrollbar-width: auto и
      контрастный бегунок — и для всей страницы, и для списка станций
@@ -262,7 +312,7 @@
   .player{background:linear-gradient(160deg,#1b242c,#141a20 60%);border:1px solid var(--line);
     border-radius:16px;padding:16px}
   .art{aspect-ratio:1/1;max-height:210px;margin:0 auto 14px;border-radius:14px;
-    background:radial-gradient(circle at 30% 25%,rgba(76,194,255,.30),transparent 60%),
+    background:radial-gradient(circle at 30% 25%,rgba(56,189,248,.30),transparent 60%),
       radial-gradient(circle at 75% 80%,rgba(61,220,132,.20),transparent 55%),#10161b;
     border:1px solid #24303a;display:flex;align-items:center;justify-content:center;
     color:var(--dim);font-size:11px;letter-spacing:.22em;text-transform:uppercase}
@@ -272,7 +322,7 @@
   .transport button{width:54px;height:54px;border-radius:50%;padding:0;display:flex;
     align-items:center;justify-content:center;border-color:var(--line)}
   .transport button.play{width:64px;height:64px;border-color:var(--acc);
-    background:rgba(76,194,255,.16);color:#bfe8ff}
+    background:rgba(56,189,248,.16);color:#bfe8ff}
   .transport svg{width:22px;height:22px;fill:currentColor;stroke:none}
   .transport #muteBtn svg{fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
@@ -328,7 +378,7 @@
   #osd{position:fixed;right:14px;top:calc(14px + 64px);z-index:8;width:196px;
     touch-action:none;user-select:none;-webkit-user-select:none;
     background:rgba(16,22,27,.82);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);
-    border:1px solid rgba(76,194,255,.28);border-radius:13px;padding:10px 11px;
+    border:1px solid rgba(56,189,248,.28);border-radius:13px;padding:10px 11px;
     font-size:11px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.45);
     transition:opacity .18s}
   #osd.hide{display:none}
@@ -364,11 +414,37 @@
 <header>
   <div class="brand">
     <h1>OMNIA</h1>
+    <!-- Фирменный знак (§Часть2.3): inline-SVG, цвета через --logo-fg/-accent,
+         темы переключаются вместе с Personas. -->
+    <svg class="brand-logo" viewBox="0 0 360 110" width="148" height="45"
+         role="img" aria-label="OMNIA V-CORE">
+      <g fill="none" stroke="var(--logo-fg)" stroke-width="6.5"
+         stroke-linecap="round" stroke-linejoin="round">
+        <rect x="14" y="18" width="54" height="36" rx="18"/>
+        <path d="M88,54 L88,30 A12,12 0 0 1 112,30 L112,54 M112,30 A12,12 0 0 1 136,30 L136,54"/>
+        <path d="M156,54 L156,26 A8,8 0 0 1 169,20 L195,50 A8,8 0 0 0 208,44 L208,18"/>
+        <line x1="228" y1="30" x2="228" y2="54"/>
+        <path d="M248,54 L274,20 A4,4 0 0 1 280,20 L306,54"/>
+        <line x1="14" y1="68" x2="306" y2="68" stroke-width="1.2" opacity="0.35"/>
+      </g>
+      <circle cx="41" cy="36" r="4" fill="var(--logo-accent)"/>
+      <circle cx="228" cy="18" r="4" fill="var(--logo-accent)"/>
+      <circle cx="277" cy="46" r="4" fill="var(--logo-accent)"/>
+      <g fill="var(--logo-fg)"
+         font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif"
+         font-size="16" font-weight="600" letter-spacing="6">
+        <text x="118" y="92" text-anchor="end">V - C</text>
+        <text x="148" y="92" text-anchor="start">R E</text>
+      </g>
+      <circle cx="132" cy="86.5" r="5.5" fill="var(--logo-accent)"/>
+    </svg>
     <span>Network Audio Streamer</span>
   </div>
   <div class="statusline">
     <span id="link" title="Состояние аудиоядра DSP">DSP V-Core • …</span>
     <span id="tr" title="Канал состояния: WebSocket или HTTP-фолбэк">HTTP</span>
+    <span id="hdrWifi" class="wifi-ico hide" role="img"
+          aria-label="Уровень сигнала Wi-Fi" title="Уровень Wi-Fi"><i></i><i></i><i></i><i></i></span>
     <nav id="nav" aria-label="Экраны">
       <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
         <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
@@ -447,7 +523,7 @@
     <div class="row vol-row">
       <div class="vol"><span id="volTxt">—</span><small>дБ</small></div>
       <!-- LUFS: бейдж активной поправки станции (ползунок НЕ двигается) + сброс. -->
-      <span id="lufsBadge" class="badge hide" title="LUFS-поправка активной станции">LUFS 0.0 дБ</span>
+      <span id="lufsBadge" class="badge hide" title="Активная LUFS-поправка станции">0 дБ</span>
       <button id="lufsReset" class="hide" title="Сбросить LUFS-поправку станции"
               aria-label="Сбросить LUFS-поправку станции">✕</button>
       <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
@@ -479,19 +555,20 @@
     <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
     <label class="radio-filter"><input id="radioStarredOnly" type="checkbox"> Только избранные ★</label>
     <label class="radio-filter"><input id="radioNumSw" type="checkbox"> Нумерация строк</label>
-    <!-- LUFS: авто-уровень громкости + автоскан некалиброванных станций. -->
-    <div class="lufs-row">
-      <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
-      <span class="note" style="margin:0">Авто-уровень громкости (LUFS, −18 LUFS)</span>
-      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
-    </div>
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
     <div class="note">Плейлист · до 1024 станций. Нажмите строку для запуска эфира;
       тяните за ручку <b>⋮⋮</b> слева, чтобы менять порядок.</div>
     <div class="favorite-actions">
-      <button id="radioExportJson">Экспорт JSON</button>
-      <button id="radioExportM3u">Экспорт M3U</button>
-      <button id="radioExportCsv">Экспорт CSV</button>
+      <!-- Три кнопки экспорта свёрнуты в одно меню (§Часть2.2). -->
+      <div class="export-menu">
+        <button id="radioExportBtn" aria-haspopup="menu" aria-expanded="false"
+                aria-controls="radioExportMenu">Экспорт ▾</button>
+        <div id="radioExportMenu" class="export-pop" role="menu" hidden>
+          <button id="radioExportJson" role="menuitem">Экспорт JSON</button>
+          <button id="radioExportM3u" role="menuitem">Экспорт M3U</button>
+          <button id="radioExportCsv" role="menuitem">Экспорт CSV</button>
+        </div>
+      </div>
       <label class="favorite-import">Импорт JSON/M3U/CSV
         <input id="radioImportFile" type="file" accept=".json,.m3u,.m3u8,.txt,.csv,application/json,audio/x-mpegurl,text/csv">
       </label>
@@ -606,17 +683,6 @@
   </section>
 
   <section class="card">
-    <div class="lbl">Сетевой буфер радио</div>
-    <div>Глубина буфера при старте и восстановлении</div>
-    <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
-      <option value="600">Быстрый (0.6 с)</option>
-      <option value="1500" selected>Сбалансированный (1.5 с, по умолчанию)</option>
-      <option value="2500">Усиленный (2.5 с для FLAC и дальних серверов)</option>
-    </select>
-    <div class="note">Сохраняется в NVS. Увеличенный буфер сглаживает провалы TLS-окна на FLAC 48/96 кГц и дальних серверах (кольцо PSRAM вмещает ~7 с).</div>
-  </section>
-
-  <section class="card">
     <div class="lbl">Экран</div>
     <div class="row">
       <span class="note" style="margin:0">Яркость</span>
@@ -624,6 +690,20 @@
     </div>
     <input id="bl" type="range" min="0" max="100" step="5" value="100" aria-label="Яркость экрана">
     <div class="note" id="blNote">ШИМ 5 кГц. Значение сохраняется, даже если дисплей ещё не подключён.</div>
+  </section>
+
+  <!-- LUFS: тумблер и автоскан переехали из главного экрана плейлиста
+       (§Часть2.1); рядом со слайдером громкости остался только бейдж. -->
+  <section class="card">
+    <div class="lbl">Авто-уровень громкости (LUFS)</div>
+    <div class="lufs-row" style="margin-top:4px">
+      <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
+      <span class="note" style="margin:0">Авто-уровень (LUFS, −18 LUFS)</span>
+      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
+    </div>
+    <div class="note">Автоскан последовательно проигрывает некалиброванные станции
+      плейлиста и сохраняет поправку каждой. На главном экране рядом со слайдером
+      громкости показывается только бейдж активной поправки.</div>
   </section>
 
   <section class="card">
@@ -634,6 +714,7 @@
       <button data-persona="amber">Warm Tube Amber</button>
       <button data-persona="pure">Dieter Pure</button>
       <button data-persona="daylight">Daylight Pure</button>
+      <button data-persona="stealth">Stealth Monochrome</button>
     </div>
     <div class="note" id="personaNote">Тема применяется в браузере мгновенно и не
       требует ни одного запроса к устройству (§8.2).</div>
@@ -710,6 +791,23 @@
 <section class="screen" id="screen-service">
   <section class="card">
     <button id="backFromService">← Назад в настройки</button>
+  </section>
+
+  <!-- Сетевой буфер переехал сюда из обычных настроек (§Часть2.1): это
+       сервисная операция, а не повседневный параметр. -->
+  <section class="card">
+    <div class="lbl">Сетевой буфер радио</div>
+    <div>Глубина буфера при старте и восстановлении</div>
+    <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
+      <option value="auto" selected>Авто (по потоку, по умолчанию)</option>
+      <option value="600">Быстрый (0.6 с)</option>
+      <option value="1500">Сбалансированный (1.5 с)</option>
+      <option value="2500">Усиленный (2.5 с для FLAC и дальних серверов)</option>
+    </select>
+    <div class="note">«Авто» подбирает глубину по потоку: 800 мс при ≤192 kbps,
+      1500 мс при 256–320 kbps, 2400 мс для Lossless FLAC &gt;700 kbps.
+      Ручные пресеты 600/1500/2500 мс фиксируют глубину. Сохраняется в NVS,
+      кольцо PSRAM вмещает ~7 с.</div>
   </section>
 
   <section class="card">
@@ -952,7 +1050,7 @@ window.addEventListener("hashchange", () => {
  * Amber, Dieter Pure. Меняются CSS-переменные, поэтому переключение мгновенное
  * и бесплатное для ESP32.
  */
-const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight"];
+const PERSONAS = ["obsidian", "mcintosh", "amber", "pure", "daylight", "stealth"];
 function applyPersona(name, remember){
   if (PERSONAS.indexOf(name) < 0) name = "obsidian";
   document.body.dataset.persona = name;
@@ -1416,8 +1514,9 @@ function radioUpdateSelection(){
     badge.classList.toggle("hide", !active);
     badge.classList.toggle("lufs-active", active);
     if (active){
+      /* Компактный бейдж (§Часть2.1): только значение поправки, без префикса. */
       const tenths = lufsHalf * 5;
-      badge.textContent = "LUFS " + (tenths > 0 ? "+" : "") +
+      badge.textContent = (tenths > 0 ? "+" : "") +
         (tenths / 10).toFixed(1) + " дБ";
     }
     if (reset) reset.classList.toggle("hide", !active);
@@ -1827,11 +1926,28 @@ $("radioSavePlay").onclick = async () => {
   const url = $("radioUrl").value.trim(), name = $("radioName").value.trim() || "Моя станция";
   if (await radioFavoriteAdd(name, url)) await radioPlay(url, name, true);
 };
-$("radioExportJson").onclick = () => radioExport("json");
-$("radioExportM3u").onclick = () => radioExport("m3u");
-/* Этап 2.1: CSV ё-радио / Youradio — экспорт и импорт теми же кнопками,
+/* Меню «Экспорт ▾»: открывается по кнопке, закрывается по выбору пункта
+ * и по клику вне меню. */
+function radioExportMenu(open){
+  const menu = $("radioExportMenu"), btn = $("radioExportBtn");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+$("radioExportBtn").onclick = e => {
+  e.stopPropagation();
+  radioExportMenu($("radioExportMenu").hidden);
+};
+document.addEventListener("click", e => {
+  const menu = $("radioExportMenu");
+  if (!menu || menu.hidden) return;
+  if (!menu.contains(e.target)) radioExportMenu(false);
+});
+$("radioExportJson").onclick = () => { radioExportMenu(false); radioExport("json"); };
+$("radioExportM3u").onclick = () => { radioExportMenu(false); radioExport("m3u"); };
+/* Этап 2.1: CSV ё-радио / Youradio — экспорт и импорт теми же пунктами,
  * что JSON/M3U (импорт уходит на POST /favorites/import целиком). */
-$("radioExportCsv").onclick = () => radioExport("csv");
+$("radioExportCsv").onclick = () => { radioExportMenu(false); radioExport("csv"); };
 $("radioImportFile").onchange = async event => {
   const file = event.target.files && event.target.files[0];
   event.target.value = "";
@@ -2020,7 +2136,8 @@ function diagPanelApply(){
 if ($("diagPanelSw")) $("diagPanelSw").onchange = e => {
   diagPanelOn = !!e.target.checked;
   try { localStorage.setItem("omnia.diagPanel", diagPanelOn ? "1" : "0"); } catch(e){}
-  if (diagPanelOn) renderDiag();
+  /* Мгновенный show/hide панели прямо в DOM — без перезагрузки (§Часть2.1). */
+  diagPanelApply();
 };
 
 /* Диагностика «Сервисного меню»: здесь AT32 упоминается явно. */
@@ -2071,6 +2188,19 @@ function renderOsd(){
   $("o7").textContent = fmtUptime(sys.uptime_s);
 }
 
+/* Лесенка столбиков Wi-Fi (§Часть2.2): одни и те же <i> в шапке и в списке
+ * сетей, выравнивание — align-items:flex-end (низ столбиков на одной линии). */
+function wifiBars(el, rssi, connected){
+  if (!el) return;
+  const lvl = !connected ? 0
+    : (rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -78 ? 2 : 1);
+  el.classList.toggle("hide", !connected);
+  const bars = el.querySelectorAll("i");
+  for (let i = 0; i < bars.length; ++i)
+    bars[i].classList.toggle("on", i < lvl);
+  el.title = connected ? ("Уровень Wi-Fi: " + rssi + " dBm") : "Wi-Fi не подключён";
+}
+
 function renderWifi(){
   const w = (state && state.wifi) || {};
   const names = {ap:"точка доступа", sta:"роутер",
@@ -2081,6 +2211,7 @@ function renderWifi(){
   $("wifiMdns").textContent = "http://omnia.local/";
   $("rssiRow").classList.toggle("hide", !w.sta_connected);
   $("wifiRssi").textContent = (w.rssi || 0) + " dBm";
+  wifiBars($("hdrWifi"), w.rssi || 0, !!w.sta_connected);
 
   /* Причина отказа: показываем только когда STA не подключён, но попытка была.
    * reason 0 = отключений не было, такой строке в UI делать нечего. */
@@ -2474,26 +2605,29 @@ $("diagSw").onchange = async e => {
   finally { e.target.disabled = false; }
 };
 
-/* «Сетевой буфер радио» (600 / 1500 / 2500 мс) — хранится в NVS прошивки. */
-let radioBufferSaved = "1500";
+/* «Сетевой буфер радио» (авто по потоку либо 600 / 1500 / 2500 мс) —
+ * хранится в NVS прошивки; ms === 0 означает режим «Авто». */
+let radioBufferSaved = "auto";
 (async () => {
   try {
     const r = await api("/api/radio/buffer");
-    if (r && (r.ms === 600 || r.ms === 1500 || r.ms === 2500)) {
-      radioBufferSaved = String(r.ms);
+    if (r && (r.ms === 0 || r.ms === 600 || r.ms === 1500 || r.ms === 2500)) {
+      radioBufferSaved = r.ms === 0 ? "auto" : String(r.ms);
       if ($("radioBufferSel")) $("radioBufferSel").value = radioBufferSaved;
     }
-  } catch(e){ /* устройство недоступно — остаётся значение по умолчанию 1.5 с */ }
+  } catch(e){ /* устройство недоступно — остаётся «Авто» по умолчанию */ }
 })();
 if ($("radioBufferSel")) $("radioBufferSel").onchange = async e => {
   const want = e.target.value;
-  const ms = Number(want);
+  const ms = want === "auto" ? 0 : Number(want);
   const prev = radioBufferSaved;
   e.target.disabled = true;
   try {
     await api("/api/radio/buffer", {ms});
     radioBufferSaved = want;
-    toast("Буфер радио: " + (ms / 1000).toFixed(1) + " с (сохранено в NVS)", "good");
+    toast(want === "auto"
+      ? "Буфер радио: авто по потоку (сохранено в NVS)"
+      : "Буфер радио: " + (ms / 1000).toFixed(1) + " с (сохранено в NVS)", "good");
   } catch(err){ toast(err.message, "bad"); e.target.value = prev; }
   finally { e.target.disabled = false; }
 };
@@ -2622,13 +2756,6 @@ $("osdSw").onchange = () => {
 };
 
 /* ---------- скан сетей ---------- */
-function rssiBars(rssi){
-  if (rssi >= -55) return "▂▄▆█";
-  if (rssi >= -67) return "▂▄▆_";
-  if (rssi >= -78) return "▂▄__";
-  return "▂___";
-}
-
 async function pollScan(tries, stepMs){
   for (let i = 0; i < tries; i++){
     await new Promise(r => setTimeout(r, stepMs || 700));
@@ -2672,7 +2799,13 @@ function renderNets(r){
     const name = document.createElement("b");
     name.textContent = n.ssid;
     const sig = document.createElement("small");
-    sig.textContent = rssiBars(n.rssi) + " " + n.rssi + " dBm";
+    sig.className = "sig";
+    const ico = document.createElement("span");
+    ico.className = "wifi-ico";
+    for (let b = 0; b < 4; ++b) ico.appendChild(document.createElement("i"));
+    wifiBars(ico, n.rssi, true); /* лесенка столбиков, низ на одной линии */
+    sig.appendChild(ico);
+    sig.appendChild(document.createTextNode(n.rssi + " dBm"));
     const lock = document.createElement("span");
     lock.className = "lock";
     lock.textContent = n.secure ? "🔒" : "○";

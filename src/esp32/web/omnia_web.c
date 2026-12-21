@@ -298,10 +298,11 @@ void omnia_web_save_last_source(uint8_t src)
 #define OMNIA_WEB_RADIO_BUF_KEY "radio_buf_ms"
 
 static bool s_radio_buf_loaded;
-static uint16_t s_radio_buf_ms = (uint16_t)OMNIA_PCM_PREBUFFER_DEFAULT_MS;
+static uint16_t s_radio_buf_ms = (uint16_t)OMNIA_PCM_PREBUFFER_AUTO_MS;
 
 static const char *radio_buffer_mode_name(uint16_t ms)
 {
+    if (ms == (uint16_t)OMNIA_PCM_PREBUFFER_AUTO_MS) return "auto";
     if (ms == (uint16_t)OMNIA_PCM_PREBUFFER_FAST_MS) return "fast";
     if (ms == (uint16_t)OMNIA_PCM_PREBUFFER_STRONG_MS) return "strong";
     return "balanced";
@@ -931,8 +932,9 @@ static esp_err_t h_diag_uart(httpd_req_t *req)
 }
 
 /* GET/POST /api/radio/buffer: глубина сетевого PCM-буфера радио (NVS
- * omnia_cfg/radio_buf_ms). Пресеты: 600 (fast), 1500 (balanced, дефолт),
- * 2500 (strong). POST — CSRF-защищён, принимает {"ms":...} или {"mode":...}. */
+ * omnia_cfg/radio_buf_ms). Пресеты: 0 (auto — по потоку, дефолт), 600 (fast),
+ * 1500 (balanced), 2500 (strong). POST — CSRF-защищён, принимает {"ms":...}
+ * или {"mode":"auto"|"fast"|"balanced"|"strong"}. */
 static esp_err_t h_radio_buffer(httpd_req_t *req)
 {
     char buf[96];
@@ -961,7 +963,9 @@ static esp_err_t h_radio_buffer(httpd_req_t *req)
         }
         ms = (uint16_t)rounded;
     } else if (omnia_web_json_string(body, (size_t)n, "mode", mode, sizeof(mode))) {
-        if (strcmp(mode, "fast") == 0) {
+        if (strcmp(mode, "auto") == 0) {
+            ms = (uint16_t)OMNIA_PCM_PREBUFFER_AUTO_MS;
+        } else if (strcmp(mode, "fast") == 0) {
             ms = (uint16_t)OMNIA_PCM_PREBUFFER_FAST_MS;
         } else if (strcmp(mode, "balanced") == 0) {
             ms = (uint16_t)OMNIA_PCM_PREBUFFER_BALANCED_MS;
