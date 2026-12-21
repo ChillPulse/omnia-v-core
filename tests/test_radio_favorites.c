@@ -361,12 +361,12 @@ static void test_playlist_merge_import(void)
     assert(!omnia_radio_favorites_parse_playlist_merge(extra, sizeof(extra) - 1U,
                                                         &favorites, &too_many));
     assert(too_many && favorites.count == OMNIA_RADIO_FAVORITES_MAX);
-    puts("[OK] Playlist merge import: append без дублей, имя/★ сохранены, лимит 512");
+    puts("[OK] Playlist merge import: append без дублей, имя/★ сохранены, лимит 1024");
 }
 
 static void test_move_and_lufs_request(void)
 {
-    /* Большие статические буферы: JSON_MAX(512К)+массивы на стеке не влезают. */
+    /* Большие статические буферы: JSON_MAX(128К)+массивы на стеке не влезают. */
     static omnia_radio_favorites_t favorites;
     static omnia_radio_favorite_request_t request;
     static omnia_radio_favorites_t items;

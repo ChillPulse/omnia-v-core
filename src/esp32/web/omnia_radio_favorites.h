@@ -10,23 +10,31 @@
 extern "C" {
 #endif
 
-/* Флагманская ёмкость избранного: 2048 станций. Массив живёт строго в Octal
- * PSRAM (EXT_RAM_BSS_ATTR в store/web), во Flash — компактный переменно-длинный
- * файл + sidecar LUFS-trim; внутренняя SRAM и NVS на рост не тратятся.
- * Ограничение скорее защитное: типовой плейлист целиком помещается в один
- * запрос и одну запись на Flash. */
-#define OMNIA_RADIO_FAVORITES_MAX         2048U
+/* Ёмкость избранного: 1024 станции. Компактная запись элемента (caps ниже)
+ * держит всю статику плейлиста ~0.5 МиБ вместо 4.4 МиБ при 2048 × 1122 Б —
+ * Octal PSRAM остаётся под будущий USB/SD-плейлист (дерево папок, очередь
+ * треков). Массив живёт строго в PSRAM (EXT_RAM_BSS_ATTR в store), во Flash —
+ * компактный переменно-длинный файл + sidecar LUFS-trim; внутренняя SRAM и
+ * NVS на рост не тратятся. Ограничение защитное: типовой плейлист целиком
+ * помещается в один запрос и одну запись на Flash. */
+#define OMNIA_RADIO_FAVORITES_MAX         1024U
 /* Тело запроса импорта: весь плейлист (.json/.m3u/.csv) за один запрос.
- * 512 КиБ — 2048 станций со средними именами/URL и запасом. */
-#define OMNIA_RADIO_FAVORITES_JSON_MAX (512U * 1024U)
+ * 128 КиБ — M3U на 1024 станции (~100 КиБ) и JSON-плейлист со средними
+ * именами/URL; сверх этого — явный 413 IMPORT_TOO_LARGE. */
+#define OMNIA_RADIO_FAVORITES_JSON_MAX      131072U
 #define OMNIA_RADIO_FAVORITE_ACTION_CAP      16U
+/* Компактные капы ХРАНЕНИЯ элемента плейлиста. Рабочие буферы активного
+ * HTTP-запроса/редиректа (OMNIA_RADIO_URL_CAP в omnia_radio_parser.h)
+ * не трогаем — усечение только здесь, при записи в список. */
+#define OMNIA_RADIO_FAV_NAME_CAP             96U
+#define OMNIA_RADIO_FAV_URL_CAP             384U
 
 typedef struct {
-    char name[OMNIA_RADIO_STATION_CAP];
-    char url[OMNIA_RADIO_URL_CAP];
+    char name[OMNIA_RADIO_FAV_NAME_CAP];
+    char url[OMNIA_RADIO_FAV_URL_CAP];
     bool starred; /* Playlist membership and favorite mark are independent. */
     /* LUFS-поправка станции: половины дБ, [-24..+24] = [-12.0..+12.0] дБ.
-     * 0 = не откалибрована / нейтрально. 1 байт на станцию (2 КБ на 2048);
+     * 0 = не откалибрована / нейтрально. 1 байт на станцию (1 КиБ на 1024);
      * переживает перезагрузку в sidecar-файле store (station_id + trim). */
     int8_t lufs_trim_half_db;
 } omnia_radio_favorite_t;

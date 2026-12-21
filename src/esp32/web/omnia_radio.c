@@ -473,13 +473,20 @@ static int8_t lufs_trim_lookup(const char *url, bool *found)
     if (found) *found = false;
     const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
     if (!favorites || !url || !url[0]) return 0;
+    /* Под мьютексом store: httpd-задача может memmove-ать список
+     * (remove/move) прямо во время итерации. Лок рекурсивный — вызов из
+     * обработчика, уже держащего лок, безопасен. */
+    omnia_radio_favorites_store_lock();
+    int8_t trim = 0;
     for (size_t i = 0U; i < favorites->count; ++i) {
         if (strcmp(favorites->items[i].url, url) == 0) {
             if (found) *found = true;
-            return favorites->items[i].lufs_trim_half_db;
+            trim = favorites->items[i].lufs_trim_half_db;
+            break;
         }
     }
-    return 0;
+    omnia_radio_favorites_store_unlock();
+    return trim;
 }
 
 void omnia_radio_lufs_apply(void)

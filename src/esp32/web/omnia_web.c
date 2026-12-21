@@ -87,7 +87,9 @@ typedef struct {
     (OMNIA_RADIO_URL_CAP * 2U + OMNIA_RADIO_STATION_CAP * 2U + 128U)
 EXT_RAM_BSS_ATTR static radio_get_workspace_t s_radio_get_workspace;
 EXT_RAM_BSS_ATTR static char s_radio_post_body[OMNIA_WEB_RADIO_POST_BODY_CAP];
-EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_radio_favorites_work;
+/* Единственная RAM-копия списка живёт в store (s_favorites): рабочей
+ * дубль-копии s_radio_favorites_work больше нет — правки/импорт/JSON идут
+ * прямо по store под его мьютексом (см. h_radio_favorites_*). */
 EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_name_json[OMNIA_RADIO_STATION_CAP * 2U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_url_json[OMNIA_RADIO_URL_CAP * 2U];
@@ -1335,18 +1337,6 @@ static esp_err_t h_radio_get(httpd_req_t *req)
                                                 : send_err(req, OMNIA_WEB_ERR_AT32);
 }
 
-static bool radio_favorites_equal(const omnia_radio_favorites_t *a,
-                                  const omnia_radio_favorites_t *b)
-{
-    if (!a || !b || a->count != b->count) return false;
-    for (size_t i = 0U; i < a->count; ++i) {
-        if (strcmp(a->items[i].name, b->items[i].name) != 0 ||
-            strcmp(a->items[i].url, b->items[i].url) != 0 ||
-            a->items[i].starred != b->items[i].starred) return false;
-    }
-    return true;
-}
-
 static esp_err_t radio_favorites_send_item(httpd_req_t *req,
                                            const omnia_radio_favorite_t *item,
                                            bool leading_comma)
@@ -1485,6 +1475,11 @@ static esp_err_t radio_favorites_send_csv(httpd_req_t *req,
 
 static esp_err_t h_radio_favorites_get(httpd_req_t *req)
 {
+    /* Чтение без мьютекса store: структурные правки списка делает та же
+     * httpd-задача (сериализация задачей), а декодер в set_trim меняет
+     * только trim-байт — итерация по массиву безопасна. Держать лок во
+     * время chunked-отдачи нельзя: медленный клиент заблокировал бы
+     * декодер на секунды. */
     const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
     if (!favorites) return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
 
@@ -1534,36 +1529,51 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
         return send_err(req, OMNIA_WEB_ERR_SYNTAX);
     }
 
-    s_radio_favorites_work = *current;
+    /* Разбор и правка — по единственной RAM-копии списка (store) под его
+     * рекурсивным мьютексом: дублирующей рабочей копии s_radio_favorites_work
+     * больше нет. current указывает на статическую s_favorites — валиден и
+     * после unlock. При сбое разбора (replace мог частично переписать
+     * список) store_reload() откатывает активный слот Flash. */
     omnia_radio_favorite_request_t request = {0};
-    if (!omnia_radio_favorites_parse_request(body, (size_t)n, &request,
-                                              &s_radio_favorites_work)) {
+    omnia_radio_favorites_t *favorites = (omnia_radio_favorites_t *)current;
+    omnia_radio_favorites_store_lock();
+    if (!omnia_radio_favorites_parse_request(body, (size_t)n, &request, favorites)) {
+        (void)omnia_radio_favorites_store_reload();
+        omnia_radio_favorites_store_unlock();
         return send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_JSON\"}");
     }
 
     if (strcmp(request.action, "add") == 0) {
-        if (!omnia_radio_favorites_upsert(&s_radio_favorites_work,
-                                          request.name, request.url)) {
+        if (!omnia_radio_favorites_upsert(favorites, request.name, request.url)) {
+            omnia_radio_favorites_store_unlock();
             return send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}");
         }
     } else if (strcmp(request.action, "star") == 0) {
-        if (!omnia_radio_favorites_set_star(&s_radio_favorites_work, request.url, request.starred))
+        if (!omnia_radio_favorites_set_star(favorites, request.url, request.starred)) {
+            omnia_radio_favorites_store_unlock();
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+        }
     } else if (strcmp(request.action, "remove") == 0) {
-        if (!omnia_radio_favorites_remove(&s_radio_favorites_work, request.url))
+        if (!omnia_radio_favorites_remove(favorites, request.url)) {
+            omnia_radio_favorites_store_unlock();
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+        }
     } else if (strcmp(request.action, "rename") == 0) {
-        if (!omnia_radio_favorites_rename(&s_radio_favorites_work,
-                                          request.url, request.name))
+        if (!omnia_radio_favorites_rename(favorites, request.url, request.name)) {
+            omnia_radio_favorites_store_unlock();
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+        }
     } else if (strcmp(request.action, "move") == 0) {
-        /* Drag-and-drop: новый порядок уходит одной записью на Flash. */
-        if (!omnia_radio_favorites_move(&s_radio_favorites_work,
-                                        request.url, request.before))
+        /* Drag-and-drop: компактный сдвиг элементов внутри единственной
+         * копии (memmove в модели), новый порядок уходит одной записью. */
+        if (!omnia_radio_favorites_move(favorites, request.url, request.before)) {
+            omnia_radio_favorites_store_unlock();
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+        }
     } else if (strcmp(request.action, "lufs") == 0) {
-        /* LUFS-trim: пишется компактным sidecar-файлом (≤18 КиБ), полный
+        /* LUFS-trim: пишется компактным sidecar-файлом (≤9 КиБ), полный
          * перезапись плейлиста не нужен — и эфир не подвисает. */
+        omnia_radio_favorites_store_unlock();
         const esp_err_t trim_err = omnia_radio_favorites_store_set_trim(
             request.url, (int8_t)request.trim_half_db);
         if (trim_err == ESP_ERR_NOT_FOUND)
@@ -1582,23 +1592,24 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             ? send_json(req, 200, response)
             : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     } else if (strcmp(request.action, "clear") == 0) {
-        memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
+        memset(favorites, 0, sizeof(*favorites));
     } else if (strcmp(request.action, "replace") != 0) {
+        omnia_radio_favorites_store_unlock();
         return send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_ACTION\"}");
     }
+    /* Правка успешна — отдаём лок ДО flash-записи: список в RAM уже
+     * консистентен, а запись сотен КиБ не должна блокировать декодер. */
+    omnia_radio_favorites_store_unlock();
 
-    if (!radio_favorites_equal(current, &s_radio_favorites_work)) {
-        const esp_err_t err = omnia_radio_favorites_store_save(&s_radio_favorites_work);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "cannot persist radio favorites: %s", esp_err_to_name(err));
-            return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
-        }
+    const esp_err_t err = omnia_radio_favorites_store_save(current);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cannot persist radio favorites: %s", esp_err_to_name(err));
+        return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
     }
     char response[72];
-    const omnia_radio_favorites_t *saved = omnia_radio_favorites_store_get();
     const int response_len = snprintf(response, sizeof(response),
                                       "{\"ok\":true,\"count\":%u}",
-                                      saved ? (unsigned)saved->count : 0U);
+                                      (unsigned)current->count);
     return response_len > 0 && (size_t)response_len < sizeof(response)
         ? send_json(req, 200, response)
         : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
@@ -1633,39 +1644,40 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
 
     /* Пакетный импорт: весь плейлист (.m3u/.m3u8/.json на сотни станций)
      * разбирается на устройстве одним запросом и сохраняется ОДНОЙ записью
-     * на Flash — никаких циклов по станциям с их таймаутами. */
+     * на Flash. Разбор идёт прямо по единственной RAM-копии под мьютексом
+     * store: merge-режиму рабочая копия не нужна (новые станции дописываются
+     * в конец), replace сбрасывает список — при сбое разбора store_reload()
+     * откатывает активный слот Flash. */
     bool too_many = false;
-    memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
-    size_t before = 0U;
-    bool parsed;
-    if (append) {
-        /* База merge-импорта — сохранённый плейлист (parse_playlist_merge
-         * не сбрасывает список и добавляет только отсутствующие URL). */
-        s_radio_favorites_work = *current;
-        before = current->count;
-        parsed = omnia_radio_favorites_parse_playlist_merge(
-            body, (size_t)n, &s_radio_favorites_work, &too_many);
-    } else {
-        parsed = omnia_radio_favorites_parse_playlist(body, (size_t)n,
-                                                      &s_radio_favorites_work,
-                                                      &too_many);
-    }
+    omnia_radio_favorites_t *favorites = (omnia_radio_favorites_t *)current;
+    omnia_radio_favorites_store_lock();
+    const size_t before = favorites->count;
+    const bool parsed = append
+        ? omnia_radio_favorites_parse_playlist_merge(
+              body, (size_t)n, favorites, &too_many)
+        : omnia_radio_favorites_parse_playlist(body, (size_t)n, favorites,
+                                               &too_many);
+    const size_t count = favorites->count;
+    const bool unchanged = append && count == before;
+    if (!parsed) (void)omnia_radio_favorites_store_reload();
+    omnia_radio_favorites_store_unlock();
     if (!parsed) {
         return too_many
             ? send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}")
             : send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_JSON\"}");
     }
-    if (radio_favorites_equal(current, &s_radio_favorites_work)) {
+
+    if (unchanged) {
         /* Нечего сохранять (импорт только дубликатов): отвечаем без записи. */
         char response[72];
         const int response_len = snprintf(response, sizeof(response),
                                           "{\"ok\":true,\"count\":%u,\"added\":%u}",
-                                          (unsigned)s_radio_favorites_work.count, 0U);
+                                          (unsigned)count, 0U);
         return response_len > 0 && (size_t)response_len < sizeof(response)
             ? send_json(req, 200, response)
             : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     }
-    const esp_err_t err = omnia_radio_favorites_store_save(&s_radio_favorites_work);
+    const esp_err_t err = omnia_radio_favorites_store_save(current);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "cannot persist imported favorites: %s", esp_err_to_name(err));
         return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
@@ -1673,8 +1685,8 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
     char response[72];
     const int response_len = snprintf(response, sizeof(response),
                                       "{\"ok\":true,\"count\":%u,\"added\":%u}",
-                                      (unsigned)s_radio_favorites_work.count,
-                                      (unsigned)(s_radio_favorites_work.count - before));
+                                      (unsigned)count,
+                                      (unsigned)(append ? count - before : count));
     return response_len > 0 && (size_t)response_len < sizeof(response)
         ? send_json(req, 200, response)
         : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");

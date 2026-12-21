@@ -336,11 +336,18 @@ class ProjectContract(unittest.TestCase):
         favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
         favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
-        # Флагманская ёмкость избранного: 2048 станций в Octal PSRAM,
-        # без искусственного потолка и без роста внутренней SRAM/NVS.
-        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         2048U', favorites_h)
+        # Компактный плейлист: 1024 станции × 482 Б ≈ 0.5 МиБ статики
+        # в Octal PSRAM (запас ~2.5–3.0 МиБ под будущий USB/SD-плейлист),
+        # тело импорта 128 КиБ; без роста внутренней SRAM/NVS.
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         1024U', favorites_h)
+        self.assertNotIn('OMNIA_RADIO_FAVORITES_MAX         2048U', favorites_h)
         self.assertNotIn('OMNIA_RADIO_FAVORITES_MAX          50U', favorites_h)
-        self.assertIn('OMNIA_RADIO_FAVORITES_JSON_MAX (512U * 1024U)', favorites_h)
+        self.assertIn('OMNIA_RADIO_FAVORITES_JSON_MAX      131072U', favorites_h)
+        self.assertIn('OMNIA_RADIO_FAV_NAME_CAP             96U', favorites_h)
+        self.assertIn('OMNIA_RADIO_FAV_URL_CAP             384U', favorites_h)
+        # Рабочие буферы активного HTTP-запроса/редиректа не тронуты.
+        parser_h = (ROOT / 'src/esp32/web/omnia_radio_parser.h').read_text()
+        self.assertIn('#define OMNIA_RADIO_URL_CAP            1024U', parser_h)
         # Пакетный импорт: весь плейлист одним запросом, одна запись на Flash.
         self.assertIn('omnia_radio_favorites_parse_playlist', favorites)
         self.assertIn('"/api/radio/favorites/import"', web)
@@ -366,7 +373,7 @@ class ProjectContract(unittest.TestCase):
 
     def test_flagship_lufs_drag_drop_and_service_toggles(self):
         """Флагманский UX-пакет: панель диагностики, колесо громкости,
-        плейлист 2048, drag-and-drop, пальцевые скроллбары и
+        плейлист 1024, drag-and-drop, пальцевые скроллбары и
         LUFS-автоуровень (−18 LUFS, медиана 3×1.5 с, trim ±12 дБ)."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
@@ -395,9 +402,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('input.oninput({target: input})', ui)
         self.assertIn('if (e.target && e.target.id === "vol") return;', ui)
 
-        # 3) Плейлист 2048 в Octal PSRAM, импорт/экспорт JSON/M3U/CSV цел.
-        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         2048U', favorites_h)
-        self.assertIn('Плейлист · до 2048 станций', ui)
+        # 3) Плейлист 1024 в Octal PSRAM, импорт/экспорт JSON/M3U/CSV цел.
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         1024U', favorites_h)
+        self.assertIn('Плейлист · до 1024 станций', ui)
         self.assertIn('radioExport("m3u")', ui)
         self.assertIn('radioExport("json")', ui)
         self.assertIn('radioExport("csv")', ui)
@@ -474,14 +481,15 @@ class ProjectContract(unittest.TestCase):
 
     def test_favorites_ext_ram_bss_and_lufs_channels_hotfix(self):
         """Хотфикс внутренней SRAM и формулы BS.1770 (PR после #57):
-        1) все экземпляры omnia_radio_favorites_t и крупные буферы
-           избранного — строго EXT_RAM_BSS_ATTR (Octal PSRAM): ни один
-           массив на 2048 станций не живёт во внутренней .bss;
+        1) единственная копия omnia_radio_favorites_t и крупные буферы
+           избранного — строго EXT_RAM_BSS_ATTR (Octal PSRAM) под
+           мьютексом store; рабочая дубль-копия s_radio_favorites_work
+           удалена, массива на 2048 станций больше нет;
         2) LUFS-метер хранит число каналов и делит sumsq на
            fed_frames × channels (ITU-R BS.1770) — без завышения
            стерео-уровня на 10·log10(2) = +3.01 дБ;
         3) CI проверяет линковку/map-файл (scripts/check_esp32_map.py):
-           .dram0.bss в бюджете уровня PR #56, буферы в .ext_ram.bss.
+           .dram0.bss в бюджете уровня PR #56, .ext_ram.bss ≤ 2.2 МБ.
         """
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
@@ -491,16 +499,24 @@ class ProjectContract(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/build.yml').read_text()
         checker = (ROOT / 'scripts/check_esp32_map.py').read_text()
 
-        # 1) Хранилище избранного, рабочая копия и тело импорта — в PSRAM.
+        # 1) Хранилище избранного и тело импорта — в PSRAM; рабочая
+        # дубль-копия s_radio_favorites_work удалена: единственный список
+        # живёт в store, правки/импорт/JSON идут по нему под мьютексом.
+        store_h = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.h').read_text()
         self.assertIn(
             'EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;',
             store)
-        self.assertIn(
-            'EXT_RAM_BSS_ATTR static omnia_radio_favorites_t '
-            's_radio_favorites_work;', web)
+        self.assertNotIn('omnia_radio_favorites_t s_radio_favorites_work', web)
         self.assertIn(
             'EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body'
             '[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];', web)
+        # Рекурсивный мьютекс store (httpd-задача против декодера) и
+        # откат RAM-копии из активного слота после сбоя разбора.
+        self.assertIn('void omnia_radio_favorites_store_lock(void);', store_h)
+        self.assertIn('esp_err_t omnia_radio_favorites_store_reload(void);', store_h)
+        self.assertIn('xSemaphoreCreateRecursiveMutexStatic', store)
+        self.assertIn('omnia_radio_favorites_store_lock();', web)
+        self.assertIn('omnia_radio_favorites_store_reload();', web)
         # Ни один файловый экземпляр списка в src/esp32 не может остаться
         # в обычной .bss: объявление без атрибута на той же строке — фейл.
         decl = re.compile(r'\bomnia_radio_favorites_t\s+\w+\s*;')
@@ -536,9 +552,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('scripts/check_esp32_map.py', workflow)
         self.assertIn('python3 scripts/check_esp32_map.py build', workflow)
         self.assertIn('DRAM0_BSS_BUDGET', checker)
-        self.assertIn('EXT_RAM_BSS_MIN', checker)
+        self.assertIn('EXT_RAM_BSS_MAX', checker)
+        self.assertNotIn('EXT_RAM_BSS_MIN', checker)
         self.assertIn('"s_favorites"', checker)
-        self.assertIn('"s_radio_favorites_work"', checker)
+        self.assertNotIn('"s_radio_favorites_work"', checker)
         # Локация символов — по .symtab ELF (GNU ld map не печатает
         # статику): скрипт парсит ELF без сторонних зависимостей.
         self.assertIn('def parse_elf', checker)
@@ -768,7 +785,11 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('block_bytes - offset', audio)
         self.assertIn('RADIO_FAVORITES_VERSION 2U', store)
         self.assertIn('get_le16(&header[8]) != 1U', store)
-        self.assertIn('favorites_checksum(out, version)', store)
+        # Запись шлёт структурную чек-сумму, загрузка сверяет её по сырым
+        # байтам файла (streaming): старые слоты с длинными URL проходят
+        # проверку целостности при компактной записи 384 Б.
+        self.assertIn('favorites_checksum(favorites, RADIO_FAVORITES_VERSION)', store)
+        self.assertIn('hash != expected_checksum', store)
         self.assertIn('strcmp(request.action, "star")', web)
         self.assertIn('item->starred ?', web)
         for token in ('role="tablist"', 'role="tabpanel"', 'aria-controls="radioSearchPanel"',
@@ -1133,7 +1154,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('0xcbf29ce484222325', station_id_h)
         # /api/radio и свежая ветка /api/state несут идентичность станции.
         radio_get = web[web.index('static esp_err_t h_radio_get('):
-                        web.index('static bool radio_favorites_equal(')]
+                        web.index('static esp_err_t h_radio_favorites_get(')]
         self.assertIn('requested_url\\":\\"%s\\",\\"station_id\\":\\"%s', radio_get)
         self.assertIn('station_id', radio_get)
         self.assertIn('omnia_radio_get_identity(radio_requested_raw', web)

@@ -486,7 +486,7 @@
       <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
     </div>
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
-    <div class="note">Плейлист · до 2048 станций. Нажмите строку для запуска эфира;
+    <div class="note">Плейлист · до 1024 станций. Нажмите строку для запуска эфира;
       тяните за ручку <b>⋮⋮</b> слева, чтобы менять порядок.</div>
     <div class="favorite-actions">
       <button id="radioExportJson">Экспорт JSON</button>
@@ -897,11 +897,11 @@ async function api(path, body, timeoutMs=8000, raw=false){
       UNSUPPORTED: "не поддерживается этой прошивкой",
       AT32_TIMEOUT: "AT32 не ответил",
       AT32_REJECTED: "AT32 отклонил команду",
-      FAVORITES_FULL: "список избранного заполнен (512 станций)",
+      FAVORITES_FULL: "список избранного заполнен (1024 станции)",
       FAVORITE_NOT_FOUND: "станция уже удалена",
       FAVORITES_STORAGE_ERROR: "не удалось сохранить избранное во флеш-память",
       STORAGE_UNAVAILABLE: "хранилище избранного недоступно",
-      IMPORT_TOO_LARGE: "файл импорта слишком велик (лимит 256 КиБ)",
+      IMPORT_TOO_LARGE: "файл импорта слишком велик (лимит 128 КиБ)",
       INVALID_FAVORITES_JSON: "некорректный файл станций",
       BAD_JSON: "некорректный запрос"
     }[code] || code;
@@ -1753,7 +1753,7 @@ function radioCsvHasUrlColumn(text){
  * одной записью на Flash. Никаких циклов «по станции за запрос» с их
  * таймаутами и искусственных потолков в 50 станций. */
 async function radioImportFile(file){
-  if (file.size > 256 * 1024) throw new Error("Файл превышает лимит 256 КиБ");
+  if (file.size > 128 * 1024) throw new Error("Файл превышает лимит 128 КиБ");
   const text = await file.text();
   if (!text.trim()) throw new Error("Файл пуст");
   if (/\.csv$/i.test(file.name || "") && !/^\s*(#|\[|\{)/.test(text) &&

@@ -6,6 +6,46 @@
 
 static omnia_radio_favorites_t list, loaded;
 
+/* Старый слот с URL длиннее компактной записи (500 Б > FAV_URL_CAP 384):
+ * контрольная сумма считается по СЫРЫМ байтам файла (streaming), поэтому
+ * целостность проходит, а в RAM сохранается усечение до 383 Б — плейлист
+ * не теряется целиком. */
+static void legacy_long_url_fixture(void)
+{
+    char url[501];
+    memcpy(url, "https://long.example/stream?q=", 30);
+    memset(url + 30, 'a', 500 - 30);
+    url[500] = '\0';
+    const char *name = "Long One";
+    const size_t n = strlen(name), u = strlen(url);
+
+    uint8_t lengths[4];
+    put_le16(lengths, (uint16_t)n);
+    put_le16(lengths + 2, (uint16_t)u);
+    uint32_t hash = 2166136261U;
+    hash = hash_byte(hash, 1U); /* count = 1 (LE u16) */
+    hash = hash_byte(hash, 0U);
+    hash = hash_byte(hash, 1U); /* star = 1 (v2) */
+    for (size_t i = 0; i < 4; ++i) hash = hash_byte(hash, lengths[i]);
+    for (size_t i = 0; i < n; ++i) hash = hash_byte(hash, (uint8_t)name[i]);
+    for (size_t i = 0; i < u; ++i) hash = hash_byte(hash, (uint8_t)url[i]);
+
+    uint8_t header[RADIO_FAVORITES_HEADER_SIZE] = {0};
+    memcpy(header, s_magic, sizeof(s_magic));
+    put_le16(header + 8, RADIO_FAVORITES_VERSION);
+    put_le16(header + 10, 1);
+    put_le32(header + 12, 77);
+    put_le32(header + 16, hash);
+    FILE *file = fopen(RADIO_FAVORITES_SLOT0, "wb");
+    assert(file && fwrite(header, 1, sizeof(header), file) == sizeof(header));
+    const uint8_t star = 1;
+    assert(fwrite(&star, 1, 1, file) == 1);
+    assert(fwrite(lengths, 1, 4, file) == 4);
+    assert(fwrite(name, 1, n, file) == n);
+    assert(fwrite(url, 1, u, file) == u);
+    assert(fclose(file) == 0);
+}
+
 static void legacy_fixture(void)
 {
     uint8_t header[RADIO_FAVORITES_HEADER_SIZE] = {0};
@@ -122,4 +162,24 @@ int main(void)
     (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     puts("[OK] LUFS sidecar: 9 B/запись, перезагрузка по hash, overlay после save");
+
+    /* ---- Старый длинный URL + откат RAM-копии через store_reload ---- */
+    legacy_long_url_fixture();
+    s_loaded = false;
+    assert(omnia_radio_favorites_store_init() == ESP_OK);
+    assert(s_generation == 77 && s_active_slot == 0);
+    const omnia_radio_favorites_t *cur = omnia_radio_favorites_store_get();
+    assert(cur && cur->count == 1 && cur->items[0].starred);
+    assert(strlen(cur->items[0].url) == OMNIA_RADIO_FAV_URL_CAP - 1U);
+    assert(strncmp(cur->items[0].url, "https://long.example/stream?q=", 30) == 0);
+    for (size_t i = 30; i < OMNIA_RADIO_FAV_URL_CAP - 1U; ++i)
+        assert(cur->items[0].url[i] == 'a'); /* хвост усечён без мусора */
+    /* Имитация частично разобранного replace: счётчик обнулён, активный
+     * слот Flash не тронут — reload восстанавливает список. */
+    omnia_radio_favorites_t *live = (omnia_radio_favorites_t *)cur;
+    live->count = 0;
+    assert(omnia_radio_favorites_store_reload() == ESP_OK);
+    assert(live->count == 1 && live->items[0].starred);
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    puts("[OK] legacy long-URL slot: streaming checksum, усечение 383 Б, reload");
 }
