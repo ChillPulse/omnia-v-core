@@ -23,7 +23,8 @@
 #define RADIO_FAVORITES_HEADER_SIZE 20U
 #define RADIO_FAVORITES_VERSION 2U
 /* LUFS-sidecar: та же двухслотовая схема, но компактные записи
- * [station_id: u64][trim: i8] только для станций с ненулевой поправкой —
+ * [station_id: u64][trim: i8] только для ОТКАЛИБРОВАННЫХ станций (в т.ч.
+ * точный 0.0 дБ); маркер INT8_MAX («не откалибрована») не пишется —
  * ≤9 КиБ на 1024 станции, поэтому запись переживает стриминг. */
 #define RADIO_LUFS_SLOT0 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-0.bin"
 #define RADIO_LUFS_SLOT1 OMNIA_RADIO_STORAGE_PATH "/radio-lufs-1.bin"
@@ -186,20 +187,21 @@ done:
     return valid;
 }
 
-/* Запись sidecar из RAM-копии: только ненулевые trim текущего списка.
+/* Запись sidecar из RAM-копии: только откалиброванные trim текущего списка
+ * (все, кроме маркера INT8_MAX — 0.0 дБ пишется и переживает перезагрузку).
  * Порядок записей = порядок списка (и для checksum, и для файла). */
 static esp_err_t lufs_save(void)
 {
     uint16_t count = 0U;
     for (size_t i = 0U; i < s_favorites.count; ++i)
-        if (s_favorites.items[i].lufs_trim_half_db != 0) ++count;
+        if (s_favorites.items[i].lufs_trim_half_db != INT8_MAX) ++count;
 
     uint32_t hash = 2166136261U;
     hash = hash_byte(hash, (uint8_t)count);
     hash = hash_byte(hash, (uint8_t)(count >> 8U));
     for (size_t i = 0U; i < s_favorites.count; ++i) {
         const int8_t trim = s_favorites.items[i].lufs_trim_half_db;
-        if (trim == 0) continue;
+        if (trim == INT8_MAX) continue; /* ещё не откалибрована */
         uint8_t entry[RADIO_LUFS_ENTRY_SIZE];
         put_le64(entry, omnia_station_id_hash(s_favorites.items[i].url));
         entry[8] = (uint8_t)trim;
@@ -232,7 +234,7 @@ static esp_err_t lufs_save(void)
             ? 64U : (uint16_t)(count - written);
         for (size_t i = 0U; i < s_favorites.count && filled < take; ++i) {
             const int8_t trim = s_favorites.items[i].lufs_trim_half_db;
-            if (trim == 0) continue;
+            if (trim == INT8_MAX) continue; /* маркер в sidecar не пишется */
             if (seen >= written) {
                 put_le64(&entries[(size_t)filled * RADIO_LUFS_ENTRY_SIZE],
                          omnia_station_id_hash(s_favorites.items[i].url));
@@ -570,8 +572,8 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
     if (favorites != &s_favorites) s_favorites = *favorites;
     s_generation = next_generation;
     s_active_slot = target_slot;
-    /* Список мог прийти с нулевыми trim (replace-импорт) — заново накладываем
-     * sidecar: калибровка станций не теряется при реордерах/импортах. */
+    /* Список мог прийти с маркерами INT8_MAX (replace-импорт) — заново
+     * накладываем sidecar: калибровка станций не теряется при реордерах. */
     lufs_load();
     omnia_radio_favorites_store_unlock();
     ESP_LOGI(TAG, "saved %u radio favorites (generation %lu)",
@@ -582,7 +584,10 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
 esp_err_t omnia_radio_favorites_store_set_trim(const char *url, int8_t half_db)
 {
     if (!s_storage_ready || !s_loaded || !url || !url[0]) return ESP_ERR_INVALID_STATE;
-    if (half_db < OMNIA_LUFS_TRIM_MIN_HALF || half_db > OMNIA_LUFS_TRIM_MAX_HALF)
+    /* INT8_MAX (127) — маркер «сбросить калибровку»: в RAM станция становится
+     * неоткалиброванной, из sidecar её запись удаляется (см. lufs_save). */
+    if (half_db != INT8_MAX &&
+        (half_db < OMNIA_LUFS_TRIM_MIN_HALF || half_db > OMNIA_LUFS_TRIM_MAX_HALF))
         return ESP_ERR_INVALID_ARG;
     /* Под мьютексом: итерация по списку и trim-байт не должны наткнуться
      * на структурную правку (memmove/remove) из httpd-задачи, а запись

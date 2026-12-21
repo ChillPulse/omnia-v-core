@@ -20,10 +20,15 @@ extern "C" {
 /* Режим «Авто (по потоку, по умолчанию)» из Web-UI (NVS radio_buf_ms == 0):
  * радио применяет глубину по кодеку/битрейту первого кадра потока —
  * ≤192 kbps → 800 мс, 256–320 kbps → 1500 мс (BALANCED), Lossless FLAC
- * >700 kbps → 2400 мс; прочие значения → 1500 мс. */
-#define OMNIA_PCM_PREBUFFER_AUTO_MS         0U
-#define OMNIA_PCM_PREBUFFER_AUTO_LOW_MS     800U
-#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS    2400U
+ * >700 kbps → 2400 мс; прочие значения → 1500 мс.
+ * Дальний Hi-Res (Чили/Тасмания): полные 2400 мс не набираются в стартовый
+ * кап — ПЕРВИЧНЫЙ набор открывается на AUTO_FLAC_START_MS (1400 мс), кольцо
+ * продолжает фоновый набор до 2400 мс; после start_completed база поднимается
+ * до полной цели, поэтому underrun-восстановление идёт по 2400 мс. */
+#define OMNIA_PCM_PREBUFFER_AUTO_MS              0U
+#define OMNIA_PCM_PREBUFFER_AUTO_LOW_MS          800U
+#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS         2400U
+#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS   1400U
 /* Первый старт и каждый reset открывают звук сразу по выбранному
  * пользователем пресету (600/1500/2500 мс): принудительное занижение
  * стартового порога до 600 мс (старый «быстрый старт» с флагом

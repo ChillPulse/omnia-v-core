@@ -423,12 +423,25 @@ static void test_move_and_lufs_request(void)
         "\"starred\":true,\"trim\":3}";
     assert(!omnia_radio_favorites_parse_request(star_json, sizeof(star_json) - 1U,
                                                 &request, &items));
-    /* trim 0 = «не откалибрована» — валидное значение. */
+    /* trim 0 = легальная калибровка 0.0 дБ — валидное значение. */
     const char zero_json[] =
         "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":0}";
     assert(omnia_radio_favorites_parse_request(zero_json, sizeof(zero_json) - 1U,
                                                &request, &items));
     assert(request.trim_half_db == 0);
+    /* §Часть2: маркер INT8_MAX (127) = сброс калибровки — валиден;
+     * прочие значения вне ±24 (например 100) отвергаются. */
+    const char marker_json[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":127}";
+    assert(omnia_radio_favorites_parse_request(marker_json,
+                                               sizeof(marker_json) - 1U,
+                                               &request, &items));
+    assert(request.trim_half_db == INT8_MAX);
+    const char bad_json2[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":100}";
+    assert(!omnia_radio_favorites_parse_request(bad_json2,
+                                                sizeof(bad_json2) - 1U,
+                                                &request, &items));
     puts("[OK] Drag-and-drop move + LUFS-trim request validation");
 }
 

@@ -352,7 +352,8 @@ vm.runInContext(`(async () => {
   await radioFavoritesRefresh(); /* дождаться подтверждения move на сервере */
 
   /* LUFS-бейдж рядом со слайдером: −3.5 дБ виден, сброс — тоже;
-   * trim=0 (не откалибрована) — бейдж скрыт. */
+   * точные 0.0 дБ — легальная калибровка (видна); маркер 127 —
+   * «не откалибрована», бейдж скрыт (§Часть2). */
   const badgeStation = radioFavorites.find(s => s.url === 'https://first.example/x');
   badgeStation.lufs = -7;
   radioData = {state:'playing', station:badgeStation.name, url:badgeStation.url,
@@ -363,13 +364,18 @@ vm.runInContext(`(async () => {
   assert.equal($('lufsReset').classList.contains('hide'), false, 'reset button visible');
   badgeStation.lufs = 0;
   radioUpdateSelection();
+  assert.equal($('lufsBadge').classList.contains('hide'), false,
+    'calibrated 0.0 dB shows badge');
+  assert.ok($('lufsBadge').textContent.includes('0.0'), 'badge shows 0.0 дБ');
+  badgeStation.lufs = 127;
+  radioUpdateSelection();
   assert.equal($('lufsBadge').classList.contains('hide'), true,
-    'badge hidden for uncalibrated station');
+    'badge hidden for uncalibrated marker');
 
   /* Автоскан LUFS: авто-включает тумблер сервера, считает только
    * некалиброванные, прогресс «Сканирование: 0 / 1...», кнопка-стоп. */
   for (const s of radioFavorites) s.lufs = 5;
-  radioFavorites[0].lufs = 0;
+  radioFavorites[0].lufs = 127; /* маркер «не откалибрована» */
   $('radioLufsSw').checked = false;
   await radioLufsScanStart();
   assert.equal($('radioLufsSw').checked, true, 'scan auto-enables LUFS toggle');
