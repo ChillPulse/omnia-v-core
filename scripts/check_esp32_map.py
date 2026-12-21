@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверка линковки ESP32-S3 по map-файлу приложения (idf.py build).
+"""Проверка линковки ESP32-S3 по map-файлу и ELF приложения (idf.py build).
 
 Зачем: хотфикс внутренней SRAM после расширения плейлиста 512 → 2048
 станций. Контракт памяти, который держит CI:
@@ -7,34 +7,36 @@
 1) Крупные буферы плейлиста/радио живут строго в Octal PSRAM
    (.ext_ram.bss), а не во внутреннем .dram0.bss — включая обе копии
    omnia_radio_favorites_t (s_favorites, s_radio_favorites_work),
-   512-КиБ тело импорта и workspace httpd.
-2) Внутренний .dram0.bss не превышает уровень PR #56 (бюджет задан
-   DRAM0_BSS_BUDGET и фиксирует, что резерв INTERNAL >= 75 КБ /
-   DMA >= 68 КБ на старте не съеден статикой).
+   512-КиБ тело импорта и workspace httpd (проверяется по .symtab ELF —
+   GNU ld map не печатает локальные/статические символы).
+2) Внутренний .dram0.bss не превышает уровень PR #56: измерено на main
+   после #57 — 8800 Б; бюджет 32 КиБ фиксирует, что резерв
+   INTERNAL >= 75 КБ / DMA >= 68 КБ на старте не съеден статикой.
 
 Использование:
-    python3 scripts/check_esp32_map.py [путь ...]   # файл .map или каталог
+    python3 scripts/check_esp32_map.py [путь ...]   # .map/.elf или каталог
 
-Без сторонних зависимостей (парсинг текста GNU ld map). Размеры дублируются
-в ::notice::-аннотацию CI и в GITHUB_STEP_SUMMARY.
+Без сторонних зависимостей (парсинг текста GNU ld map + ELF-секций
+вручную). Результат дублируется в ::notice::-аннотацию CI и в
+GITHUB_STEP_SUMMARY.
 """
 import argparse
 import os
 import re
+import struct
 import sys
 
-# Уровень PR #56: крупная статика приложения уезжала в PSRAM ещё до #57,
-# текущий бюджет даёт небольшой запас и ловит регрессию класса
-# «2 МиБ избранного снова в .dram0.bss» (ссылка такой же величины
-# не пройдёт и линковкой — region overflow).
-DRAM0_BSS_BUDGET = 320 * 1024
+# Уровень PR #56 (измерено CI на main: .dram0.bss = 8800 Б). 32 КиБ —
+# запас на мелкие правки; любая крупная статика (класс «избранного в
+# .bss») бюджет провалит, а ссылка такой величины не пройдёт и линковкой.
+DRAM0_BSS_BUDGET = 32 * 1024
 # Обе копии omnia_radio_favorites_t (2 × ~2.19 МиБ) + 512 КиБ тела импорта
-# уже дают > 5 МиБ .ext_ram.bss; 4 МиБ — нижняя граница «крупные буферы
-# действительно в ext_ram», с запасом на будущие правки размеров.
+# дают > 5 МиБ .ext_ram.bss (факт CI: 5771692 Б); 4 МиБ — нижняя граница
+# «крупные буферы действительно в ext_ram» (одна копия + тело ≈ 3.1 МиБ
+# не проходит).
 EXT_RAM_BSS_MIN = 4 * 1024 * 1024
 
-# Символы, которые ОБЯЗАНЫ жить в .ext_ram.bss (проверка локации).
-# Имя берётся с префиксом: LTO может суффиксировать статику (foo.lto_priv.N).
+# Символы, которые ОБЯЗАНЫ жить в .ext_ram.bss (проверка по .symtab ELF).
 REQUIRED_IN_EXT_RAM = (
     "s_favorites",                    # omnia_radio_favorites_store.c
     "s_radio_favorites_work",         # omnia_web.c: рабочая копия списка
@@ -54,6 +56,14 @@ HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 MAP_HEADER = "Linker script and memory map"
 
+# ELF32/ELF64 константы.
+ELF_MAGIC = b"\x7fELF"
+SHT_SYMTAB = 2
+SHT_NOBITS = 8
+SHF_ALLOC = 0x2
+SHN_UNDEF = 0
+STT_SECTION = 3
+
 
 def _parse_size(token):
     """Размер секции в map печатается шестнадцатеричным (с 0x или без)."""
@@ -64,7 +74,11 @@ def _parse_size(token):
 
 def parse_map(text):
     """Возвращает (sizes, symbols): имена выходных секций → размер,
-    имена символов → имя выходной секции, в которой они лежат."""
+    имена символов → имя выходной секции, в которой они лежат.
+
+    Символы в map печатаются только для глобальных ссылок, поэтому
+    основная проверка локации выполняется по ELF (.symtab) — см.
+    parse_elf(); map даёт точные размеры секций."""
     idx = text.find(MAP_HEADER)
     if idx < 0:
         raise ValueError(f"в map-файле нет секции «{MAP_HEADER}»")
@@ -106,13 +120,103 @@ def parse_map(text):
     return sizes, symbols
 
 
+def parse_elf(path):
+    """Читает .symtab ELF (xtensa — ELF32 LE) и возвращает
+    {имя_символа: адрес} для определённых символов + список аллок-секций
+    [(имя, addr, addr+size), ...]. Без сторонних зависимостей."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data[:4] != ELF_MAGIC:
+        raise ValueError(f"{path}: это не ELF-файл")
+    elf_class = data[4]                    # 1=ELF32, 2=ELF64
+    endian = "<" if data[5] == 1 else ">"
+    if elf_class == 1:
+        e_shoff, = struct.unpack_from(endian + "I", data, 0x20)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            endian + "HHH", data, 0x2E)
+        sh_fmt = endian + "IIIIIIIIII"     # 10 полей × 4 Б
+        sh_sizeof = 40
+        sym_fmt = endian + "IIIBBH"        # st_name, st_value, st_size, ...
+        sym_sizeof = 16
+    elif elf_class == 2:
+        e_shoff, = struct.unpack_from(endian + "Q", data, 0x28)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            endian + "HHH", data, 0x3A)
+        sh_fmt = endian + "IIQQQQIIQQ"     # 64-бит: name,type,flags,addr,...
+        sh_sizeof = 64
+        sym_fmt = endian + "IBBHQQ"        # st_name, st_info, st_other, ...
+        sym_sizeof = 24
+    else:
+        raise ValueError(f"{path}: неподдерживаемый класс ELF {elf_class}")
+
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        fields = struct.unpack_from(sh_fmt, data, off)
+        if elf_class == 1:
+            (name, typ, flags, addr, offset, size, link, info,
+             align, entsize) = fields
+        else:
+            (name, typ, flags, addr, offset, size, link, info,
+             align, entsize) = fields
+        sections.append({
+            "name_off": name, "type": typ, "flags": flags,
+            "addr": addr, "offset": offset, "size": size, "link": link,
+            "entsize": entsize,
+        })
+
+    shstr = sections[e_shstrndx]
+    shstrtab = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+
+    def section_name(sec):
+        off = sec["name_off"]
+        end = shstrtab.find(b"\x00", off)
+        return shstrtab[off:end].decode("ascii", "replace")
+
+    alloc_sections = []
+    for sec in sections:
+        if sec["flags"] & SHF_ALLOC and sec["size"]:
+            alloc_sections.append(
+                (section_name(sec), sec["addr"], sec["addr"] + sec["size"]))
+
+    symbols = {}
+    for sec in sections:
+        if sec["type"] != SHT_SYMTAB:
+            continue
+        strtab = sections[sec["link"]]
+        strings = data[strtab["offset"]:strtab["offset"] + strtab["size"]]
+        count = sec["size"] // (sec["entsize"] or sym_sizeof)
+        for i in range(count):
+            off = sec["offset"] + i * (sec["entsize"] or sym_sizeof)
+            if elf_class == 1:
+                st_name, st_value, _st_size, _info, _other, st_shndx = \
+                    struct.unpack_from(sym_fmt, data, off)
+            else:
+                st_name, _info, _other, st_shndx, st_value, _st_size = \
+                    struct.unpack_from(sym_fmt, data, off)
+            if st_name == 0 or st_shndx == SHN_UNDEF:
+                continue
+            end = strings.find(b"\x00", st_name)
+            name = strings[st_name:end].decode("ascii", "replace")
+            if name:
+                symbols.setdefault(name, st_value)
+    return symbols, alloc_sections
+
+
 def find_symbol(symbols, required):
     """LTO может переименовать статику (suffix .lto_priv.N) — ищем по
-    префиксу; возвращает (имя, секция) или (None, None)."""
-    for name, section in symbols.items():
+    префиксу; возвращает (имя, адрес) или (None, None)."""
+    for name, addr in symbols.items():
         if name == required or name.startswith(required + "."):
-            return name, section
+            return name, addr
     return None, None
+
+
+def section_of(addr, alloc_sections):
+    for name, start, end in alloc_sections:
+        if start <= addr < end:
+            return name
+    return None
 
 
 def emit(line):
@@ -126,9 +230,9 @@ def emit(line):
             fh.write(line + "\n")
 
 
-def check(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        sizes, symbols = parse_map(fh.read())
+def check(map_path, elf_path=None):
+    with open(map_path, "r", encoding="utf-8", errors="replace") as fh:
+        sizes, map_symbols = parse_map(fh.read())
 
     problems = []
 
@@ -138,7 +242,8 @@ def check(path):
     elif dram0_bss > DRAM0_BSS_BUDGET:
         problems.append(
             f".dram0.bss = {dram0_bss} Б > бюджета {DRAM0_BSS_BUDGET} Б "
-            f"(уровень PR #56); внутренняя SRAM переполнена статикой")
+            f"(уровень PR #56, измерено 8800 Б); внутренняя SRAM переполнена "
+            "статикой")
 
     ext_bss = sizes.get(".ext_ram.bss")
     if ext_bss is None:
@@ -151,26 +256,42 @@ def check(path):
             "крупные буферы плейлиста не в Octal PSRAM")
 
     in_ext, not_found, wrong = [], [], []
-    for required in REQUIRED_IN_EXT_RAM:
-        name, section = find_symbol(symbols, required)
-        if name is None:
-            not_found.append(required)
-        elif section == ".ext_ram.bss":
-            in_ext.append(name)
-        else:
-            wrong.append(f"{name} → {section}")
+    if elf_path:
+        elf_symbols, alloc_sections = parse_elf(elf_path)
+        for required in REQUIRED_IN_EXT_RAM:
+            name, addr = find_symbol(elf_symbols, required)
+            if name is None:
+                not_found.append(required)
+                continue
+            section = section_of(addr, alloc_sections)
+            if section == ".ext_ram.bss":
+                in_ext.append(name)
+            else:
+                wrong.append(f"{name} → {section or f'адрес {addr:#x}'}")
+    else:
+        # Fallback: только глобальные символы из map (локальных там нет).
+        for required in REQUIRED_IN_EXT_RAM:
+            name, section = find_symbol(map_symbols, required)
+            if name is None:
+                not_found.append(required)
+            elif section == ".ext_ram.bss":
+                in_ext.append(name)
+            else:
+                wrong.append(f"{name} → {section}")
 
     if wrong:
         problems.append(
             "символы вне .ext_ram.bss (внутренняя SRAM!): " + ", ".join(wrong))
 
-    emit(f"map={os.path.basename(path)} .dram0.bss={dram0_bss} Б "
-         f"(бюджет {DRAM0_BSS_BUDGET} Б, уровень PR #56) "
+    dram0_data = sizes.get(".dram0.data")
+    emit(f"map={os.path.basename(map_path)} "
+         f".dram0.bss={dram0_bss} Б (бюджет {DRAM0_BSS_BUDGET} Б, "
+         f"уровень PR #56) .dram0.data={dram0_data} Б "
          f".ext_ram.bss={ext_bss} Б (минимум {EXT_RAM_BSS_MIN} Б) "
          f"ext_ram-символы: {len(in_ext)}/{len(REQUIRED_IN_EXT_RAM)}")
     if not_found:
-        emit("не найдены в map (LTO мог переименовать — не фатально): "
-             + ", ".join(not_found))
+        emit("не найдены в симтабле (имя могло быть переименовано — "
+             "не фатально): " + ", ".join(not_found))
 
     if problems:
         for problem in problems:
@@ -182,26 +303,33 @@ def check(path):
 
 
 def collect(paths):
-    maps = []
+    maps, elfs = [], []
     for path in paths:
         if os.path.isdir(path):
             for name in sorted(os.listdir(path)):
+                full = os.path.join(path, name)
+                if not os.path.isfile(full):
+                    continue
                 if name.endswith(".map") and "bootloader" not in name:
-                    maps.append(os.path.join(path, name))
+                    maps.append(full)
+                elif name.endswith(".elf") and "bootloader" not in name:
+                    elfs.append(full)
         elif path.endswith(".map"):
             maps.append(path)
+        elif path.endswith(".elf"):
+            elfs.append(path)
         else:
-            raise ValueError(f"ожидался файл .map или каталог: {path}")
-    return maps
+            raise ValueError(f"ожидался файл .map/.elf или каталог: {path}")
+    return maps, elfs
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", default=["build"],
-                        help="map-файлы или каталоги (по умолчанию: build)")
+                        help="map/elf-файлы или каталоги (по умолчанию: build)")
     args = parser.parse_args(argv)
     try:
-        maps = collect(args.paths)
+        maps, elfs = collect(args.paths)
     except ValueError as exc:
         print(f"::error title=ESP32 map check::{exc}", file=sys.stderr)
         return 2
@@ -209,10 +337,12 @@ def main(argv=None):
         print("::error title=ESP32 map check::map-файлы не найдены "
               "(idf.py build не создал build/*.map?)", file=sys.stderr)
         return 2
+    elf_by_dir = {os.path.dirname(p): p for p in elfs}
     status = 0
     for path in maps:
+        elf = elf_by_dir.get(os.path.dirname(path))
         try:
-            status = max(status, check(path))
+            status = max(status, check(path, elf))
         except (OSError, ValueError) as exc:
             print(f"::error title=ESP32 map check::{path}: {exc}",
                   file=sys.stderr)

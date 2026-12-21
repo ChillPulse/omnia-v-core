@@ -539,6 +539,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('EXT_RAM_BSS_MIN', checker)
         self.assertIn('"s_favorites"', checker)
         self.assertIn('"s_radio_favorites_work"', checker)
+        # Локация символов — по .symtab ELF (GNU ld map не печатает
+        # статику): скрипт парсит ELF без сторонних зависимостей.
+        self.assertIn('def parse_elf', checker)
+        self.assertIn('SHT_SYMTAB', checker)
 
     def test_radio_pipeline_decouples_http_decode_and_rebuffers_after_underrun(self):
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
