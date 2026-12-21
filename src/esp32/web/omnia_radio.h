@@ -61,4 +61,19 @@ void omnia_radio_get_custom(char *url, size_t url_cap, char *station, size_t sta
  * при подаче питания (autoplay). Пустая строка = станция ещё не запускалась. */
 void omnia_radio_get_last(char *url, size_t url_cap, char *station, size_t station_cap);
 
+/* LUFS-автоуровень (NVS radio_cfg/lufs_en; замер в декодере, trim — в
+ * sidecar-файле плейлиста). Включено по умолчанию? — НЕТ: выключено,
+ * пока пользователь не включил тумблер «Авто-уровень громкости (LUFS)». */
+bool omnia_radio_lufs_enabled(void);
+void omnia_radio_lufs_set_enabled(bool on);
+/* Активная поправка текущей станции в половинах дБ (0 — станция не в
+ * плейлисте / эфир не играет / не откалибрована). */
+int8_t omnia_radio_lufs_trim_half_db(void);
+/* Отправить SET_VOLUME AT32: volume_db = пользовательский ползунок,
+ * replaygain_db = clamp-итог поправки (см. omnia_lufs_replaygain_db). */
+void omnia_radio_lufs_apply(void);
+/* Смена trim извне (сброс в вебе): перечитать trim текущей станции из
+ * плейлиста и применить к тракту. */
+void omnia_radio_lufs_refresh(void);
+
 #endif

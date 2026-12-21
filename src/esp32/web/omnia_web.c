@@ -47,6 +47,7 @@
 #include "omnia_radio_favorites.h"
 #include "omnia_radio_favorites_store.h"
 #include "omnia_pcm_prebuffer.h"
+#include "omnia_lufs.h" /* clamp(user+trim): replaygain текущей станции */
 
 static const char *TAG = "omnia_web";
 
@@ -90,6 +91,10 @@ EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_radio_favorites_work;
 EXT_RAM_BSS_ATTR static char s_radio_favorites_post_body[OMNIA_RADIO_FAVORITES_JSON_MAX + 1U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_name_json[OMNIA_RADIO_STATION_CAP * 2U];
 EXT_RAM_BSS_ATTR static char s_radio_favorite_url_json[OMNIA_RADIO_URL_CAP * 2U];
+/* ?url=... (легкий ответ одного элемента для автоскана LUFS): буферы в
+ * Octal PSRAM — стек httpd и внутренний SRAM не растут. */
+EXT_RAM_BSS_ATTR static char s_favorites_query[OMNIA_RADIO_URL_CAP + 64U];
+EXT_RAM_BSS_ATTR static char s_favorites_url_filter[OMNIA_RADIO_URL_CAP];
 /* Строка CSV-экспорта (Этап 2.1): экранирование удваивает кавычки — ×2. */
 EXT_RAM_BSS_ATTR static char s_radio_favorites_csv_line[
     (OMNIA_RADIO_STATION_CAP + OMNIA_RADIO_URL_CAP) * 2U + 32U];
@@ -784,6 +789,10 @@ static esp_err_t h_volume(httpd_req_t *req)
     if (n < 0 || !omnia_web_parse_volume(body, (size_t)n, &v)) {
         return send_err(req, OMNIA_WEB_ERR_RANGE);
     }
+    /* LUFS: итог на AT32 = clamp(user + trim, -96, 0) — поправка станции
+     * едет через replaygain_db, ползунок пользователя не двигается. */
+    v.replaygain_db = omnia_lufs_replaygain_db(
+        v.volume_db, omnia_radio_lufs_trim_half_db());
     const esp_err_t err = post_cmd(req, OMNIA_CMD_SET_VOLUME, &v, sizeof(v));
     /* Последняя громкость пользователя — в NVS (дебаунс 1.5 с): на холодном
      * старте app_main() восстановит её ДО автозапуска. */
@@ -967,6 +976,29 @@ static esp_err_t h_radio_buffer(httpd_req_t *req)
     }
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"ms\":%u,\"mode\":\"%s\"}",
              (unsigned)ms, radio_buffer_mode_name(ms));
+    return send_json(req, 200, buf);
+}
+
+/* «Авто-уровень громкости (LUFS)»: NVS-флаг radio_cfg/lufs_en (чтение в
+ * GET, запись в POST); замер и trim — в omnia_radio.c / sidecar-файле. */
+static esp_err_t h_radio_lufs(httpd_req_t *req)
+{
+    char buf[64];
+    if (req->method == HTTP_GET) {
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"enabled\":%s}",
+                 omnia_radio_lufs_enabled() ? "true" : "false");
+        return send_json(req, 200, buf);
+    }
+    if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on = false;
+    if (n < 0 || !omnia_web_json_bool(body, (size_t)n, "enabled", &on))
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    omnia_radio_lufs_set_enabled(on);
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"enabled\":%s}",
+             on ? "true" : "false");
+    omnia_ws_notify();
     return send_json(req, 200, buf);
 }
 
@@ -1315,6 +1347,29 @@ static bool radio_favorites_equal(const omnia_radio_favorites_t *a,
     return true;
 }
 
+static esp_err_t radio_favorites_send_item(httpd_req_t *req,
+                                           const omnia_radio_favorite_t *item,
+                                           bool leading_comma)
+{
+    json_escape(item->name, s_radio_favorite_name_json,
+                sizeof(s_radio_favorite_name_json));
+    json_escape(item->url, s_radio_favorite_url_json,
+                sizeof(s_radio_favorite_url_json));
+    char tail[56];
+    const int tail_len = snprintf(tail, sizeof(tail),
+                                  item->starred ? "\",\"starred\":true,\"lufs\":%d}" :
+                                                  "\",\"starred\":false,\"lufs\":%d}",
+                                  (int)item->lufs_trim_half_db);
+    if (leading_comma && httpd_resp_sendstr_chunk(req, ",") != ESP_OK) return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "{\"name\":\"") != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, s_radio_favorite_name_json) != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, "\",\"url\":\"") != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, s_radio_favorite_url_json) != ESP_OK)
+        return ESP_FAIL;
+    return (tail_len > 0 && (size_t)tail_len < sizeof(tail))
+        ? httpd_resp_sendstr_chunk(req, tail) : ESP_FAIL;
+}
+
 static esp_err_t radio_favorites_send_json(httpd_req_t *req,
                                            const omnia_radio_favorites_t *favorites)
 {
@@ -1322,20 +1377,23 @@ static esp_err_t radio_favorites_send_json(httpd_req_t *req,
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (httpd_resp_sendstr_chunk(req, "{\"ok\":true,\"items\":[") != ESP_OK) return ESP_FAIL;
     for (size_t i = 0U; i < favorites->count; ++i) {
-        const omnia_radio_favorite_t *item = &favorites->items[i];
-        json_escape(item->name, s_radio_favorite_name_json,
-                    sizeof(s_radio_favorite_name_json));
-        json_escape(item->url, s_radio_favorite_url_json,
-                    sizeof(s_radio_favorite_url_json));
-        if ((i > 0U && httpd_resp_sendstr_chunk(req, ",") != ESP_OK) ||
-            httpd_resp_sendstr_chunk(req, "{\"name\":\"") != ESP_OK ||
-            httpd_resp_sendstr_chunk(req, s_radio_favorite_name_json) != ESP_OK ||
-            httpd_resp_sendstr_chunk(req, "\",\"url\":\"") != ESP_OK ||
-            httpd_resp_sendstr_chunk(req, s_radio_favorite_url_json) != ESP_OK ||
-            httpd_resp_sendstr_chunk(req, item->starred ? "\",\"starred\":true}" :
-                                      "\",\"starred\":false}") != ESP_OK) return ESP_FAIL;
+        if (radio_favorites_send_item(req, &favorites->items[i], i > 0U) != ESP_OK)
+            return ESP_FAIL;
     }
     if (httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0U);
+}
+
+/* Один станция для ?url=...: лёгкий ответ «Автоскана LUFS» (опрос trim
+ * одной станции вместо сотен килобайт всего плейлиста). */
+static esp_err_t radio_favorites_send_one(httpd_req_t *req,
+                                          const omnia_radio_favorite_t *item)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (httpd_resp_sendstr_chunk(req, "{\"ok\":true,\"items\":[") != ESP_OK ||
+        radio_favorites_send_item(req, item, false) != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
     return httpd_resp_send_chunk(req, NULL, 0U);
 }
 
@@ -1430,10 +1488,30 @@ static esp_err_t h_radio_favorites_get(httpd_req_t *req)
     const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
     if (!favorites) return send_json(req, 503, "{\"ok\":false,\"error\":\"STORAGE_UNAVAILABLE\"}");
 
-    char query[32] = {0};
+    s_favorites_query[0] = '\0';
+    s_favorites_url_filter[0] = '\0';
     char format[12] = {0};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK)
-        (void)httpd_query_key_value(query, "format", format, sizeof(format));
+    if (httpd_req_get_url_query_str(req, s_favorites_query,
+                                    sizeof(s_favorites_query)) == ESP_OK) {
+        (void)httpd_query_key_value(s_favorites_query, "format", format,
+                                    sizeof(format));
+        (void)httpd_query_key_value(s_favorites_query, "url",
+                                    s_favorites_url_filter,
+                                    sizeof(s_favorites_url_filter));
+    }
+    if (s_favorites_url_filter[0]) {
+        /* Опрос одной станции (автоскан LUFS): пустые items = ещё не
+         * откалибрована / станции нет в плейлисте. */
+        for (size_t i = 0U; i < favorites->count; ++i) {
+            if (strcmp(favorites->items[i].url, s_favorites_url_filter) == 0)
+                return radio_favorites_send_one(req, &favorites->items[i]);
+        }
+        httpd_resp_set_type(req, "application/json; charset=utf-8");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        if (httpd_resp_sendstr_chunk(req, "{\"ok\":true,\"items\":[]}") != ESP_OK)
+            return ESP_FAIL;
+        return httpd_resp_send_chunk(req, NULL, 0U);
+    }
     if (strcmp(format, "m3u") == 0) return radio_favorites_send_m3u(req, favorites);
     if (strcmp(format, "csv") == 0) return radio_favorites_send_csv(req, favorites);
     if (strcmp(format, "json") == 0)
@@ -1478,6 +1556,31 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
         if (!omnia_radio_favorites_rename(&s_radio_favorites_work,
                                           request.url, request.name))
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+    } else if (strcmp(request.action, "move") == 0) {
+        /* Drag-and-drop: новый порядок уходит одной записью на Flash. */
+        if (!omnia_radio_favorites_move(&s_radio_favorites_work,
+                                        request.url, request.before))
+            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+    } else if (strcmp(request.action, "lufs") == 0) {
+        /* LUFS-trim: пишется компактным sidecar-файлом (≤18 КиБ), полный
+         * перезапись плейлиста не нужен — и эфир не подвисает. */
+        const esp_err_t trim_err = omnia_radio_favorites_store_set_trim(
+            request.url, (int8_t)request.trim_half_db);
+        if (trim_err == ESP_ERR_NOT_FOUND)
+            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+        if (trim_err != ESP_OK) {
+            ESP_LOGE(TAG, "cannot persist LUFS trim: %s", esp_err_to_name(trim_err));
+            return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
+        }
+        omnia_radio_lufs_refresh(); /* новый trim — сразу на тракт */
+        char response[72];
+        const omnia_radio_favorites_t *saved = omnia_radio_favorites_store_get();
+        const int response_len = snprintf(response, sizeof(response),
+                                          "{\"ok\":true,\"count\":%u}",
+                                          saved ? (unsigned)saved->count : 0U);
+        return response_len > 0 && (size_t)response_len < sizeof(response)
+            ? send_json(req, 200, response)
+            : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     } else if (strcmp(request.action, "clear") == 0) {
         memset(&s_radio_favorites_work, 0, sizeof(s_radio_favorites_work));
     } else if (strcmp(request.action, "replace") != 0) {
@@ -1698,6 +1801,8 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/diag/uart", .method = HTTP_POST,.handler = h_diag_uart,  .user_ctx = NULL },
         { .uri = "/api/radio/buffer", .method = HTTP_GET,  .handler = h_radio_buffer, .user_ctx = NULL },
         { .uri = "/api/radio/buffer", .method = HTTP_POST, .handler = h_radio_buffer, .user_ctx = NULL },
+        { .uri = "/api/radio/lufs",  .method = HTTP_GET,  .handler = h_radio_lufs,  .user_ctx = NULL },
+        { .uri = "/api/radio/lufs",  .method = HTTP_POST, .handler = h_radio_lufs,  .user_ctx = NULL },
         { .uri = "/api/tone",     .method = HTTP_POST, .handler = h_tone,       .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_GET,  .handler = h_radio_get, .user_ctx = NULL },
         { .uri = "/api/radio",    .method = HTTP_POST, .handler = h_radio_post,.user_ctx = NULL },

@@ -1,0 +1,160 @@
+/* Host test: header-only BS.1770 K-weighting + LUFS-trim math
+ * (src/esp32/web/omnia_lufs.h) — «Авто-уровень громкости (LUFS)»,
+ * цель −18.0 LUFS, шаг 0.5 дБ, диапазон ±12 дБ, ReplayGain для AT32. */
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "omnia_lufs.h"
+
+static void test_filter_design(void)
+{
+    omnia_lufs_meter_t m;
+    memset(&m, 0, sizeof(m));
+    omnia_lufs_meter_design(&m, 16000.0f);
+    /* 1.5 с × 16 кГц = 24000 кадров окна. */
+    assert(m.window_frames == 24000U);
+
+    /* Stage 1 high-shelf: на DC ровно 0 дБ (1.0), на Nyquist ровно +4 дБ
+     * (vh = 10^(3.99984385397/20) ≈ 1.5849) — аналитически из коэффициентов. */
+    const double shelf_dc = (m.shelf_b[0] + m.shelf_b[1] + m.shelf_b[2]) /
+                            (1.0 + (double)m.shelf_a[1] + (double)m.shelf_a[2]);
+    const double shelf_ny = (m.shelf_b[0] - m.shelf_b[1] + m.shelf_b[2]) /
+                            (1.0 - (double)m.shelf_a[1] + (double)m.shelf_a[2]);
+    assert(shelf_dc > 0.999 && shelf_dc < 1.001);
+    assert(shelf_ny > 1.57 && shelf_ny < 1.60);
+
+    /* Stage 2 RLB high-pass: на DC ≈ 0, на Nyquist ≈ 1. */
+    const double hp_dc = ((double)m.hp_b[0] + m.hp_b[1] + m.hp_b[2]) /
+                         (1.0 + (double)m.hp_a[1] + (double)m.hp_a[2]);
+    const double hp_ny = ((double)m.hp_b[0] - m.hp_b[1] + m.hp_b[2]) /
+                         (1.0 - (double)m.hp_a[1] + (double)m.hp_a[2]);
+    assert(fabs(hp_dc) < 1e-5);
+    assert(hp_ny > 0.99 && hp_ny < 1.01);
+
+    /* Смена частоты перепроектирует окно (катч-ап не валиден). */
+    omnia_lufs_meter_reset(&m, 44100.0f);
+    assert(m.window_frames == 66150U); /* 1.5 с × 44.1 кГц */
+}
+
+static void test_lufs_scale_and_median(void)
+{
+    /* Нормированная шкала BS.1770: полный синус (mean_sq 1.0) ≈ −0.691
+     * LUFS, полуватт (0.5) ≈ −3.70, тишина уходит ниже пола. */
+    omnia_lufs_meter_t m;
+    memset(&m, 0, sizeof(m));
+    m.window_frames = 1000U;
+    m.fed_frames = 1000U;
+    m.sumsq = 1.0 * 1000.0;
+    assert(fabs(omnia_lufs_meter_lufs(&m) - (-0.691f)) < 1e-4);
+    m.sumsq = 0.5 * 1000.0;
+    assert(fabs(omnia_lufs_meter_lufs(&m) - (-3.7013f)) < 1e-3);
+    m.sumsq = 0.0;
+    assert(omnia_lufs_meter_lufs(&m) <= OMNIA_LUFS_SILENCE_FLOOR);
+
+    /* Медиана трёх окон: порядок не важен. */
+    assert(omnia_lufs_median3(1.0f, 2.0f, 3.0f) == 2.0f);
+    assert(omnia_lufs_median3(3.0f, 1.0f, 2.0f) == 2.0f);
+    assert(omnia_lufs_median3(-4.0f, 4.0f, 0.0f) == 0.0f);
+    assert(omnia_lufs_median3(5.0f, 5.0f, -9.0f) == 5.0f);
+}
+
+static void test_trim_quantize_and_silence(void)
+{
+    /* Целевой −18 LUFS: станция громче (−14.3) → −3.7 дБ → −7 половин,
+     * квантование ровно 0.5 дБ (−14.0 → −4.0 дБ → −8 половин). */
+    assert(omnia_lufs_trim_half_db(-18.0f, -14.3f) == -7);
+    assert(omnia_lufs_trim_half_db(-18.0f, -14.0f) == -8);
+    /* Тише цели (−25) → +7 дБ → +14 половин. */
+    assert(omnia_lufs_trim_half_db(-18.0f, -25.0f) == 14);
+    /* Пересыщен / слишком тихо → clamp ±12 дБ (±24 половины). */
+    assert(omnia_lufs_trim_half_db(-18.0f, -30.0f) == OMNIA_LUFS_TRIM_MAX_HALF);
+    assert(omnia_lufs_trim_half_db(-18.0f, -5.0f) == OMNIA_LUFS_TRIM_MIN_HALF);
+    /* Окно тишины/обрыва не калибруется → 0 = «не откалибрована». */
+    assert(omnia_lufs_trim_half_db(-18.0f, OMNIA_LUFS_SILENCE_FLOOR) == 0);
+    assert(omnia_lufs_trim_half_db(-18.0f, -120.0f) == 0);
+
+    assert(omnia_lufs_trim_db(-7) == -3.5f);
+    assert(omnia_lufs_trim_db(0) == 0.0f);
+    assert(omnia_lufs_trim_db(24) == 12.0f);
+}
+
+static void test_replaygain_matches_spec(void)
+{
+    /* Спецификация: итог = clamp(user + trim, −96, 0); AT32 считает
+     * clamp(user + rg, −96, +6) — значит replaygain должен давать ровно
+     * это равенство для ВСЕХ пар ползунок×поправка, а сам rg ∈ [−12,+12]. */
+    for (double u = -96.0; u <= 1e-9; u += 0.5) {
+        for (int t = OMNIA_LUFS_TRIM_MIN_HALF; t <= OMNIA_LUFS_TRIM_MAX_HALF; ++t) {
+            const float rg = omnia_lufs_replaygain_db((float)u, (int8_t)t);
+            assert(rg >= -12.0f - 1e-4f && rg <= 12.0f + 1e-4f);
+            double total = (double)u + (double)rg;
+            if (total > 0.0) total = 0.0;
+            if (total < -96.0) total = -96.0;
+            double want = (double)u + t * 0.5;
+            if (want > 0.0) want = 0.0;
+            if (want < -96.0) want = -96.0;
+            assert(fabs(total - want) < 1e-6);
+        }
+    }
+    /* Ползунок НЕ двигается: −30 дБ + трим −7 половин (−3.5 дБ) →
+     * на канал ровно −3.5 дБ (поправка целиком уезжает в replaygain). */
+    assert(omnia_lufs_replaygain_db(-30.0f, -7) == -3.5f);
+    /* user+trim>0 → ужимаем до нуля (итог ровно 0 дБ). */
+    assert(omnia_lufs_replaygain_db(-3.0f, 10) == 3.0f);
+}
+
+static void test_meter_three_windows(void)
+{
+    omnia_lufs_meter_t m;
+    memset(&m, 0, sizeof(m));
+    omnia_lufs_meter_design(&m, 16000.0f);
+
+    /* Тишина: окно собирается, но уровень ниже пола → не валидно. */
+    static int32_t zeros[24000U * 2U];
+    omnia_lufs_meter_feed(&m, zeros, 24000U, 2U);
+    assert(omnia_lufs_meter_window_done(&m));
+    assert(!(omnia_lufs_meter_lufs(&m) > OMNIA_LUFS_SILENCE_FLOOR));
+    omnia_lufs_meter_restart_window(&m);
+    assert(!omnia_lufs_meter_window_done(&m));
+
+    /* Громкая сирена ±1e6 (K-weighted ≈ −60 LUFS): ровно 3 окна по 1.5 с,
+     * медиана → trim упирается в +12 дБ. */
+    static int32_t loud[24000U * 3U * 2U];
+    for (size_t i = 0U; i < 24000U * 3U; ++i) {
+        const int32_t v = (i & 1U) ? 1000000 : -1000000;
+        loud[i * 2U] = v;
+        loud[i * 2U + 1U] = v;
+    }
+    float windows[3];
+    unsigned n = 0U;
+    size_t off = 0U;
+    const size_t total = 24000U * 3U;
+    while (n < 3U && off < total) {
+        const uint32_t before = m.fed_frames;
+        omnia_lufs_meter_feed(&m, loud + off * 2U, total - off, 2U);
+        const uint32_t after = m.fed_frames;
+        off += (after > before) ? (size_t)(after - before) : (total - off);
+        if (!omnia_lufs_meter_window_done(&m)) break;
+        windows[n++] = omnia_lufs_meter_lufs(&m);
+        omnia_lufs_meter_restart_window(&m);
+    }
+    assert(n == 3U);
+    assert(windows[0] > OMNIA_LUFS_SILENCE_FLOOR);
+    assert(windows[1] > OMNIA_LUFS_SILENCE_FLOOR);
+    assert(windows[2] > OMNIA_LUFS_SILENCE_FLOOR);
+    const float median = omnia_lufs_median3(windows[0], windows[1], windows[2]);
+    assert(omnia_lufs_trim_half_db(OMNIA_LUFS_TARGET_DB, median) ==
+           OMNIA_LUFS_TRIM_MAX_HALF);
+}
+
+int main(void)
+{
+    test_filter_design();
+    test_lufs_scale_and_median();
+    test_trim_quantize_and_silence();
+    test_replaygain_matches_spec();
+    test_meter_three_windows();
+    puts("[OK] BS.1770 meter, median3, ±12 dB trim and ReplayGain invariant");
+    return 0;
+}

@@ -124,6 +124,22 @@
     text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
   .radio-entry-info small{font-size:11px;color:var(--dim)}
   .radio-entry button[aria-pressed="true"]{color:var(--acc)}
+  /* Нумерация строк: моноширинный префикс «1.» перед названием станции. */
+  .pl-num{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    color:var(--dim);font-size:12px;margin-right:6px;font-weight:400}
+  /* Ручка перетаскивания ⋮⋮ слева: широкий захват пальцем; pointer-события
+     (mouse + touch) и touch-action:none не уводят список в скролл. */
+  .radio-entry .pl-grip{flex:0 0 34px;width:34px;min-width:34px;height:40px;
+    padding:0;font-size:14px;letter-spacing:-1px;cursor:grab;touch-action:none;
+    background:transparent;border:1px solid var(--line);color:var(--dim)}
+  .radio-entry .pl-grip:active{cursor:grabbing;color:var(--acc);border-color:var(--acc)}
+  .radio-entry.drop-before{outline:2px dashed var(--acc);outline-offset:-2px}
+  /* Строка «Авто-уровень громкости (LUFS)» + автоскан в управлении плейлистом. */
+  .lufs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}
+  .lufs-row .sw{flex:0 0 auto}
+  #lufsBadge.lufs-active{border-color:var(--acc);color:#bfe8ff}
+  #lufsReset{flex:0 0 auto;width:30px;height:30px;padding:0;border-radius:9px;
+    font-size:13px}
   /* Компактный +/✓ справа от названия трека/станции (Apple Music/WiiM). */
   #radioNowAdd{min-width:40px;font-size:22px;flex:0 0 auto}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
@@ -209,10 +225,11 @@
   body[data-persona="daylight"] #osd{background:rgba(255,255,255,.93);border-color:#cfd8df}
   body[data-persona="daylight"] #osd .osd-head{color:#0a5f7d}
 
-  /* Скроллбар: на телефоне им не пользуются, но на ПК/планшете он должен быть
-     заметным и «толстым» — 14 px с контрастным бегунком и запасом по краю. */
+  /* Скроллбар пальцеориентированный: 12 px, scrollbar-width: auto и
+     контрастный бегунок — и для всей страницы, и для списка станций
+     (radio-scroll), чтобы листать пальцем и мышью. */
   html{scrollbar-width:auto;scrollbar-color:var(--acc) rgba(127,127,127,.18)}
-  ::-webkit-scrollbar{width:14px;height:14px}
+  ::-webkit-scrollbar{width:12px;height:12px}
   ::-webkit-scrollbar-track{background:rgba(127,127,127,.12);border-radius:8px}
   ::-webkit-scrollbar-thumb{background:var(--acc);border:3px solid transparent;
     background-clip:content-box;border-radius:8px;min-height:48px}
@@ -222,7 +239,7 @@
      «дорожку» прокрутки: жест по правому краю всегда попадает в скролл. */
   @media (pointer:coarse){
     html{scrollbar-width:auto}
-    ::-webkit-scrollbar{width:18px}
+    ::-webkit-scrollbar{width:12px}
   }
   .dsp-card.ready .badge{border-color:var(--acc);color:#bfe8ff}
   /* Метаданные трека: частота, кодек и честная цепочка сигнала (§5). */
@@ -294,13 +311,16 @@
   .meter i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#7ae0ff);
     border-radius:999px;width:0}
 
-  /* Аккуратный скроллбар: тонкий, появляется при наведении, не мешает на тач. */
-  *{scrollbar-width:thin;scrollbar-color:#31414f transparent}
-  ::-webkit-scrollbar{width:9px;height:9px}
-  ::-webkit-scrollbar-track{background:transparent}
-  ::-webkit-scrollbar-thumb{background:#2b3946;border-radius:999px;
-    border:2px solid var(--bg);background-clip:padding-box}
-  ::-webkit-scrollbar-thumb:hover{background:#3b4d5e;background-clip:padding-box}
+  /* Тот же пальцеориентированный скроллбар (12 px, auto) для всех
+     контейнеров, включая список станций radio-scroll: контрастный
+     бегунок виден на тёмном фоне и легко хватается пальцем/мышью. */
+  *{scrollbar-width:auto;scrollbar-color:#5f7c96 rgba(127,127,127,.15)}
+  ::-webkit-scrollbar{width:12px;height:12px}
+  ::-webkit-scrollbar-track{background:rgba(127,127,127,.10);border-radius:8px}
+  ::-webkit-scrollbar-thumb{background:#5f7c96;border-radius:999px;
+    border:3px solid transparent;background-clip:content-box;min-height:48px}
+  ::-webkit-scrollbar-thumb:hover{background:#7d9cb8;background-clip:content-box}
+  ::-webkit-scrollbar-thumb:active{background:var(--warn);background-clip:content-box}
 
   /* ---------- плавающий Live OSD-монитор ---------- */
   /* Плашка OSD перетаскиваемая: позиция задаётся через left/top в px,
@@ -426,6 +446,10 @@
   <section class="card">
     <div class="row vol-row">
       <div class="vol"><span id="volTxt">—</span><small>дБ</small></div>
+      <!-- LUFS: бейдж активной поправки станции (ползунок НЕ двигается) + сброс. -->
+      <span id="lufsBadge" class="badge hide" title="LUFS-поправка активной станции">LUFS 0.0 дБ</span>
+      <button id="lufsReset" class="hide" title="Сбросить LUFS-поправку станции"
+              aria-label="Сбросить LUFS-поправку станции">✕</button>
       <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
     </div>
   </section>
@@ -454,8 +478,16 @@
     </div>
     <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
     <label class="radio-filter"><input id="radioStarredOnly" type="checkbox"> Только избранные ★</label>
+    <label class="radio-filter"><input id="radioNumSw" type="checkbox"> Нумерация строк</label>
+    <!-- LUFS: авто-уровень громкости + автоскан некалиброванных станций. -->
+    <div class="lufs-row">
+      <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
+      <span class="note" style="margin:0">Авто-уровень громкости (LUFS, −18 LUFS)</span>
+      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
+    </div>
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
-    <div class="note">Плейлист · до 512 станций. Нажмите строку для запуска эфира.</div>
+    <div class="note">Плейлист · до 2048 станций. Нажмите строку для запуска эфира;
+      тяните за ручку <b>⋮⋮</b> слева, чтобы менять порядок.</div>
     <div class="favorite-actions">
       <button id="radioExportJson">Экспорт JSON</button>
       <button id="radioExportM3u">Экспорт M3U</button>
@@ -732,6 +764,18 @@
   </section>
 
   <section class="card">
+    <div class="mclk-row">
+      <div>
+        <div>Показывать панель диагностики</div>
+        <div class="note">По умолчанию выключена: свёрнутая панель не тратит
+          ресурсы браузера и WebSocket на постоянный опрос полей. Включается
+          только когда диагностика нужна (состояние — в localStorage).</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="diagPanelSw"><span></span></label>
+    </div>
+  </section>
+
+  <section class="card" id="diagPanel" hidden>
     <div class="lbl">Диагностика</div>
     <div class="kv"><span>Связь с аудиоядром (AT32, UART1)</span><b id="dBus">—</b></div>
     <div class="kv"><span>Канал состояния</span><b id="dTr">—</b></div>
@@ -1272,6 +1316,12 @@ function renderPlayer(){
 }
 
 /* ---------- Web-радио: UI получает каталог напрямую из браузера ---------- */
+/* Состояние флагманских UX-функций плейлиста: нумерация строк (localStorage)
+ * и автоскан LUFS с прогрессом «Сканирование: 12 / 48…». */
+let radioNumbering = false;
+try { radioNumbering = localStorage.getItem("omnia.num") === "1"; } catch(e){}
+let radioLufsScanState = null; /* {list, i, total, done, timer, startedAt} */
+
 function radioIsHttpUrl(value){
   try { const u = new URL(value); return u.protocol === "http:" || u.protocol === "https:"; }
   catch(e){ return false; }
@@ -1355,6 +1405,23 @@ function radioUpdateSelection(){
   now.setAttribute("aria-pressed", saved ? "true" : "false");
   now.title = saved ? "Убрать из плейлиста" : "Добавить в плейлист";
   now.setAttribute("aria-label", now.title);
+  /* LUFS-бейдж рядом со слайдером: показывает АКТИВНУЮ поправку станции
+   * из плейлиста (ползунок пользователя не двигается) + кнопку сброса. */
+  const lufsFav = url ? radioFavorites.find(item => item.url === url) : null;
+  const lufsHalf = (lufsFav && lufsFav.lufs) ? lufsFav.lufs : 0;
+  const badge = $("lufsBadge");
+  const reset = $("lufsReset");
+  if (badge){
+    const active = lufsHalf !== 0;
+    badge.classList.toggle("hide", !active);
+    badge.classList.toggle("lufs-active", active);
+    if (active){
+      const tenths = lufsHalf * 5;
+      badge.textContent = "LUFS " + (tenths > 0 ? "+" : "") +
+        (tenths / 10).toFixed(1) + " дБ";
+    }
+    if (reset) reset.classList.toggle("hide", !active);
+  }
 }
 function radioMakeEntry(name, detail, url){
   const row = document.createElement("div");
@@ -1425,6 +1492,78 @@ async function radioFavoritesRefresh(){
     radioUpdateSelection();
   } catch(e){ $("radioFavorites").textContent = "Плейлист пока недоступен: " + e.message; }
 }
+/* Drag-and-drop плейлиста: pointerdown/pointermove/pointerup ловят и мышь,
+ * и палец (touch-action:none на ручке ⋮⋮). Порядок уходит на сервер одной
+ * командой move и сохраняется в Flash; при фильтре «Только избранные ★»
+ * сопоставление идёт по URL, а не по позиции в видимом списке. */
+let radioDrag = null;
+function radioDragClear(){
+  if (!radioDrag) return;
+  radioDrag.row.classList.toggle("dragging", false);
+  if (radioDrag.marked) radioDrag.marked.classList.toggle("drop-before", false);
+  if (document.removeEventListener) {
+    document.removeEventListener("pointermove", radioDragMove);
+    document.removeEventListener("pointerup", radioDragEnd);
+    document.removeEventListener("pointercancel", radioDragEnd);
+  }
+  radioDrag = null;
+}
+function radioDragStart(event, station, row){
+  if (event.button !== undefined && event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  radioDrag = {station, row, box: $("radioFavorites"), marked: null};
+  row.classList.toggle("dragging", true);
+  try {
+    if (event.target && event.target.setPointerCapture && event.pointerId !== undefined)
+      event.target.setPointerCapture(event.pointerId);
+  } catch(e){ /* pointer capture недоступен — двигаемся без него */ }
+  if (document.addEventListener) {
+    document.addEventListener("pointermove", radioDragMove, {passive:false});
+    document.addEventListener("pointerup", radioDragEnd);
+    document.addEventListener("pointercancel", radioDragEnd);
+  }
+}
+function radioDragMove(event){
+  if (!radioDrag) return;
+  if (event.preventDefault) event.preventDefault();
+  const rows = Array.prototype.slice.call(radioDrag.box.children);
+  let before = null;
+  for (const r of rows){
+    if (r === radioDrag.row || !r.getBoundingClientRect) continue;
+    const rect = r.getBoundingClientRect();
+    if (event.clientY < rect.top + rect.height / 2){ before = r; break; }
+  }
+  if (radioDrag.marked !== before){
+    if (radioDrag.marked) radioDrag.marked.classList.toggle("drop-before", false);
+    radioDrag.marked = before;
+    if (before) before.classList.toggle("drop-before", true);
+  }
+}
+function radioDragEnd(event){
+  if (!radioDrag) return;
+  const station = radioDrag.station;
+  const target = radioDrag.marked;
+  radioDragClear();
+  if (event && event.preventDefault) event.preventDefault();
+  const arr = radioFavorites;
+  const from = arr.findIndex(s => s.url === station.url);
+  if (from < 0) return;
+  let beforeUrl = "";
+  if (target && target.dataset && target.dataset.url &&
+      target.dataset.url !== station.url) beforeUrl = target.dataset.url;
+  /* Оптимистичный локальный порядок + подтверждение на сервере (сервер при
+   * неизменном порядке пропишет запись на Flash — radio_favorites_equal). */
+  const moved = arr.splice(from, 1)[0];
+  if (beforeUrl){
+    const idx = arr.findIndex(s => s.url === beforeUrl);
+    arr.splice(idx < 0 ? arr.length : idx, 0, moved);
+  } else arr.push(moved);
+  radioFavoritesRender();
+  api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl})
+    .then(() => radioFavoritesRefresh())
+    .catch(e => { toast(e.message, "bad"); radioFavoritesRefresh(); });
+}
 function radioFavoritesRender(){
   const box = $("radioFavorites");
   box.textContent = "";
@@ -1432,9 +1571,21 @@ function radioFavoritesRender(){
     box.textContent = "Пока нет сохранённых станций.";
     return;
   }
-  for (const station of radioFavorites){
+  for (let idx = 0; idx < radioFavorites.length; ++idx){
+    const station = radioFavorites[idx];
     if ($("radioStarredOnly").checked && !station.starred) continue;
-    const row = radioMakeEntry(station.name, station.url, station.url);
+    /* Нумерация строк: моноширинный «1.» перед названием (опция в localStorage). */
+    const displayName = radioNumbering ? (idx + 1) + ". " + station.name : station.name;
+    const row = radioMakeEntry(displayName, station.url, station.url);
+    const grip = document.createElement("button");
+    grip.type = "button";
+    grip.className = "pl-grip";
+    grip.textContent = "⋮⋮";
+    grip.title = "Перетащить станцию";
+    grip.setAttribute("aria-label", "Перетащить: " + station.name);
+    grip.onclick = event => event.stopPropagation(); /* клик по ручке не играет */
+    grip.addEventListener("pointerdown", event => radioDragStart(event, station, row));
+    row.prepend(grip);
     const star = radioIcon(station.starred ? "★" : "☆", "Избранное: " + station.name, async () => {
       try {
         await api("/api/radio/favorites", {action:"star", url:station.url, starred:!station.starred});
@@ -1695,6 +1846,130 @@ $("radioClearFavorites").onclick = async () => {
     await radioFavoritesRefresh();
   } catch(e){ toast(e.message, "bad"); }
 };
+
+/* --- LUFS: тумблер авто-уровня, сброс поправки, нумерация, автоскан --- */
+(async () => {
+  try {
+    const r = await api("/api/radio/lufs");
+    if (r && typeof r.enabled === "boolean") $("radioLufsSw").checked = r.enabled;
+  } catch(e){ /* устройство недоступно — остаётся выключен */ }
+})();
+$("radioLufsSw").onchange = async e => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    await api("/api/radio/lufs", {enabled: want});
+    toast("Авто-уровень LUFS " + (want ? "включён (−18 LUFS)" : "выключен"), "good");
+  } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
+  finally { e.target.disabled = false; }
+};
+/* Сброс активной поправки: trim=0 на сервере, SET_VOLUME пересылается сразу. */
+$("lufsReset").onclick = async () => {
+  const data = radioData || {};
+  const url = data.requested_url || data.url ||
+    (radioLastSelection && radioLastSelection.url) || "";
+  if (!radioIsHttpUrl(url)) return;
+  try {
+    await api("/api/radio/favorites", {action:"lufs", url:url, trim:0});
+    await radioFavoritesRefresh();
+    toast("LUFS-поправка сброшена", "good");
+  } catch(e){ toast(e.message, "bad"); }
+};
+/* Нумерация строк: моноширинный «1.» перед названием; состояние в localStorage. */
+$("radioNumSw").checked = radioNumbering;
+$("radioNumSw").onchange = e => {
+  radioNumbering = !!e.target.checked;
+  try { localStorage.setItem("omnia.num", radioNumbering ? "1" : "0"); } catch(err){}
+  radioFavoritesRender();
+};
+
+function radioLufsScanButton(){
+  const st = radioLufsScanState;
+  $("radioLufsScan").textContent = st
+    ? "Сканирование: " + st.done + " / " + st.total + "..."
+    : "Автоскан LUFS";
+}
+async function radioLufsScanFinish(completed, note){
+  const st = radioLufsScanState;
+  if (!st) return;
+  try { clearInterval(st.timer); } catch(e){ /* харнесс без clearInterval */ }
+  radioLufsScanState = null;
+  await radioFavoritesRefresh();
+  if (completed){ try { await radioControl("stop"); } catch(e){} }
+  radioLufsScanButton();
+  toast(note, completed ? "good" : "");
+}
+function radioLufsScanAdvance(){
+  const st = radioLufsScanState;
+  if (!st) return;
+  ++st.done;
+  ++st.i;
+  if (st.i >= st.list.length){
+    void radioLufsScanFinish(true, "Скан LUFS завершён: " + st.done + " / " + st.total);
+    return;
+  }
+  radioLufsScanButton();
+  radioLufsScanNext();
+}
+function radioLufsScanNext(){
+  const st = radioLufsScanState;
+  if (!st) return;
+  if (st.i >= st.list.length){
+    void radioLufsScanFinish(true, "Скан LUFS завершён: " + st.done + " / " + st.total);
+    return;
+  }
+  const s = st.list[st.i];
+  st.startedAt = Date.now();
+  void radioPlay(s.url, s.name, false);
+}
+async function radioLufsScanStart(){
+  if (radioLufsScanState) return;
+  if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
+  const list = radioFavorites.filter(s => !s.lufs);
+  if (!list.length){ toast("Все станции уже откалиброваны", "good"); return; }
+  if (!$("radioLufsSw").checked){
+    /* Замер идёт только при включённом авто-уровне — включаем его сами. */
+    try { await api("/api/radio/lufs", {enabled:true}); }
+    catch(e){ toast(e.message, "bad"); return; }
+    $("radioLufsSw").checked = true;
+  }
+  radioLufsScanState = {list:list, i:0, total:list.length, done:0,
+                        timer:0, startedAt:0};
+  radioLufsScanButton();
+  radioLufsScanNext();
+  radioLufsScanState.timer = setInterval(() => {
+    const st = radioLufsScanState;
+    if (!st) return;
+    const s = st.list[st.i];
+    if (!s) return;
+    const timedOut = Date.now() - st.startedAt > 15000;
+    /* Лёгкий опрос trim ОДНОЙ станции (?url=) вместо всего плейлиста. */
+    api("/api/radio/favorites?url=" + encodeURIComponent(s.url))
+      .then(r => {
+        const item = r && r.items && r.items[0];
+        if (item && item.lufs) radioLufsScanAdvance();
+        else if (timedOut){
+          toast("Станция не ответила — пропускаем", "");
+          radioLufsScanAdvance();
+        } else radioLufsScanButton();
+      })
+      .catch(() => { if (timedOut) radioLufsScanAdvance(); });
+  }, 1000);
+}
+$("radioLufsScan").onclick = () => {
+  if (radioLufsScanState){
+    const st = radioLufsScanState;
+    try { clearInterval(st.timer); } catch(e){}
+    radioLufsScanState = null;
+    radioLufsScanButton();
+    void radioControl("stop");
+    toast("Скан LUFS остановлен: " + st.done + " / " + st.total, "");
+  } else {
+    void radioLufsScanStart();
+  }
+};
+radioLufsScanButton();
+
 radioFavoritesRefresh();
 setInterval(radioRefresh, 2000);
 
@@ -1730,8 +2005,27 @@ function renderBacklight(){
   $("blNote").classList.toggle("warn", !applied);
 }
 
+/* Панель «Диагностика» Сервисного меню включается тумблером; по умолчанию
+ * выключена — renderDiag() не пишет в DOM, пока панель не нужна (WebSocket
+ * и HTTP-фолбэк при этом продолжают нести состояние плеера). */
+let diagPanelOn = false;
+try { diagPanelOn = localStorage.getItem("omnia.diagPanel") === "1"; } catch(e){}
+function diagPanelApply(){
+  const panel = $("diagPanel");
+  if (panel) panel.hidden = !diagPanelOn;
+  const sw = $("diagPanelSw");
+  if (sw) sw.checked = diagPanelOn;
+  if (diagPanelOn) renderDiag(); /* включили — сразу свежие поля */
+}
+if ($("diagPanelSw")) $("diagPanelSw").onchange = e => {
+  diagPanelOn = !!e.target.checked;
+  try { localStorage.setItem("omnia.diagPanel", diagPanelOn ? "1" : "0"); } catch(e){}
+  if (diagPanelOn) renderDiag();
+};
+
 /* Диагностика «Сервисного меню»: здесь AT32 упоминается явно. */
 function renderDiag(){
+  if (!diagPanelOn) return;   /* панель свёрнута — поля не опрашиваем */
   const on = !!(state && state.online);
   const sys = (state && state.sys) || {};
   $("dBus").textContent = on ? "AT32 отвечает" : "AT32 не отвечает";
@@ -2020,6 +2314,28 @@ function scheduleVolumeDuringDrag(){
       .catch(() => { volAckPending = false; volAckReceived = false; });
   }, 120);
 }
+
+/* Колесо мыши на ползунке громкости и его контейнере: вверх = +0.5 дБ,
+ * вниз = −0.5 дБ (шаг слайдера), с обычным сохранением в NVS через тот же
+ * дебаунс-путь. passive:false обязателен — иначе страница прокручивается
+ * под ползунком. Контейнер игнорирует событие самого input (оно уже
+ * обработано и всплывает сюда), чтобы шаг не удваивался. */
+function volumeWheelStep(e){
+  e.preventDefault();
+  const input = $("vol");
+  const cur = Number(input.value);
+  const raw = cur + (e.deltaY < 0 ? 0.5 : -0.5);
+  const next = Math.max(-96, Math.min(0, Math.round(raw * 2) / 2));
+  if (!Number.isFinite(next) || next === cur) return;
+  input.value = String(next);
+  input.oninput({target: input});
+}
+if ($("vol")) $("vol").addEventListener("wheel", volumeWheelStep, {passive:false});
+const volWheelRow = document.querySelector(".vol-row");
+if (volWheelRow) volWheelRow.addEventListener("wheel", e => {
+  if (e.target && e.target.id === "vol") return; /* уже обработано на ползунке */
+  volumeWheelStep(e);
+}, {passive:false});
 
 let blTimer = null;
 /* Перетаскивание держит бегунок «в руках» пользователя: pointerdown/up ловят и
@@ -2438,6 +2754,10 @@ $("wifiForget").onclick = async () => {
 /* Настройки экрана и OSD запоминаются между открытиями: инженерные состояния
  * не должны сбрасываться при обновлении страницы. */
 try { $("osdSw").checked = localStorage.getItem("omnia.osd") === "1"; } catch(e){}
+
+/* Панель диагностики: применить сохранённое состояние тумблера (по
+ * умолчанию выключена — секция остаётся свёрнутой). */
+diagPanelApply();
 
 osdApplyPos(osdLoadPos());
 

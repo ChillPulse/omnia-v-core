@@ -364,6 +364,74 @@ static void test_playlist_merge_import(void)
     puts("[OK] Playlist merge import: append без дублей, имя/★ сохранены, лимит 512");
 }
 
+static void test_move_and_lufs_request(void)
+{
+    /* Большие статические буферы: JSON_MAX(512К)+массивы на стеке не влезают. */
+    static omnia_radio_favorites_t favorites;
+    static omnia_radio_favorite_request_t request;
+    static omnia_radio_favorites_t items;
+    memset(&favorites, 0, sizeof(favorites));
+    memset(&request, 0, sizeof(request));
+    memset(&items, 0, sizeof(items));
+    for (int i = 0; i < 5; ++i) {
+        char url[96], name[48];
+        snprintf(url, sizeof(url), "https://s%d.example/x", i);
+        snprintf(name, sizeof(name), "Station %d", i);
+        assert(omnia_radio_favorites_upsert(&favorites, name, url));
+    }
+    assert(favorites.count == 5U);
+
+    /* Drag-and-drop: {action:move, url, before} — валидируется, станции есть. */
+    const char move_json[] =
+        "{\"action\":\"move\",\"url\":\"https://s4.example/x\","
+        "\"before\":\"https://s1.example/x\"}";
+    assert(omnia_radio_favorites_parse_request(move_json, sizeof(move_json) - 1U,
+                                               &request, &items));
+    assert(strcmp(request.action, "move") == 0);
+    assert(strcmp(request.url, "https://s4.example/x") == 0);
+    assert(strcmp(request.before, "https://s1.example/x") == 0);
+    assert(omnia_radio_favorites_move(&favorites, request.url, request.before));
+    assert(favorites.count == 5U);
+    assert(strcmp(favorites.items[0].url, "https://s0.example/x") == 0);
+    assert(strcmp(favorites.items[1].url, "https://s4.example/x") == 0);
+    assert(strcmp(favorites.items[2].url, "https://s1.example/x") == 0);
+    /* Неизвестная станция — отказ; пустой before — в конец списка. */
+    assert(!omnia_radio_favorites_move(&favorites, "https://nope.example", ""));
+    assert(omnia_radio_favorites_move(&favorites, "https://s4.example/x", ""));
+    assert(strcmp(favorites.items[4].url, "https://s4.example/x") == 0);
+
+    /* LUFS-trim: половины дБ, только в допустимом диапазоне ±24 (±12 дБ). */
+    const char lufs_json[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":-7}";
+    assert(omnia_radio_favorites_parse_request(lufs_json, sizeof(lufs_json) - 1U,
+                                               &request, &items));
+    assert(strcmp(request.action, "lufs") == 0);
+    assert(request.trim_half_db == -7);
+    const char bad_trim[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":40}";
+    assert(!omnia_radio_favorites_parse_request(bad_trim, sizeof(bad_trim) - 1U,
+                                                &request, &items));
+    /* Полу-дБ шаг: 0.5 дБ = 1 половина, дробные значения отвергаются. */
+    const char half_json[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":1}";
+    assert(omnia_radio_favorites_parse_request(half_json, sizeof(half_json) - 1U,
+                                               &request, &items));
+    assert(request.trim_half_db == 1);
+    /* Незнакомые ключи не отравляют прочие действия: star + trim → отказ. */
+    const char star_json[] =
+        "{\"action\":\"star\",\"url\":\"https://s1.example/x\","
+        "\"starred\":true,\"trim\":3}";
+    assert(!omnia_radio_favorites_parse_request(star_json, sizeof(star_json) - 1U,
+                                                &request, &items));
+    /* trim 0 = «не откалибрована» — валидное значение. */
+    const char zero_json[] =
+        "{\"action\":\"lufs\",\"url\":\"https://s1.example/x\",\"trim\":0}";
+    assert(omnia_radio_favorites_parse_request(zero_json, sizeof(zero_json) - 1U,
+                                               &request, &items));
+    assert(request.trim_half_db == 0);
+    puts("[OK] Drag-and-drop move + LUFS-trim request validation");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -374,5 +442,6 @@ int main(void)
     test_playlist_star_levels();
     test_playlist_csv_batch_import();
     test_playlist_merge_import();
+    test_move_and_lufs_request();
     return 0;
 }

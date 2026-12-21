@@ -336,9 +336,11 @@ class ProjectContract(unittest.TestCase):
         favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
         favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
         store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
-        # Флагманская ёмкость избранного: 512 станций, без искусственного потолка.
-        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         512U', favorites_h)
+        # Флагманская ёмкость избранного: 2048 станций в Octal PSRAM,
+        # без искусственного потолка и без роста внутренней SRAM/NVS.
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         2048U', favorites_h)
         self.assertNotIn('OMNIA_RADIO_FAVORITES_MAX          50U', favorites_h)
+        self.assertIn('OMNIA_RADIO_FAVORITES_JSON_MAX (512U * 1024U)', favorites_h)
         # Пакетный импорт: весь плейлист одним запросом, одна запись на Flash.
         self.assertIn('omnia_radio_favorites_parse_playlist', favorites)
         self.assertIn('"/api/radio/favorites/import"', web)
@@ -361,6 +363,114 @@ class ProjectContract(unittest.TestCase):
         # Инлайн-станций с url:"https://…" в JS не осталось (пресеты убраны):
         # каталог приходит только из Radio Browser/плейлиста.
         self.assertEqual(ui.count('url:"https://'), 0)
+
+    def test_flagship_lufs_drag_drop_and_service_toggles(self):
+        """Флагманский UX-пакет: панель диагностики, колесо громкости,
+        плейлист 2048, drag-and-drop, пальцевые скроллбары и
+        LUFS-автоуровень (−18 LUFS, медиана 3×1.5 с, trim ±12 дБ)."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        favorites_h = (ROOT / 'src/esp32/web/omnia_radio_favorites.h').read_text()
+        favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        lufs_h = (ROOT / 'src/esp32/web/omnia_lufs.h').read_text()
+        limits = (ROOT / 'shared/omnia_limits.h').read_text()
+        policy = (ROOT / 'src/at32/include/omnia_control_policy.h').read_text()
+        run_sh = (ROOT / 'tests/run_host_tests.sh').read_text()
+
+        # 1) Панель «Диагностика»: тумблер, по умолчанию свёрнута, состояние
+        #    в localStorage; renderDiag не пишет в DOM, пока панель выключена.
+        self.assertIn('id="diagPanelSw"', ui)
+        self.assertIn('id="diagPanel" hidden', ui)
+        self.assertIn('localStorage.getItem("omnia.diagPanel")', ui)
+        self.assertIn('localStorage.setItem("omnia.diagPanel"', ui)
+        self.assertIn('if (!diagPanelOn) return;', ui)
+        self.assertIn('panel.hidden = !diagPanelOn', ui)
+
+        # 2) Колесо громкости: passive:false, ровно ±0.5 дБ, тот же
+        #    NVS-путь (oninput), контейнер не удваивает шаг ползунка.
+        self.assertIn('addEventListener("wheel", volumeWheelStep, {passive:false})', ui)
+        self.assertIn('deltaY < 0 ? 0.5 : -0.5', ui)
+        self.assertIn('input.oninput({target: input})', ui)
+        self.assertIn('if (e.target && e.target.id === "vol") return;', ui)
+
+        # 3) Плейлист 2048 в Octal PSRAM, импорт/экспорт JSON/M3U/CSV цел.
+        self.assertIn('OMNIA_RADIO_FAVORITES_MAX         2048U', favorites_h)
+        self.assertIn('Плейлист · до 2048 станций', ui)
+        self.assertIn('radioExport("m3u")', ui)
+        self.assertIn('radioExport("json")', ui)
+        self.assertIn('radioExport("csv")', ui)
+        self.assertIn('"/api/radio/favorites/import"', web)
+
+        # 4) Drag-and-drop: pointerdown/pointermove/pointerup (mouse+touch),
+        #    ручка ⋮⋮ слева, touch-action:none, команда move + автосохранение;
+        #    «Нумерация строк» — localStorage + моноширинный префикс.
+        self.assertIn('radioDragStart(event, station, row)', ui)
+        self.assertIn('document.addEventListener("pointermove", radioDragMove', ui)
+        self.assertIn('document.addEventListener("pointerup", radioDragEnd', ui)
+        self.assertIn('grip.className = "pl-grip"', ui)
+        self.assertIn('touch-action:none', ui)
+        self.assertIn('action:"move", url:station.url, before:beforeUrl', ui)
+        self.assertIn('id="radioNumSw"', ui)
+        self.assertIn('localStorage.setItem("omnia.num"', ui)
+        self.assertIn('font-family:ui-monospace', ui)
+        self.assertIn('radioNumbering ? (idx + 1) + ". "', ui)
+
+        # 5) Скроллбары 12 px: webkit + scrollbar-width:auto, контрастный
+        #    бегунок — обе CSS-секции (страница и список станций).
+        self.assertGreaterEqual(ui.count('::-webkit-scrollbar{width:12px;height:12px}'), 2)
+        self.assertIn('scrollbar-width:auto', ui)
+        self.assertIn('.radio-scroll{', ui)
+
+        # 6) LUFS: заголовок-метер (цель −18.0, окно 1.5 с, ±12 дБ),
+        #    3 окна → медиана → trim; итог на AT32 через replaygain.
+        self.assertIn('OMNIA_LUFS_TARGET_DB', lufs_h)
+        self.assertIn('(-18.0f)', lufs_h)
+        self.assertIn('OMNIA_LUFS_WINDOW_SEC', lufs_h)
+        self.assertIn('1.5f', lufs_h)
+        self.assertIn('OMNIA_LUFS_TRIM_MIN_HALF', lufs_h)
+        self.assertIn('OMNIA_LUFS_TRIM_MAX_HALF', lufs_h)
+        self.assertIn('omnia_lufs_median3', lufs_h)
+        self.assertIn('omnia_lufs_replaygain_db', lufs_h)
+        self.assertIn('s_lufs_windows >= 3U', radio)
+        self.assertIn('omnia_lufs_median3(s_lufs_values[0]', radio)
+        self.assertIn('lufs_session_start(native_hz)', radio)
+        self.assertIn('lufs_deactivate()', radio)
+        self.assertIn('RADIO_NVS_LUFS_EN', radio)
+        self.assertIn('int8_t lufs_trim_half_db', favorites_h)
+        self.assertIn('store_set_trim', store)
+        self.assertIn('radio-lufs-0.bin', store)
+        self.assertIn('radio-lufs-1.bin', store)
+        self.assertIn('RADIO_FAVORITES_VERSION 2U', store)  # список остаётся v2
+        self.assertIn('omnia_lufs_replaygain_db', web)
+        self.assertIn('v.replaygain_db = omnia_lufs_replaygain_db', web)
+        self.assertIn('v->replaygain_db <= 12.0f', policy)
+        self.assertIn('OMNIA_REGAIN_MAX_DB', limits)
+        self.assertIn('12.0f', limits[limits.index('OMNIA_REGAIN_MAX_DB'):])
+
+        # API: пара GET/POST /api/radio/lufs + лёгкий ?url= и move/lufs.
+        self.assertIn('"/api/radio/lufs"', ui)
+        self.assertIn('.uri = "/api/radio/lufs",  .method = HTTP_GET', web)
+        self.assertIn('.uri = "/api/radio/lufs",  .method = HTTP_POST', web)
+        self.assertIn('strcmp(request.action, "move")', web)
+        self.assertIn('strcmp(request.action, "lufs")', web)
+        self.assertIn('radio_favorites_send_one', web)
+        self.assertIn(r'\"lufs\":%d', web)
+        self.assertIn('request->action, "lufs"', favorites)
+        self.assertIn('request->action, "move"', favorites)
+
+        # UI: тумблер, бейдж+сброс, автоскан с прогрессом и авто-включением.
+        self.assertIn('id="radioLufsSw"', ui)
+        self.assertIn('id="radioLufsScan"', ui)
+        self.assertIn('id="lufsBadge"', ui)
+        self.assertIn('id="lufsReset"', ui)
+        self.assertIn('Сканирование: " + st.done', ui)
+        self.assertIn('api("/api/radio/lufs", {enabled:true})', ui)
+        self.assertIn('action:"lufs", url:url, trim:0', ui)
+
+        # Хост-тест метера зарегистрирован в общем прогоне.
+        self.assertIn('tests/test_lufs_trim.c', run_sh)
 
     def test_radio_pipeline_decouples_http_decode_and_rebuffers_after_underrun(self):
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()

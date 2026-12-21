@@ -108,7 +108,9 @@
 #define OMNIA_VOL_MIN_DB            (-96.0f)
 #define OMNIA_VOL_MAX_DB             0.0f
 #define OMNIA_REGAIN_MIN_DB         (-18.0f)
-#define OMNIA_REGAIN_MAX_DB          6.0f
+/* LUFS-автоуровень станции: trim ∈ [-12..+12] дБ должен проходить как есть
+ * (итог target+rg держится ≤ 0 дБ на ESP32), поэтому потолок +12, а не +6. */
+#define OMNIA_REGAIN_MAX_DB          12.0f
 #define OMNIA_BALANCE_MIN           (-1.0f)
 #define OMNIA_BALANCE_MAX            1.0f
 
