@@ -1507,7 +1507,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="link"', header)
         self.assertIn('id="tr"', header)
         self.assertNotIn('AT32', header)
-        self.assertIn('"DSP V-Core • Active"', ui)
+        # §Часть3.2: при активной AT32 бейдж — просто «Active».
+        self.assertIn('on ? "Active" : "DSP V-Core • No Link"', ui)
         self.assertIn('"DSP V-Core • No Link"', ui)
         self.assertNotIn('AT32 на связи', ui)
         # Канал связи виден текстом, а не только в title.
@@ -1805,7 +1806,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="link"', header)
         self.assertIn('id="tr"', header)
         self.assertNotIn('AT32', header)
-        self.assertIn('"DSP V-Core • Active"', ui)
+        # §Часть3.2: при активной AT32 бейдж — просто «Active».
+        self.assertIn('on ? "Active" : "DSP V-Core • No Link"', ui)
         self.assertIn('"DSP V-Core • No Link"', ui)
         self.assertNotIn('AT32 на связи', ui)
         # Канал связи виден текстом, а не только в title.

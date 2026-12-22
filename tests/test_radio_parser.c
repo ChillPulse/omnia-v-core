@@ -391,6 +391,114 @@ static void test_icy_stream_titles_and_bounds(void)
     puts("[OK] ICY: split blocks, StreamTitle, controls, 4080-byte metadata boundary");
 }
 
+
+static void test_hls_master_playlist(void)
+{
+    static const uint8_t master[] =
+        "#EXTM3U\r\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\r\n"
+        "aac/low.m3u8\r\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=512000,CODECS=\"flac,mp4a.40.2\"\r\n"
+        "flac/hi.m3u8\r\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"flac\"\r\n"
+        "flac/mid.m3u8\r\n";
+    omnia_hls_variant_t best;
+    assert(omnia_hls_is_manifest(master, sizeof(master) - 1U));
+    assert(omnia_hls_parse_master(master, sizeof(master) - 1U, &best));
+    /* FLAC beats AAC regardless of raw bandwidth ranking among flac entries. */
+    assert(best.flac && best.bandwidth == 512000U);
+    assert(strcmp(best.uri, "flac/hi.m3u8") == 0);
+
+    /* Relative variant URI resolves against the master playlist URL. */
+    char resolved[OMNIA_RADIO_URL_CAP];
+    assert(omnia_radio_url_resolve("http://host:8000/live/master.m3u8",
+                                   best.uri, resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "http://host:8000/live/flac/hi.m3u8") == 0);
+
+    /* A non-FLAC variant wins only when nothing FLAC is offered. */
+    static const uint8_t aac_only[] =
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS=\"mp4a.40.2\"\n"
+        "http://cdn.example/hi.aac.m3u8\n";
+    assert(omnia_hls_parse_master(aac_only, sizeof(aac_only) - 1U, &best));
+    assert(!best.flac && best.bandwidth == 700000U);
+    assert(strcmp(best.uri, "http://cdn.example/hi.aac.m3u8") == 0);
+
+    /* No stream inf -> not a master playlist. */
+    static const uint8_t not_master[] = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n";
+    assert(!omnia_hls_parse_master(not_master, sizeof(not_master) - 1U, &best));
+    assert(!omnia_hls_parse_master(NULL, 0U, &best));
+    puts("[OK] HLS master: flac priority, bandwidth, relative URI resolve");
+}
+
+static void test_hls_media_playlist(void)
+{
+    static const uint8_t media[] =
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:6\n"
+        "#EXT-X-MEDIA-SEQUENCE:1042\n"
+        "#EXT-X-MAP:URI=\"init/init.mp4\"\n"
+        "#EXTINF:6.006,\n"
+        "seg/1042.m4s\n"
+        "#EXT-X-DISCONTINUITY\n"
+        "#EXTINF:5.5,\n"
+        "seg/1043.m4s\n"
+        "#EXTINF:6.0,\n"
+        "http://cdn.example/seg/1044.m4s\n";
+    omnia_hls_media_t playlist;
+    assert(omnia_hls_parse_media(media, sizeof(media) - 1U, &playlist));
+    assert(playlist.target_duration_s == 6U);
+    assert(playlist.has_media_sequence && playlist.media_sequence == 1042U);
+    assert(!playlist.end_list);
+    assert(playlist.has_map);
+    assert(strcmp(playlist.map_uri, "init/init.mp4") == 0);
+    assert(playlist.segment_count == 3U);
+    assert(playlist.segments[0].duration_ms == 6006U);
+    assert(!playlist.segments[0].discontinuity);
+    assert(strcmp(playlist.segments[0].uri, "seg/1042.m4s") == 0);
+    assert(playlist.segments[1].discontinuity);
+    assert(playlist.segments[1].duration_ms == 5500U);
+    assert(strcmp(playlist.segments[2].uri,
+                  "http://cdn.example/seg/1044.m4s") == 0);
+
+    /* Relative map + segment URIs resolve against the media playlist URL. */
+    char resolved[OMNIA_RADIO_URL_CAP];
+    assert(omnia_radio_url_resolve("http://host:8000/hls/live/media.m3u8",
+                                   playlist.map_uri, resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "http://host:8000/hls/live/init/init.mp4") == 0);
+    assert(omnia_radio_url_resolve("http://host:8000/hls/live/media.m3u8",
+                                   playlist.segments[0].uri,
+                                   resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "http://host:8000/hls/live/seg/1042.m4s") == 0);
+
+    /* ENDLIST marks a finite (VOD) playlist. */
+    static const uint8_t vod[] =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\ns0.ts\n#EXT-X-ENDLIST\n";
+    assert(omnia_hls_parse_media(vod, sizeof(vod) - 1U, &playlist));
+    assert(playlist.end_list && playlist.segment_count == 1U);
+    assert(playlist.media_sequence == 0U && !playlist.has_media_sequence);
+
+    /* Segment cap: extra entries are dropped, state stays bounded. */
+    static uint8_t big[8192];
+    size_t n = (size_t)snprintf((char *)big, sizeof(big), "#EXTM3U\n");
+    for (unsigned i = 0U; i < 40U; ++i) {
+        n += (size_t)snprintf((char *)big + n, sizeof(big) - n,
+                              "#EXTINF:2.0,\nseg%u.m4s\n", i);
+    }
+    assert(n < sizeof(big));
+    assert(omnia_hls_parse_media(big, n, &playlist));
+    assert(playlist.segment_count == OMNIA_HLS_MAX_SEGMENTS);
+    assert(strcmp(playlist.segments[0].uri, "seg0.m4s") == 0);
+
+    /* Not a media playlist / bad input. */
+    static const uint8_t empty[] = "#EXTM3U\n";
+    assert(!omnia_hls_parse_media(empty, sizeof(empty) - 1U, &playlist));
+    assert(!omnia_hls_parse_media(NULL, 0U, &playlist));
+    assert(!omnia_hls_is_manifest((const uint8_t *)"#EXTM3U\n", 8U));
+    puts("[OK] HLS media: targetduration, sequence, EXT-X-MAP, discontinuity");
+}
+
 int main(void)
 {
     puts("=== Internet radio parser safety tests ===");
@@ -400,6 +508,8 @@ int main(void)
     test_url_validation_and_playlists();
     test_redirect_url_resolution_and_long_urls();
     test_icy_stream_titles_and_bounds();
+    test_hls_master_playlist();
+    test_hls_media_playlist();
     puts("=== ALL RADIO PARSER TESTS PASSED ===");
     return 0;
 }

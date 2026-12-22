@@ -692,3 +692,284 @@ bool omnia_radio_icy_feed(omnia_radio_parser_t *parser,
     *audio_len = out;
     return true;
 }
+
+/* ---- HLS (.m3u8) playlists ---- */
+
+bool omnia_hls_is_manifest(const uint8_t *body, size_t len)
+{
+    if (!body || len < 7U) return false; /* shortest interesting: "#EXT-X-" */
+    for (size_t i = 0U; i + 7U <= len; ++i) {
+        if (span_equal_ci(body + i, len - i, "#EXT-X-", 7U)) return true;
+    }
+    return false;
+}
+
+/* Next trimmed non-empty line; embedded NUL rejects the whole body. */
+static bool hls_next_line(const uint8_t *body, size_t body_len, size_t *pos,
+                          const uint8_t **line, size_t *line_len)
+{
+    if (!body || !pos || !line || !line_len) return false;
+    size_t p = *pos;
+    while (p < body_len) {
+        const size_t start = p;
+        while (p < body_len && body[p] != (uint8_t)'\r' &&
+               body[p] != (uint8_t)'\n') {
+            if (body[p] == 0U) return false;
+            ++p;
+        }
+        size_t end = p;
+        while (p < body_len && (body[p] == (uint8_t)'\r' ||
+                                body[p] == (uint8_t)'\n')) {
+            ++p;
+        }
+        size_t s = start, e = end;
+        while (s < e && ascii_space(body[s])) ++s;
+        while (e > s && ascii_space(body[e - 1U])) --e;
+        *pos = p;
+        if (e > s) {
+            *line = body + s;
+            *line_len = e - s;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Find `key=` (attribute name boundary: preceding char must not be a letter,
+ * digit or '-'). Returns pointer/length of the raw value (quoted values keep
+ * the quotes out: quoted=true means value spans value_start..value_end). */
+static bool hls_attr(const uint8_t *line, size_t line_len, const char *key,
+                     const uint8_t **value, size_t *value_len, bool *quoted)
+{
+    if (!line || !key || !value || !value_len) return false;
+    const size_t key_len = strlen(key);
+    if (line_len < key_len + 1U) return false;
+    for (size_t i = 0U; i + key_len < line_len; ++i) {
+        if (i > 0U) {
+            const uint8_t prev = line[i - 1U];
+            if ((prev >= (uint8_t)'a' && prev <= (uint8_t)'z') ||
+                (prev >= (uint8_t)'A' && prev <= (uint8_t)'Z') ||
+                (prev >= (uint8_t)'0' && prev <= (uint8_t)'9') ||
+                prev == (uint8_t)'-') {
+                continue;
+            }
+        }
+        if (!span_equal_ci(line + i, line_len - i, key, key_len)) continue;
+        if (i + key_len >= line_len || line[i + key_len] != (uint8_t)'=') continue;
+        size_t v = i + key_len + 1U;
+        if (v >= line_len) return false;
+        if (quoted) *quoted = false;
+        if (line[v] == (uint8_t)'"') {
+            ++v;
+            size_t end = v;
+            while (end < line_len && line[end] != (uint8_t)'"') ++end;
+            if (end >= line_len) return false;
+            if (quoted) *quoted = true;
+            *value = line + v;
+            *value_len = end - v;
+            return true;
+        }
+        size_t end = v;
+        while (end < line_len && line[end] != (uint8_t)',') ++end;
+        *value = line + v;
+        *value_len = end - v;
+        return true;
+    }
+    return false;
+}
+
+/* Parse an unsigned integer prefix ("123", "123.5" -> 123). */
+static bool hls_u32_prefix(const uint8_t *text, size_t len, uint32_t *out)
+{
+    if (!text || !out || len == 0U) return false;
+    size_t i = 0U;
+    while (i < len && ascii_space(text[i])) ++i;
+    if (i >= len || text[i] < (uint8_t)'0' || text[i] > (uint8_t)'9') return false;
+    uint32_t value = 0U;
+    while (i < len && text[i] >= (uint8_t)'0' && text[i] <= (uint8_t)'9') {
+        const uint32_t digit = (uint32_t)(text[i] - (uint8_t)'0');
+        if (value > (UINT32_MAX - digit) / 10U) return false;
+        value = value * 10U + digit;
+        ++i;
+    }
+    *out = value;
+    return true;
+}
+
+/* "#EXTINF:6.006,Title" -> 6006 ms (integer part first, fractional ×1000). */
+static bool hls_duration_ms(const uint8_t *text, size_t len, uint32_t *out)
+{
+    uint32_t seconds = 0U;
+    if (!hls_u32_prefix(text, len, &seconds)) return false;
+    size_t i = 0U;
+    while (i < len && ascii_space(text[i])) ++i;
+    while (i < len && text[i] >= (uint8_t)'0' && text[i] <= (uint8_t)'9') ++i;
+    uint32_t millis = 0U;
+    if (i < len && text[i] == (uint8_t)'.') {
+        ++i;
+        uint32_t scale = 100U;
+        unsigned digits = 0U;
+        while (i < len && text[i] >= (uint8_t)'0' && text[i] <= (uint8_t)'9' &&
+               digits < 3U) {
+            if (scale > 0U) {
+                millis += (uint32_t)(text[i] - (uint8_t)'0') * scale;
+                scale /= 10U;
+            }
+            ++i;
+            ++digits;
+        }
+    }
+    if (seconds > (UINT32_MAX - millis) / 1000U) return false;
+    *out = seconds * 1000U + millis;
+    return true;
+}
+
+static bool hls_copy_uri(const uint8_t *value, size_t value_len,
+                         char *out, size_t out_cap)
+{
+    if (!value || !out || out_cap == 0U || value_len == 0U ||
+        value_len >= out_cap) {
+        return false;
+    }
+    memmove(out, value, value_len);
+    out[value_len] = '\0';
+    for (size_t i = 0U; i < value_len; ++i) {
+        if ((uint8_t)out[i] <= 0x20U || (uint8_t)out[i] == 0x7fU) return false;
+    }
+    return true;
+}
+
+bool omnia_hls_parse_master(const uint8_t *body, size_t len,
+                            omnia_hls_variant_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!body || len == 0U || !out) return false;
+
+    size_t pos = 0U;
+    const uint8_t *line = NULL;
+    size_t line_len = 0U;
+    bool awaiting_uri = false;
+    bool best_found = false;
+    omnia_hls_variant_t best;
+    memset(&best, 0, sizeof(best));
+    uint32_t pending_bw = 0U;
+    bool pending_flac = false;
+
+    while (hls_next_line(body, len, &pos, &line, &line_len)) {
+        if (line[0] == (uint8_t)'#') {
+            if (line_len >= 19U &&
+                span_equal_ci(line, line_len, "#EXT-X-STREAM-INF", 17U)) {
+                pending_bw = 0U;
+                pending_flac = false;
+                const uint8_t *value = NULL;
+                size_t value_len = 0U;
+                if (hls_attr(line, line_len, "BANDWIDTH",
+                             &value, &value_len, NULL)) {
+                    (void)hls_u32_prefix(value, value_len, &pending_bw);
+                }
+                if (hls_attr(line, line_len, "CODECS",
+                             &value, &value_len, NULL)) {
+                    /* CODECS value is a slice, not a C string — scan it
+                     * span-wise for the flac codec id. */
+                    for (size_t i = 0U; i + 4U <= value_len; ++i) {
+                        if (span_equal_ci(value + i, value_len - i, "flac", 4U)) {
+                            pending_flac = true;
+                            break;
+                        }
+                    }
+                }
+                awaiting_uri = true;
+            }
+            continue;
+        }
+        if (awaiting_uri) {
+            awaiting_uri = false;
+            omnia_hls_variant_t candidate;
+            memset(&candidate, 0, sizeof(candidate));
+            candidate.bandwidth = pending_bw;
+            candidate.flac = pending_flac;
+            if (!hls_copy_uri(line, line_len, candidate.uri,
+                              sizeof(candidate.uri))) {
+                continue; /* unusable URI — keep looking */
+            }
+            if (!best_found || (candidate.flac && !best.flac) ||
+                (candidate.flac == best.flac &&
+                 candidate.bandwidth > best.bandwidth)) {
+                best = candidate;
+                best_found = true;
+            }
+        }
+    }
+    if (!best_found) return false;
+    *out = best;
+    return true;
+}
+
+bool omnia_hls_parse_media(const uint8_t *body, size_t len,
+                           omnia_hls_media_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!body || len == 0U || !out) return false;
+
+    size_t pos = 0U;
+    const uint8_t *line = NULL;
+    size_t line_len = 0U;
+    uint32_t pending_duration_ms = 0U;
+    bool pending_discontinuity = false;
+
+    while (hls_next_line(body, len, &pos, &line, &line_len)) {
+        if (line[0] == (uint8_t)'#') {
+            if (line_len >= 22U &&
+                span_equal_ci(line, line_len, "#EXT-X-TARGETDURATION:", 22U)) {
+                uint32_t value = 0U;
+                if (hls_u32_prefix(line + 22U, line_len - 22U, &value)) {
+                    out->target_duration_s = value;
+                }
+            } else if (line_len >= 22U &&
+                       span_equal_ci(line, line_len,
+                                     "#EXT-X-MEDIA-SEQUENCE:", 22U)) {
+                uint32_t value = 0U;
+                if (hls_u32_prefix(line + 22U, line_len - 22U, &value)) {
+                    out->media_sequence = value;
+                    out->has_media_sequence = true;
+                }
+            } else if (line_len >= 15U &&
+                       span_equal_ci(line, line_len, "#EXT-X-MAP:", 11U)) {
+                const uint8_t *value = NULL;
+                size_t value_len = 0U;
+                if (hls_attr(line, line_len, "URI", &value, &value_len, NULL) &&
+                    hls_copy_uri(value, value_len, out->map_uri,
+                                 sizeof(out->map_uri))) {
+                    out->has_map = true;
+                }
+            } else if (span_equal_ci(line, line_len, "#EXT-X-ENDLIST", 14U)) {
+                out->end_list = true;
+            } else if (span_equal_ci(line, line_len,
+                                     "#EXT-X-DISCONTINUITY", 20U)) {
+                pending_discontinuity = true;
+            } else if (line_len >= 8U &&
+                       span_equal_ci(line, line_len, "#EXTINF:", 8U)) {
+                const uint8_t *comma = line + 8U;
+                size_t rest = line_len - 8U;
+                size_t i = 0U;
+                while (i < rest && comma[i] != (uint8_t)',') ++i;
+                uint32_t ms = 0U;
+                if (hls_duration_ms(comma, i, &ms)) pending_duration_ms = ms;
+            }
+            continue;
+        }
+        /* Media segment URI (after #EXTINF, or bare in tolerant playlists). */
+        if (out->segment_count >= OMNIA_HLS_MAX_SEGMENTS) continue;
+        omnia_hls_segment_t *seg = &out->segments[out->segment_count];
+        memset(seg, 0, sizeof(*seg));
+        if (!hls_copy_uri(line, line_len, seg->uri, sizeof(seg->uri))) {
+            continue;
+        }
+        seg->duration_ms = pending_duration_ms;
+        seg->discontinuity = pending_discontinuity;
+        pending_duration_ms = 0U;
+        pending_discontinuity = false;
+        ++out->segment_count;
+    }
+    return out->segment_count > 0U || out->has_map || out->end_list;
+}
