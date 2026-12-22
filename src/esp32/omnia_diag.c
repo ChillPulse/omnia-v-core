@@ -121,6 +121,21 @@ void omnia_diag_dec_frame(const char *codec, uint32_t duration_us)
     portEXIT_CRITICAL(&s_diag_mux);
 }
 
+void omnia_diag_dec_reset(void)
+{
+    if (!s_diag_on) return;
+    portENTER_CRITICAL(&s_diag_mux);
+    /* «—» (em-dash, UTF-8) — тот же плейсхолдер, что по умолчанию. */
+    s_dec_codec[0] = '\xe2';
+    s_dec_codec[1] = '\x80';
+    s_dec_codec[2] = '\x94';
+    s_dec_codec[3] = '\0';
+    s_dec_sum_us = 0U;
+    s_dec_max_us = 0U;
+    s_dec_frames = 0U;
+    portEXIT_CRITICAL(&s_diag_mux);
+}
+
 /* Собирает снапшот всех звеньев тракта и печатает одну строку [DIAG]. */
 static void diag_print_line(void)
 {

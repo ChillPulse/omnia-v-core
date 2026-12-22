@@ -98,6 +98,9 @@ void omnia_diag_event(const char *fmt, ...)
 void omnia_diag_net_update(uint32_t used_bytes, uint32_t total_bytes,
                            uint32_t rate_bytes_s, const char *state);
 void omnia_diag_dec_frame(const char *codec, uint32_t duration_us);
+/* Сброс имени кодека в [DIAG] («—»): ошибка подключения/остановка
+ * станции не должны показывать устаревший DEC-кодек. */
+void omnia_diag_dec_reset(void);
 
 #ifdef __cplusplus
 }

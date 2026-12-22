@@ -108,6 +108,9 @@
     border-radius:50%;background:var(--acc);border:0;box-shadow:0 2px 8px rgba(56,189,248,.45)}
   input[type=range]::-moz-range-track{height:8px;border-radius:4px;background:var(--card2)}
   input[type=range]::-moz-range-thumb{width:26px;height:26px;border:0;border-radius:50%;background:var(--acc)}
+  /* §Часть2.4: вертикальный свайп на ползунке громкости скроллит страницу,
+   * а не двигает громкость; изменение — только явное горизонтальное ведение. */
+  #vol{touch-action:pan-y}
   .btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:8px}
   /* Единая геометрия кнопок (§Часть2.2): min-height 38px, одинаковые
    * padding и border-radius у всех обычных кнопок. Иконки-кружки
@@ -243,9 +246,18 @@
     padding:0;border-radius:50%;font-size:16px;line-height:1;
     /* Высококонтрастный знак во всех 6 темах: цвет текста = цвет рамки. */
     color:var(--fg);background:transparent;border:1.5px solid currentColor}
-  /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
-  #radioNowAdd[aria-pressed="true"]{background:var(--acc);color:#fff;
-    border-color:var(--acc);font-weight:700}
+  /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент.
+   * §Часть2.2: явный контрастный цвет знака во всех 6 темах — тёмный штрих
+   * на светлых/ярких акцентах (Obsidian Cyan, Warm Tube Amber, McIntosh
+   * Midnight, Pure Dark), белый — на остальных. */
+  #radioNowAdd[aria-pressed="true"]{background:var(--acc);color:#0d1114;
+    border-color:var(--acc);font-weight:700;
+    -webkit-text-stroke:0.35px currentColor;
+    text-shadow:none}
+  body[data-persona="daylight"] #radioNowAdd[aria-pressed="true"]{
+    color:#ffffff; -webkit-text-stroke:0.35px currentColor}
+  body[data-persona="stealth"] #radioNowAdd[aria-pressed="true"]{
+    color:#0d1114; -webkit-text-stroke:0.35px currentColor}
   .track-row{display:flex;align-items:center;justify-content:center;gap:10px;
     margin-bottom:2px}
   .track-row .track{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
@@ -286,6 +298,25 @@
   .vol-row .vol{font-size:24px;min-width:86px;flex:0 0 auto}
   /* §Часть3.5: строка LUFS-бейджа — отдельным рядом под цифрой громкости. */
   .lufs-row{justify-content:flex-start;gap:8px;margin-top:6px}
+  /* §Часть2.1: круглая кнопка i — справка в заголовке блока (LUFS/буфер). */
+  .lbl-help{display:flex;align-items:center;gap:8px}
+  .help-i{width:22px;height:22px;min-height:22px;flex:0 0 22px;padding:0;
+    border-radius:50%;font-size:12px;font-style:italic;font-weight:700;
+    line-height:1;display:inline-flex;align-items:center;justify-content:center;
+    background:var(--card2);border:1px solid var(--line);color:var(--dim);
+    cursor:pointer;padding-bottom:1px}
+  .help-i[aria-expanded="true"]{color:var(--acc);border-color:var(--acc)}
+  .help-body{font-size:12px;color:var(--dim);line-height:1.45;margin-top:6px;
+    padding:9px 11px;background:var(--card2);border:1px solid var(--line);
+    border-radius:10px}
+  .help-body[hidden]{display:none}
+  /* §Часть2.3: пункты порядка — только на сенсорных устройствах. */
+  @media (hover: hover) and (pointer: fine){
+    .row-pop .move-item{display:none}
+  }
+  /* §Часть2.3: визуальное выделение только что перемещённой строки (по url). */
+  .radio-entry.just-moved{border-color:var(--acc);
+    outline:2px solid var(--acc);outline-offset:-2px}
   @media(prefers-reduced-motion:reduce){.radio-scroll{scroll-behavior:auto}}
 
 
@@ -860,7 +891,20 @@
   <!-- LUFS: тумблер и автоскан переехали из главного экрана плейлиста
        (§Часть2.1); рядом со слайдером громкости остался только бейдж. -->
   <section class="card">
-    <div class="lbl">Авто-уровень громкости (LUFS)</div>
+    <div class="lbl lbl-help">Авто-уровень громкости (LUFS)
+      <button type="button" class="help-i" id="lufsHelpBtn"
+              aria-expanded="false" aria-controls="lufsHelp"
+              aria-label="Справка: авто-уровень громкости (LUFS)">i</button>
+    </div>
+    <div class="help-body" id="lufsHelp" hidden>Целевой уровень −18.0 LUFS
+      (ITU-R BS.1770,3 окна по 1.5 с). Уже откалиброванные станции
+      (включая 0.0 дБ) повторно не пересканируются и сразу играют с
+      сохранённой поправкой без сдвига ползунка громкости. «Автоскан LUFS» —
+      по очереди проигрывает некалиброванные станции; «Быстрый скан
+      доступности + LUFS» — одним проходом проверяет доступность станций и
+      меряет LUFS там, где эфир идёт; «Пересканировать текущую» — если в
+      начале замера попалась тихая речь или пауза. Сбросить замер — кнопка ×
+      рядом с бейджем громкости.</div>
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
@@ -989,7 +1033,18 @@
   <!-- Сетевой буфер переехал сюда из обычных настроек (§Часть2.1): это
        сервисная операция, а не повседневный параметр. -->
   <section class="card">
-    <div class="lbl">Сетевой буфер радио</div>
+    <div class="lbl lbl-help">Сетевой буфер радио
+      <button type="button" class="help-i" id="bufHelpBtn"
+              aria-expanded="false" aria-controls="bufHelp"
+              aria-label="Справка: три буфера тракта">i</button>
+    </div>
+    <div class="help-body" id="bufHelp" hidden>Схема трёх буферов тракта:
+      (1) сжатое кольцо в Octal PSRAM — 1.5 МБ для FLAC/Opus/Vorbis и
+      целевые 320 КиБ для MP3/AAC против простоя сокета; (2) PCM-кольцо в
+      Octal PSRAM — 2.5 МБ ≈ 7.4 с с авто-порогом 800 / 1500 / 1400→2400 мс;
+      (3) выходной пул I2S DMA — ~150 мс во внутренней DMA-SRAM. Для USB/SD
+      порог делается коротким ради быстрой перемотки, а для BT и USB-DAC
+      используется короткий джиттер-буфер без многосекундной задержки.</div>
     <div>Глубина буфера при старте и восстановлении</div>
     <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
       <option value="auto" selected>Авто (по потоку, по умолчанию)</option>
@@ -2103,6 +2158,25 @@ async function radioFavoriteMoveBy(station, delta){
     await api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl});
     await radioFavoritesRefresh();
   } catch(e){ toast(e.message, "bad"); radioFavoritesRefresh(); }
+  /* §Часть2.3: выделяем перемещённую строку ПО URL (индексы сдвигаются),
+   * подтягиваем её в видимую область — можно двигать на несколько позиций
+   * подряд, меню ⋮ при этом остаётся открытым. */
+  const box = $("radioFavorites");
+  const rows = box && box.children ? Array.prototype.slice.call(box.children) : [];
+  const row = rows.find(r => r.dataset && r.dataset.url === station.url);
+  if (row){
+    if (row.classList && row.classList.add) row.classList.add("just-moved");
+    if (row.scrollIntoView) {
+      try { row.scrollIntoView({block: "nearest"}); } catch(e){ /* старые браузеры */ }
+    }
+    if (row._movedTimer) clearTimeout(row._movedTimer);
+    if (row) {
+      row._movedTimer = setTimeout(() => {
+        if (row.classList && row.classList.remove) row.classList.remove("just-moved");
+        row._movedTimer = null;
+      }, 1200);
+    }
+  }
 }
 /* §Часть3.3: категории шапки плейлиста — жанры из имён станций списка
  * плюс спецкатегории (★/FLAC/320k/откалиброванные LUFS). */
@@ -2205,18 +2279,18 @@ function radioFavoritesRender(){
     /* §Часть3.6: порядок в плейлисте — пункты меню вместо drag пальцем. */
     const moveUp = document.createElement("button");
     moveUp.type = "button";
-    moveUp.textContent = "\u2191 \u042b\u0448\u0435";
+    moveUp.textContent = "↑ Выше";
+    moveUp.className = "move-item";
     moveUp.onclick = async event => {
-      event.stopPropagation();
-      pop.hidden = true;
+      event.stopPropagation();   /* меню ⋮ остаётся открытым (§Часть2.3) */
       await radioFavoriteMoveBy(station, -1);
     };
     const moveDown = document.createElement("button");
     moveDown.type = "button";
-    moveDown.textContent = "\u2193 \u041d\u0438\u0436\u0435";
+    moveDown.textContent = "↓ Ниже";
+    moveDown.className = "move-item";
     moveDown.onclick = async event => {
-      event.stopPropagation();
-      pop.hidden = true;
+      event.stopPropagation();   /* меню ⋮ остаётся открытым (§Часть2.3) */
       await radioFavoriteMoveBy(station, +1);
     };
     /* Порядок: Редактировать/Удалить — первыми (позиции popover фиксированы
@@ -3255,9 +3329,52 @@ async function confirmVolumeStatus(generation){
  *  4) после ACK блокировка ждёт EVT_STATUS с совпавшей целью громкости;
  *  5) ошибка -> честно возвращаемся к состоянию с устройства.
  */
-$("vol").addEventListener("pointerdown", () => { volDragging = true; });
-window.addEventListener("pointerup", () => { volDragging = false; volDragLastSent = null; });
-window.addEventListener("pointercancel", () => { volDragging = false; volDragLastSent = null; });
+/* §Часть2.4: защита ползунка от случайных вертикальных свайпов. На touch
+ * громкость меняется ТОЛЬКО после явного горизонтального ведения
+ * (|dx| > |dy| и |dx| >= 10): тап и вертикальный скролл страницы value
+ * не трогают (значение откатывается, если браузер успел прыгнуть). */
+let volTouchGuard = null;
+$("vol").addEventListener("pointerdown", e => {
+  if (e && e.pointerType === "touch") {
+    volTouchGuard = {x: e.clientX, y: e.clientY, moved: false,
+                     start: +$("vol").value};
+    return;                       /* volDragging взводится ниже — после dx */
+  }
+  volDragging = true;
+});
+$("vol").addEventListener("pointermove", e => {
+  if (!volTouchGuard || !e || e.pointerType !== "touch") return;
+  const dx = Math.abs(e.clientX - volTouchGuard.x);
+  const dy = Math.abs(e.clientY - volTouchGuard.y);
+  if (!volTouchGuard.moved && dx > dy && dx >= 10){
+    volTouchGuard.moved = true;
+    volDragging = true;           /* явное горизонтальное ведение */
+  }
+});
+window.addEventListener("pointerup", e => {
+  if (volTouchGuard && (!e || !e.pointerType || e.pointerType === "touch")){
+    if (!volTouchGuard.moved){
+      const cur = +$("vol").value;
+      if (cur !== volTouchGuard.start){
+        $("vol").value = volTouchGuard.start;   /* откат тапа/свайпа */
+        if ($("vol").oninput) $("vol").oninput({target: $("vol")});
+      }
+    }
+    volTouchGuard = null;
+  }
+  volDragging = false; volDragLastSent = null;
+});
+window.addEventListener("pointercancel", e => {
+  if (volTouchGuard && (!e || !e.pointerType || e.pointerType === "touch")){
+    const cur = +$("vol").value;
+    if (!volTouchGuard.moved && cur !== volTouchGuard.start){
+      $("vol").value = volTouchGuard.start;
+      if ($("vol").oninput) $("vol").oninput({target: $("vol")});
+    }
+    volTouchGuard = null;
+  }
+  volDragging = false; volDragLastSent = null;
+});
 
 $("vol").oninput = e => {
   const v = +e.target.value;
@@ -3909,6 +4026,20 @@ $("wifiForget").onclick = async () => {
 /* Настройки экрана и OSD запоминаются между открытиями: инженерные состояния
  * не должны сбрасываться при обновлении страницы. */
 try { $("osdSw").checked = localStorage.getItem("omnia.osd") === "1"; } catch(e){}
+
+/* §Часть2.1: круглые кнопки i — раскрытие справок в заголовках блоков
+ * «Авто-уровень громкости (LUFS)» и «Сетевой буфер радио». */
+for (const helpPair of [["lufsHelpBtn", "lufsHelp"],
+                        ["bufHelpBtn", "bufHelp"]]){
+  const helpBtn = $(helpPair[0]), helpBody = $(helpPair[1]);
+  if (helpBtn && helpBody){
+    helpBtn.onclick = () => {
+      const open = helpBody.hidden;
+      helpBody.hidden = !open;
+      helpBtn.setAttribute("aria-expanded", String(open));
+    };
+  }
+}
 
 /* Панель диагностики: применить сохранённое состояние тумблера (по
  * умолчанию выключена — секция остаётся свёрнутой). */
