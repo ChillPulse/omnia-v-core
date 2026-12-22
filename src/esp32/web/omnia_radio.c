@@ -1185,7 +1185,16 @@ static void decoder_yield_if_due(int64_t *last_yield_us)
 {
     const int64_t now_us = esp_timer_get_time();
     if (now_us - *last_yield_us >= RADIO_DECODER_YIELD_INTERVAL_US) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+        /* Пока PCM ниже prebuffer-цели и в сжатом кольце есть данные,
+         * кадры идут подряд: уступаем ядро taskYIELD БЕЗ сна. Сон 1 мс —
+         * только когда кольцо пусто или PCM уже набран (иначе уход в сон
+         * между кадрами и есть источник провалов DEC n=0). */
+        const bool pcm_ready = !omnia_audio_pcm_is_buffering();
+        if (!pcm_ready && compressed_ring_used() > 0U) {
+            taskYIELD();
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
         *last_yield_us = esp_timer_get_time();
     }
 }
@@ -1205,6 +1214,9 @@ static void radio_decoder_task(void *arg)
     int64_t id3_pause_from_us = 0;
     size_t pcm_frames_prev = 0;
     size_t compressed_prev_used = 0;
+    /* Размер сжатого кольца на прошлой итерации (Часть 2: «кольцо
+     * изменилось → уступаем без сна», устранение провалов n=0). */
+    size_t ring_prev = 0U;
     /* Этап 2.1: регулярная уступка Core-1 задачам (IDLE1 сбрасывает task_wdt
      * за 5 с) — без неё HE-AAC/SBR крутит цикл сплошняком и уводит систему
      * в Task Watchdog. Плюс окно оценки битрейта FLAC/AAC по входным байтам. */
@@ -1273,6 +1285,8 @@ static void radio_decoder_task(void *arg)
             : (use_large_window ? sizeof(s_plugin_window) : sizeof(s_decode_window));
         const size_t available = compressed_ring_peek(
             decode_window, window_cap, generation, &eof);
+        const bool ring_changed = (available != ring_prev);
+        ring_prev = available;
         if (current_stream_generation() != generation) continue;
         omnia_bitrate_set_icy(&bitrate, s_icy_bitrate_kbps);
         /* Stage-2 §5.4: общий стартовый потолок 10 с от первого байта
@@ -1600,11 +1614,20 @@ static void radio_decoder_task(void *arg)
                         plugin_zero_progress = 0U;
                         (void)compressed_ring_consume(window_cap / 2U, generation);
                     } else {
-                        vTaskDelay(pdMS_TO_TICKS(1));
+                        /* Полное окно без прогресса (кадр больше окна или
+                         * мусор): НЕ спим — только уступаем ядро. */
+                        taskYIELD();
                     }
                 } else {
                     plugin_zero_progress = 0U;
-                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+                    if (available == 0U || !ring_changed) {
+                        /* Пустое кольцо или данных не прибыло: короткая
+                         * пауза 1 мс (запись в кольцо шлёт уведомление). */
+                        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+                    } else {
+                        /* Кольцо пополняется — спать нельзя, только уступить. */
+                        taskYIELD();
+                    }
                 }
             } else {
                 plugin_zero_progress = 0U;
@@ -2002,6 +2025,18 @@ static void store_error(uint32_t generation, const char *message)
     (void)record_stream_error(generation, message);
 }
 
+/* HLS Live: Content-Type mpegurl, URL .m3u8 или тело с #EXT-X-. */
+static bool hls_response_detected(void)
+{
+    const char *ct = s_parser.content_type;
+    if (ct && ct[0] != '\0' &&
+        (text_contains_ci(ct, "mpegurl") || has_suffix_ci(ct, "m3u8"))) {
+        return true;
+    }
+    if (has_suffix_ci(s_worker.url, ".m3u8")) return true;
+    return omnia_hls_is_manifest(s_parser.playlist, s_parser.playlist_len);
+}
+
 /* Диагностика buffering-watchdog: занято сжатых байт в PSRAM-кольце. */
 static size_t compressed_ring_used(void)
 {
@@ -2053,6 +2088,10 @@ static uint32_t s_diag_net_bytes;
 static int64_t  s_diag_net_last_us;
 static const char *s_diag_sock_state = "READ";
 
+/* Сброс телеметрии [DIAG] при ошибке/остановке потока: скорость NET и
+ * состояние сокета не должны переживать прошлую сессию. */
+static void diag_net_reset(void);
+
 static void diag_net_push(size_t ring_used)
 {
     const int64_t now = esp_timer_get_time();
@@ -2068,6 +2107,15 @@ static void diag_net_push(size_t ring_used)
                           rate, s_diag_sock_state);
     s_diag_net_bytes = 0U;
     s_diag_net_last_us = now;
+}
+
+static void diag_net_reset(void)
+{
+    s_diag_net_bytes = 0U;
+    s_diag_net_last_us = 0U;
+    s_diag_sock_state = "READ";
+    omnia_diag_net_update(0U, (uint32_t)OMNIA_COMPRESSED_RING_BYTES,
+                          0U, "READ");
 }
 
 /* Аудит §3.6 (P1): здоровое воспроизведение = сессия активна, не на паузе и
@@ -2249,6 +2297,534 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
     if (!stream_active(generation)) return false;
     compressed_ring_reopen(generation);
     return true;
+}
+
+/* ================= HLS Live (.m3u8) =================
+ * Потоковый HLS-клиент: master-манифест (выбор лучшего потока), media
+ * (TARGETDURATION/MEDIA-SEQUENCE/EXT-X-MAP), последовательная докачка
+ * сегментов без повторов, извлечение аудио из ADTS/fMP4/raw FLAC.
+ * ВСЕ буферы манифеста/состояния — в EXT_RAM_BSS_ATTR (нет роста
+ * .dram0.bss; бюджет .ext_ram.bss 2.2 МБ). */
+#define RADIO_HLS_MANIFEST_CAP   8192U
+#define RADIO_HLS_RETRIES_MAX    3U
+#define RADIO_HLS_POLL_MIN_MS    1000
+#define RADIO_HLS_REDIRECT_MAX   4U
+#define RADIO_HLS_PRE_CAP        4096U   /* байты fMP4 до 'mdat' */
+
+EXT_RAM_BSS_ATTR static uint8_t s_hls_manifest[RADIO_HLS_MANIFEST_CAP];
+static size_t s_hls_manifest_len;
+EXT_RAM_BSS_ATTR static omnia_hls_media_t s_hls_media;
+static uint32_t s_hls_next_seq;
+static bool s_hls_seq_valid;
+static bool s_hls_init_pending;
+/* Локация редиректа: перехватчик HTTP-событий HLS-сессии. */
+static char s_hls_location[OMNIA_RADIO_URL_CAP];
+static bool s_hls_location_seen;
+
+typedef bool (*hls_sink_t)(const uint8_t *data, size_t len, void *ctx);
+
+static esp_err_t hls_http_event(esp_http_client_event_t *evt)
+{
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key &&
+        evt->header_value && header_name_is(evt->header_key, "Location")) {
+        copy_text(s_hls_location, sizeof(s_hls_location), evt->value);
+        s_hls_location_seen = true;
+    }
+    return ESP_OK;
+}
+
+/* GET с ограничением редиректов (≤4), чтение тела чанками → sink.
+ * Отдаёт true, если тело прочитано до конца (FIN) без ошибок. */
+static bool hls_http_get(const char *url, uint32_t generation,
+                         hls_sink_t sink, void *sink_ctx)
+{
+    char target[OMNIA_RADIO_URL_CAP];
+    copy_text(target, sizeof(target), url);
+    for (unsigned hop = 0U; hop <= RADIO_HLS_REDIRECT_MAX; ++hop) {
+        if (!stream_active(generation)) return false;
+        s_hls_location[0] = '\0';
+        s_hls_location_seen = false;
+        esp_http_client_config_t config = {
+            .url = target,
+            .event_handler = hls_http_event,
+            .timeout_ms = RADIO_HTTP_TIMEOUT_MS,
+            .buffer_size = RADIO_HTTP_BUFFER_BYTES,
+            .buffer_size_tx = 512,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .user_agent = "Lavf/60.16.100",
+            .disable_auto_redirect = true,
+            .keep_alive_enable = true,
+        };
+        esp_http_client_handle_t client = esp_http_client_init(&config);
+        if (!client) return false;
+        (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
+        (void)esp_http_client_set_header(client, "Accept", "*/*");
+        (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
+        bool done = false;
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            (void)esp_http_client_set_timeout_ms(client,
+                                                 (int)RADIO_HTTP_READ_TIMEOUT_MS);
+            (void)esp_http_client_fetch_headers(client);
+            const int status = esp_http_client_get_status_code(client);
+            if (status >= 200 && status < 300) {
+                int64_t last_data = esp_timer_get_time();
+                for (;;) {
+                    if (!stream_active(generation)) break;
+                    s_diag_sock_state = "READ";
+                    const int n = esp_http_client_read(
+                        client, (char *)s_worker.http_read_scratch,
+                        (int)sizeof(s_worker.http_read_scratch));
+                    if (n == -ESP_ERR_HTTP_EAGAIN) {
+                        /* read-timeout 1 с: сервер молчит — ждём дальше,
+                         * но не дольше stall-таймаута потока. */
+                        s_diag_sock_state = "WAIT";
+                        if (esp_timer_get_time() - last_data >=
+                            RADIO_HTTP_STALL_TIMEOUT_US) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (n > 0) {
+                        last_data = esp_timer_get_time();
+                        s_diag_net_bytes += (uint32_t)n;
+                        diag_net_push(compressed_ring_used());
+                        if (!sink(s_worker.http_read_scratch, (size_t)n,
+                                  sink_ctx)) {
+                            break;  /* ошибка снкса (generation и т.п.) */
+                        }
+                        continue;
+                    }
+                    done = true;   /* FIN: тело прочитано полностью */
+                    break;
+                }
+            } else if (status >= 300 && status < 400 && s_hls_location_seen &&
+                       hop < RADIO_HLS_REDIRECT_MAX) {
+                char resolved[OMNIA_RADIO_URL_CAP];
+                if (omnia_radio_url_resolve(target, s_hls_location,
+                                            resolved, sizeof(resolved))) {
+                    copy_text(target, sizeof(target), resolved);
+                    esp_http_client_cleanup(client);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    goto next_hop;  /* redirect: новый GET */
+                }
+            }
+        }
+        esp_http_client_cleanup(client);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        return done;
+next_hop:
+        continue;
+    }
+    return false;
+}
+
+typedef struct { size_t len; bool failed; } hls_manifest_ctx_t;
+
+static bool hls_manifest_sink(const uint8_t *data, size_t len, void *ctxv)
+{
+    hls_manifest_ctx_t *m = ctxv;
+    if (m->len + len >= RADIO_HLS_MANIFEST_CAP) {
+        m->failed = true;
+        return false;              /* манифест больше буфера — не наш формат */
+    }
+    memcpy(s_hls_manifest + m->len, data, len);
+    m->len += len;
+    s_hls_manifest_len = m->len;
+    return true;
+}
+
+/* Контекст извлечения аудио из сегмента: raw (FLAC/AAC-ADTS/MP3) пишется
+ * как есть; fMP4 — state-машина по 'mdat' (перекрытие хвоста между чанками). */
+typedef struct {
+    uint32_t generation;
+    bool mp4;
+    bool in_mdat;
+    bool found_mdat;
+    uint8_t pre[RADIO_HLS_PRE_CAP];  /* байты до 'mdat' (ftyp/moov) */
+    size_t pre_len;
+    uint64_t mdat_left;              /* payload до конца; UINT64_MAX = size=0 */
+    uint8_t pend[12];                /* неполный mdat-заголовок */
+    size_t pend_len;
+    uint8_t carry[3];                /* хвост чанка для split-мача "mdat" */
+    size_t carry_len;
+} hls_seg_ctx_t;
+
+static bool hls_mdat_begin(hls_seg_ctx_t *c, const uint8_t *hdr, size_t hdr_len,
+                           size_t *consumed)
+{
+    /* hdr[0..3]="mdat", hdr[4..7]=BE32 size (включая заголовок). */
+    if (hdr_len < 8U) return false;
+    const uint32_t sz = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) |
+                        ((uint32_t)hdr[6] << 8) | (uint32_t)hdr[7];
+    if (sz == 1U) {
+        c->mdat_left = UINT64_MAX;   /* 64-битный largesize — до конца чанка */
+    } else if (sz == 0U) {
+        c->mdat_left = UINT64_MAX;   /* mdat до конца файла/сегмента */
+    } else if (sz > 8U) {
+        c->mdat_left = (uint64_t)sz - 8U;
+    } else {
+        c->mdat_left = 0U;           /* вырожденный заголовок */
+    }
+    c->in_mdat = true;
+    *consumed = 8U;
+    return true;
+}
+
+static bool hls_seg_sink(const uint8_t *data, size_t len, void *ctxv);
+
+/* Загрузка одного сегмента (init или медиа) → сжатое кольцо. */
+static bool hls_fetch_segment(const char *url, uint32_t generation, bool mp4)
+{
+    hls_seg_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.generation = generation;
+    ctx.mp4 = mp4;
+    ctx.mdat_left = UINT64_MAX;
+    const bool ok = hls_http_get(url, generation, hls_seg_sink, &ctx);
+    return ok && stream_active(generation);
+}
+
+/* Разбирает накопленный манифест: master (true) или media (false + парс). */
+static bool hls_parse_accumulated(bool *is_master, uint32_t *bandwidth_out)
+{
+    *is_master = false;
+    *bandwidth_out = 0U;
+    if (s_hls_manifest_len == 0U) return false;
+    omnia_hls_variant_t best;
+    memset(&best, 0, sizeof(best));
+    if (omnia_hls_parse_master(s_hls_manifest, s_hls_manifest_len, &best)) {
+        *is_master = true;
+        *bandwidth_out = best.bandwidth;
+        return best.uri[0] != '\0';
+    }
+    memset(&s_hls_media, 0, sizeof(s_hls_media));
+    if (!omnia_hls_parse_media(s_hls_manifest, s_hls_manifest_len,
+                               &s_hls_media)) {
+        return false;
+    }
+    return true;
+}
+
+static bool hls_seg_sink(const uint8_t *data, size_t len, void *ctxv)
+{
+    hls_seg_ctx_t *c = ctxv;
+    if (!stream_active(c->generation)) return false;
+    if (!c->mp4) return compressed_ring_write(data, len, c->generation);
+
+    size_t off = 0;
+    /* Фаза 1: добираем неполный mdat-заголовок из прошлого чанка (pend). */
+    if (!c->in_mdat && c->pend_len > 0U) {
+        const size_t need = 12U - c->pend_len;
+        const size_t take = (len < need) ? len : need;
+        if (take > 0U) {
+            memcpy(c->pend + c->pend_len, data, take);
+            c->pend_len += take;
+            off = take;
+        }
+        if (c->pend_len >= 8U && memcmp(c->pend, "mdat", 4) == 0) {
+            size_t used = 0;
+            if (hls_mdat_begin(c, c->pend, c->pend_len, &used)) {
+                c->found_mdat = true;
+                /* байты pend сверх заголовка (used=8) — payload mdat */
+                if (c->pend_len > used) {
+                    if (!compressed_ring_write(c->pend + used,
+                                               c->pend_len - used,
+                                               c->generation)) {
+                        return false;
+                    }
+                    if (c->mdat_left != UINT64_MAX) {
+                        c->mdat_left -= (uint64_t)(c->pend_len - used);
+                        if (c->mdat_left == 0U) {
+                            c->in_mdat = false;
+                            c->found_mdat = false;
+                        }
+                    }
+                }
+                c->pend_len = 0;
+            }
+        } else if (c->pend_len == sizeof(c->pend)) {
+            c->pend_len = 0;         /* не mdat — отбрасываем */
+        }
+    }
+    /* Фаза 2: "mdat" разрезан чанком: начало в carry (хвост прошлого). */
+    if (!c->in_mdat && !c->found_mdat && c->carry_len > 0U && len > 0U) {
+        bool matched = false;
+        for (size_t k = c->carry_len; k >= 1U; --k) {
+            if (4U - k > len) continue;
+            if (memcmp(c->carry + (c->carry_len - k), "mdat", k) != 0) {
+                continue;
+            }
+            if (memcmp(data, "mdat" + k, 4U - k) != 0) continue;
+            const size_t size_off = 4U - k;
+            if (len - size_off >= 8U) {
+                uint8_t hdr[12];
+                memcpy(hdr, "mdat", 4);
+                memcpy(hdr + 4, data + size_off, 8);
+                size_t used = 0;
+                if (hls_mdat_begin(c, hdr, sizeof(hdr), &used)) {
+                    c->found_mdat = true;
+                    off = size_off + 8U;
+                    matched = true;
+                }
+            } else {
+                size_t n = 0;
+                memcpy(c->pend, c->carry + (c->carry_len - k), k);
+                n = k;
+                memcpy(c->pend + n, data, len);
+                n += len;             /* < 12: mdat-хвост + размер обрезан */
+                c->pend_len = n;
+                c->carry_len = 0;
+                return true;
+            }
+            break;
+        }
+        if (!matched) c->carry_len = 0;
+    }
+    /* Фаза 3: прямой поиск "mdat" в чанке. */
+find_mdat:
+    if (!c->in_mdat && !c->found_mdat) {
+        for (size_t i = off; i + 4U <= len; ++i) {
+            if (memcmp(data + i, "mdat", 4) != 0) continue;
+            if (i + 8U <= len) {
+                size_t used = 0;
+                if (hls_mdat_begin(c, data + i, len - i, &used)) {
+                    c->found_mdat = true;
+                    off = i + used;
+                }
+            } else {
+                const size_t rest = len - i;   /* 4..7: заголовок обрезан */
+                memcpy(c->pend, data + i, rest);
+                c->pend_len = rest;
+                c->carry_len = 0;
+                return true;
+            }
+            break;
+        }
+    }
+    /* Фаза 4: payload mdat → в сжатое кольцо. */
+    if (c->in_mdat && off < len) {
+        size_t chunk = len - off;
+        if (c->mdat_left != UINT64_MAX && (uint64_t)chunk > c->mdat_left) {
+            chunk = (size_t)c->mdat_left;
+        }
+        if (chunk > 0U) {
+            if (!compressed_ring_write(data + off, chunk, c->generation)) {
+                return false;
+            }
+            if (c->mdat_left != UINT64_MAX) c->mdat_left -= chunk;
+            off += chunk;
+        }
+        if (c->mdat_left == 0U) {
+            c->in_mdat = false;      /* mdat кончился — ищем следующий */
+            c->found_mdat = false;
+            if (off < len) goto find_mdat;
+        }
+    }
+    /* Хвост чанка — в carry для split-мача следующего чанка. */
+    if (!c->in_mdat && !c->found_mdat) {
+        const size_t rest = len - off;
+        const size_t keep = (rest < 3U) ? rest : 3U;
+        if (keep > 0U) {
+            memcpy(c->carry, data + len - keep, keep);
+            c->carry_len = keep;
+        } else {
+            c->carry_len = 0;
+        }
+    }
+    return true;
+}
+
+/* Основной цикл HLS-сессии: master → лучший поток → media → сегменты →
+ * опрос targetduration/2 без повторной докачки уже загруженных. */
+static bool radio_hls_run(const char *url, uint32_t generation,
+                          const uint8_t *initial_body, size_t initial_len)
+{
+    char media_url[OMNIA_RADIO_URL_CAP];
+    char base[OMNIA_RADIO_URL_CAP];
+    copy_text(media_url, sizeof(media_url), url);
+    unsigned retries = 0U;
+
+    s_hls_manifest_len = 0U;
+    memset(&s_hls_media, 0, sizeof(s_hls_media));
+    s_hls_next_seq = 0U;
+    s_hls_seq_valid = false;
+    s_hls_init_pending = false;
+    diag_net_reset();
+
+    if (initial_body && initial_len > 0U &&
+        initial_len < RADIO_HLS_MANIFEST_CAP) {
+        memcpy(s_hls_manifest, initial_body, initial_len);
+        s_hls_manifest_len = initial_len;
+    }
+
+    for (;;) {
+        if (!stream_active(generation)) return false;
+        /* 1) Разбор накопленного манифеста: master или media. */
+        bool is_master = false;
+        uint32_t bandwidth = 0U;
+        if (!hls_parse_accumulated(&is_master, &bandwidth)) {
+            if (!autoheal_wait(generation, &retries,
+                               "HLS: манифест не разобран")) {
+                return false;
+            }
+            hls_manifest_ctx_t m = { 0 };
+            s_hls_manifest_len = 0U;
+            if (!hls_http_get(media_url, generation, hls_manifest_sink, &m) ||
+                m.failed) {
+                continue;
+            }
+            continue;   /* свежий манифест — заново в начало цикла */
+        }
+        /* 2) master → выбор лучшего потока → свежий media-манифест. */
+        if (is_master) {
+            omnia_hls_variant_t best;
+            memset(&best, 0, sizeof(best));
+            if (!omnia_hls_parse_master(s_hls_manifest, s_hls_manifest_len,
+                                        &best) || best.uri[0] == '\0') {
+                store_error(generation, "HLS: master без потоков");
+                return false;
+            }
+            copy_text(base, sizeof(base), media_url);
+            if (!omnia_radio_url_resolve(base, best.uri, media_url,
+                                         sizeof(media_url))) {
+                store_error(generation, "HLS: bad variant URI");
+                return false;
+            }
+            omnia_diag_event("HLS: variant %lu бит/с",
+                             (unsigned long)best.bandwidth);
+            hls_manifest_ctx_t m = { 0 };
+            s_hls_manifest_len = 0U;
+            if (!hls_http_get(media_url, generation, hls_manifest_sink, &m) ||
+                m.failed) {
+                if (!autoheal_wait(generation, &retries,
+                                   "HLS: media-манифест")) {
+                    return false;
+                }
+                continue;
+            }
+            continue;   /* разобрать свежий media в начале цикла */
+        }
+        /* 3) media-манифест: сегменты от media_sequence до последнего. */
+        if (!s_hls_seq_valid) {
+            s_hls_next_seq = s_hls_media.media_sequence;
+            s_hls_seq_valid = true;
+            s_hls_init_pending = s_hls_media.has_map;
+            omnia_diag_event("HLS: TARGETDURATION=%u с, сегментов=%u%s",
+                             (unsigned)s_hls_media.target_duration_s,
+                             (unsigned)s_hls_media.segment_count,
+                             s_hls_media.has_map ? ", init есть" : "");
+        }
+        const bool map_is_mp4 =
+            s_hls_media.map_uri[0] != '\0' &&
+            (has_suffix_ci(s_hls_media.map_uri, ".mp4") ||
+             has_suffix_ci(s_hls_media.map_uri, ".m4s"));
+        /* init-сегмент (EXT-X-MAP) — однократно перед первым сегментом. */
+        if (s_hls_init_pending && s_hls_media.map_uri[0] != '\0') {
+            char init_url[OMNIA_RADIO_URL_CAP];
+            copy_text(base, sizeof(base), media_url);
+            if (!omnia_radio_url_resolve(base, s_hls_media.map_uri,
+                                         init_url, sizeof(init_url))) {
+                store_error(generation, "HLS: bad init URI");
+                return false;
+            }
+            if (!hls_fetch_segment(init_url, generation, map_is_mp4)) {
+                store_error(generation, "HLS: init segment failed");
+                diag_net_reset();
+                return false;
+            }
+            s_hls_init_pending = false;
+        }
+        bool new_segments = false;
+        for (uint32_t i = 0; i < s_hls_media.segment_count; ++i) {
+            if (!stream_active(generation)) return false;
+            const omnia_hls_segment_t *seg = &s_hls_media.segments[i];
+            if (seg->sequence < s_hls_next_seq) continue;   /* без повторов */
+            if (seg->discontinuity && s_hls_media.has_map) {
+                /* после разрыва потока фрагмент может смениться: init
+                 * перезапускается перед следующим сегментом. */
+                s_hls_init_pending = true;
+            }
+            if (s_hls_init_pending && s_hls_media.map_uri[0] != '\0') {
+                char init_url[OMNIA_RADIO_URL_CAP];
+                copy_text(base, sizeof(base), media_url);
+                if (!omnia_radio_url_resolve(base, s_hls_media.map_uri,
+                                             init_url, sizeof(init_url))) {
+                    continue;
+                }
+                if (!hls_fetch_segment(init_url, generation, map_is_mp4)) {
+                    store_error(generation, "HLS: init after DISCONTINUITY");
+                    return false;
+                }
+                s_hls_init_pending = false;
+            }
+            char seg_url[OMNIA_RADIO_URL_CAP];
+            copy_text(base, sizeof(base), media_url);
+            if (!omnia_radio_url_resolve(base, seg->uri, seg_url,
+                                         sizeof(seg_url))) {
+                s_hls_next_seq = seg->sequence + 1U;
+                continue;
+            }
+            const bool mp4 = has_suffix_ci(seg->uri, ".mp4") ||
+                             has_suffix_ci(seg->uri, ".m4s");
+            if (!hls_fetch_segment(seg_url, generation, mp4)) {
+                store_error(generation, "HLS: сегмент не получен");
+                diag_net_reset();
+                return false;
+            }
+            s_hls_next_seq = seg->sequence + 1U;
+            s_hls_seq_valid = true;
+            new_segments = true;
+        }
+        if (s_hls_media.end_list) {
+            diag_net_reset();
+            return true;             /* VOD-закончился: EOF наружу */
+        }
+        if (!stream_active(generation)) return false;
+        /* 4) Опрос media-манифеста: targetduration/2, но не чаще 1/с. */
+        uint32_t poll_ms = (uint32_t)s_hls_media.target_duration_s * 500U;
+        if (poll_ms < RADIO_HLS_POLL_MIN_MS) poll_ms = RADIO_HLS_POLL_MIN_MS;
+        if (!new_segments && poll_ms < 4000U) {
+            /* Новых сегментов не было — не мельтим опросами. */
+            poll_ms = 4000U;
+        }
+        const int64_t deadline =
+            esp_timer_get_time() + (int64_t)poll_ms * 1000;
+        while (stream_active(generation) && esp_timer_get_time() < deadline) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (!stream_active(generation)) return false;
+        hls_manifest_ctx_t m = { 0 };
+        s_hls_manifest_len = 0U;
+        if (!hls_http_get(media_url, generation, hls_manifest_sink, &m) ||
+            m.failed) {
+            if (!autoheal_wait(generation, &retries,
+                               "HLS: обновление манифеста")) {
+                return false;
+            }
+            continue;
+        }
+        bool master_again = false;
+        uint32_t bw_again = 0U;
+        if (!hls_parse_accumulated(&master_again, &bw_again)) {
+            if (!autoheal_wait(generation, &retries,
+                               "HLS: обновление не разобрано")) {
+                return false;
+            }
+            continue;
+        }
+        if (master_again) {
+            /* плейлист вернулся к master — заново с выбором потока. */
+            s_hls_seq_valid = false;
+            continue;
+        }
+        /* Свежий media: обновить инициализацию, не опуская next_seq. */
+        s_hls_init_pending = s_hls_media.has_map && s_hls_init_pending;
+        if (s_hls_seq_valid &&
+            s_hls_media.media_sequence > s_hls_next_seq) {
+            /* Сегменты ушли из плейлиста — продолжаем с нового края. */
+            s_hls_next_seq = s_hls_media.media_sequence;
+        }
+    }
 }
 
 static void run_station(const radio_cmd_t *cmd)
@@ -2588,6 +3164,13 @@ static void run_station(const radio_cmd_t *cmd)
                 return;
             }
             if (!finish_text_plain_probe()) return;
+            /* HLS Live (.m3u8): собственная сессия вместо прямого потока. */
+            if (hls_response_detected()) {
+                radio_hls_run(s_worker.url, cmd->generation,
+                              s_parser.playlist, s_parser.playlist_len);
+                compressed_ring_mark_eof(cmd->generation);
+                return;
+            }
             if (s_parser.playlist_mode ||
                 (!s_parser.audio_mode && s_parser.playlist_len > 0U)) {
                 if (!extract_playlist_url((const char *)s_parser.playlist,

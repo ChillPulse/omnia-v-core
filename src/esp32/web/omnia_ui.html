@@ -240,7 +240,9 @@
    * 32×32 даже на узких экранах: flex-basis фиксирует ширину, элемент не
    * сплющивается в эллипс при нехватке места в flex-строке. */
   #radioNowAdd{width:32px;height:32px;min-width:32px;flex:0 0 32px;
-    padding:0;border-radius:50%;font-size:16px;line-height:1}
+    padding:0;border-radius:50%;font-size:16px;line-height:1;
+    /* Высококонтрастный знак во всех 6 темах: цвет текста = цвет рамки. */
+    color:var(--fg);background:transparent;border:1.5px solid currentColor}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
   #radioNowAdd[aria-pressed="true"]{background:var(--acc);color:#fff;
     border-color:var(--acc);font-weight:700}
@@ -282,6 +284,8 @@
   .vol-row{display:flex;align-items:center;gap:14px}
   .vol-row input[type=range]{flex:1;min-width:0;margin:0}
   .vol-row .vol{font-size:24px;min-width:86px;flex:0 0 auto}
+  /* §Часть3.5: строка LUFS-бейджа — отдельным рядом под цифрой громкости. */
+  .lufs-row{justify-content:flex-start;gap:8px;margin-top:6px}
   @media(prefers-reduced-motion:reduce){.radio-scroll{scroll-behavior:auto}}
 
 
@@ -401,7 +405,7 @@
     color:var(--dim);font-size:11px;letter-spacing:.22em;text-transform:uppercase}
   .track{font-size:17px;font-weight:600;text-align:center;margin-bottom:2px;
     overflow:hidden}
-  .artist{font-size:12px;color:var(--dim);text-align:center;
+  .artist{font-size:14px;color:var(--dim);text-align:center;
     letter-spacing:.04em;overflow:hidden}
   /* §Часть2.1: бегущая строка «Сейчас играет» (трек + станция) — движение
    * задаёт syncMarquee() через Web Animations API; здесь только clipping. */
@@ -533,7 +537,7 @@
          stroke-linecap="round" stroke-linejoin="round">
         <rect x="16" y="18" width="58" height="36" rx="18"/>
         <path d="M94,54 V18 L124,45 L154,18 V54"/>
-        <path d="M174,54 V26 Q174,18 182,18 L218,48 Q226,54 226,46 V18"/>
+        <path d="M174,54 V26 Q174,18 182,18 L226,54 V18"/>
         <path d="M246,30 V54"/>
         <path d="M266,54 L295,18 L324,54"/>
         <path d="M16,68 H324" stroke-width="1.5" opacity="0.3"/>
@@ -642,11 +646,14 @@
   <section class="card">
     <div class="row vol-row">
       <div class="vol"><span id="volTxt">—</span><small>дБ</small></div>
-      <!-- LUFS: бейдж активной поправки станции (ползунок НЕ двигается) + сброс. -->
+      <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
+    </div>
+    <!-- §Часть3.5: LUFS-бейдж — отдельной компактной строкой ПОД цифрой
+         громкости (ползунок НЕ двигается). -->
+    <div class="row lufs-row">
       <span id="lufsBadge" class="badge hide" title="Активная LUFS-поправка станции">0 дБ</span>
       <button id="lufsReset" class="hide" title="Сбросить LUFS-поправку станции"
               aria-label="Сбросить LUFS-поправку станции">✕</button>
-      <input id="vol" type="range" min="-96" max="0" step="0.5" value="-24" aria-label="Громкость">
     </div>
   </section>
 
@@ -715,7 +722,7 @@
          «Жанр / Категория»; нумерация строк переехала в Настройки. -->
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
     <div class="note">Плейлист · до 1024 станций. Нажмите строку для запуска эфира;
-      тяните за ручку <b>⋮⋮</b> слева, чтобы менять порядок.</div>
+      порядок меняется в меню строки: <b>↑ Выше</b> / <b>↓ Ниже</b>.</div>
     <div class="favorite-actions">
       <!-- Три кнопки экспорта свёрнуты в одно меню (§Часть2.2). -->
       <div class="export-menu">
@@ -1357,7 +1364,7 @@ function renderSrc(){
  * страница-то уже открыта, значит сеть работает. */
 function renderHeader(){
   const on = !!(state && state.online);
-  $("link").textContent = on ? "DSP V-Core • Active" : "DSP V-Core • No Link";
+  $("link").textContent = on ? "Active" : "DSP V-Core • No Link";
   $("link").className = on ? "on" : "off";
   $("link").title = on
     ? "Аудиоядро DSP отвечает по внутренней шине"
@@ -1932,7 +1939,20 @@ async function radioRefresh(){
       $('radioUrl').value = radioData.custom_url;
       $('radioName').value = radioData.custom_name || "Моя станция";
     }
-    if (radioData.error) $('radioNote').textContent = radioData.error;
+    if (radioData.error) {
+      $('radioNote').textContent = radioData.error;
+    } else {
+      /* §Часть3: строка состояния эфира под «Своя станция». */
+      const stName = radioHumanName(radioData.station) ||
+        (radioLastSelection && radioLastSelection.name) || "Интернет-радио";
+      const noteByState = {
+        playing: "В эфире: " + stName,
+        buffering: "Буферизация: " + stName,
+        connecting: "Подключаемся: " + stName,
+        stopped: "Остановлено"
+      };
+      if (noteByState[radioData.state]) $('radioNote').textContent = noteByState[radioData.state];
+    }
     render();
   } catch(e){ /* отдельный запрос статуса не влияет на управление DSP */ }
 }
@@ -1980,6 +2000,8 @@ function radioRowPressBind(row, station){
   const onAbort = () => cleanup();
   row.addEventListener("pointerdown", event => {
     if (event.button !== undefined && event.button !== 0) return;
+    /* §Часть3.6: перетаскивание пальцем отключено — оставляем только мышь. */
+    if (event.pointerType === "touch") return;
     if (event.target && event.target.closest && event.target.closest(".no-drag")) return;
     sx = event.clientX; sy = event.clientY;
     timer = setTimeout(() => {
@@ -2049,6 +2071,38 @@ function radioDragEnd(event){
   api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl})
     .then(() => radioFavoritesRefresh())
     .catch(e => { toast(e.message, "bad"); radioFavoritesRefresh(); });
+}
+/* §Часть3.6: сдвиг станции на ±1 видимую строку (фильтр/жанр учитываются). */
+async function radioFavoriteMoveBy(station, delta){
+  const vis = radioVisibleFavorites;
+  const vi = vis.findIndex(s => s.url === station.url);
+  if (vi < 0) return;
+  const ti = vi + delta;
+  if (ti < 0 || ti >= vis.length) return;
+  const target = vis[ti];
+  const arr = radioFavorites;
+  const from = arr.findIndex(s => s.url === station.url);
+  if (from < 0) return;
+  let beforeUrl;
+  if (delta > 0){
+    /* Вниз: вставить ПЕРЕД элементом, следующим за target в полном списке
+     * (или в конец, если target — последний). */
+    const tiFull = arr.findIndex(s => s.url === target.url);
+    beforeUrl = (tiFull >= 0 && arr[tiFull + 1]) ? arr[tiFull + 1].url : "";
+  } else {
+    /* Вверх: station встаёт ровно перед target. */
+    beforeUrl = target.url;
+  }
+  const moved = arr.splice(from, 1)[0];
+  if (beforeUrl){
+    const idx = arr.findIndex(s => s.url === beforeUrl);
+    arr.splice(idx < 0 ? arr.length : idx, 0, moved);
+  } else arr.push(moved);
+  radioFavoritesRender();
+  try {
+    await api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl});
+    await radioFavoritesRefresh();
+  } catch(e){ toast(e.message, "bad"); radioFavoritesRefresh(); }
 }
 /* §Часть3.3: категории шапки плейлиста — жанры из имён станций списка
  * плюс спецкатегории (★/FLAC/320k/откалиброванные LUFS). */
@@ -2148,7 +2202,26 @@ function radioFavoritesRender(){
       pop.hidden = true;
       await radioFavoriteRemove(station.url);
     };
-    pop.append(rename, remove);
+    /* §Часть3.6: порядок в плейлисте — пункты меню вместо drag пальцем. */
+    const moveUp = document.createElement("button");
+    moveUp.type = "button";
+    moveUp.textContent = "\u2191 \u042b\u0448\u0435";
+    moveUp.onclick = async event => {
+      event.stopPropagation();
+      pop.hidden = true;
+      await radioFavoriteMoveBy(station, -1);
+    };
+    const moveDown = document.createElement("button");
+    moveDown.type = "button";
+    moveDown.textContent = "\u2193 \u041d\u0438\u0436\u0435";
+    moveDown.onclick = async event => {
+      event.stopPropagation();
+      pop.hidden = true;
+      await radioFavoriteMoveBy(station, +1);
+    };
+    /* Порядок: Редактировать/Удалить — первыми (позиции popover фиксированы
+     * хост-тестом), сдвиг порядка — следом. */
+    pop.append(rename, remove, moveUp, moveDown);
     more.onclick = event => {
       event.stopPropagation();   /* клик по ⋮ не запускает строку */
       pop.hidden = !pop.hidden;

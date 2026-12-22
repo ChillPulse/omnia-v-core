@@ -94,6 +94,48 @@ bool omnia_radio_icy_feed(omnia_radio_parser_t *parser,
                           uint8_t *audio_out, size_t audio_cap,
                           size_t *audio_len);
 
+/* ---- HLS (.m3u8) playlists: bounded, host-testable parsing ---- */
+
+#define OMNIA_HLS_MAX_SEGMENTS          24U
+
+typedef struct {
+    char     uri[OMNIA_RADIO_URL_CAP];  /* URI as written (may be relative) */
+    uint32_t duration_ms;               /* from #EXTINF:<seconds>, 0 = none */
+    bool     discontinuity;             /* #EXT-X-DISCONTINUITY before it */
+} omnia_hls_segment_t;
+
+typedef struct {
+    uint32_t target_duration_s;         /* #EXT-X-TARGETDURATION (0 = none) */
+    uint32_t media_sequence;            /* #EXT-X-MEDIA-SEQUENCE (0 default) */
+    bool     has_media_sequence;
+    bool     end_list;                  /* #EXT-X-ENDLIST seen */
+    bool     has_map;
+    char     map_uri[OMNIA_RADIO_URL_CAP]; /* #EXT-X-MAP:URI="..." raw URI */
+    size_t   segment_count;
+    omnia_hls_segment_t segments[OMNIA_HLS_MAX_SEGMENTS];
+} omnia_hls_media_t;
+
+typedef struct {
+    uint32_t bandwidth;                 /* BANDWIDTH attribute (0 = none) */
+    bool     flac;                      /* CODECS mentions flac */
+    char     uri[OMNIA_RADIO_URL_CAP];  /* URI as written (may be relative) */
+} omnia_hls_variant_t;
+
+/* True when the body carries HLS tags (#EXT-X-). */
+bool omnia_hls_is_manifest(const uint8_t *body, size_t len);
+
+/* Parse a master playlist (#EXT-X-STREAM-INF): keep the best variant —
+ * FLAC beats non-FLAC, then the highest BANDWIDTH. URI is copied verbatim
+ * (the caller resolves it against the master URL). */
+bool omnia_hls_parse_master(const uint8_t *body, size_t len,
+                            omnia_hls_variant_t *out);
+
+/* Parse a media playlist: TARGETDURATION, MEDIA-SEQUENCE, EXT-X-MAP,
+ * DISCONTINUITY flags and up to OMNIA_HLS_MAX_SEGMENTS #EXTINF entries.
+ * Segments keep their raw (possibly relative) URIs. */
+bool omnia_hls_parse_media(const uint8_t *body, size_t len,
+                           omnia_hls_media_t *out);
+
 #ifdef __cplusplus
 }
 #endif
