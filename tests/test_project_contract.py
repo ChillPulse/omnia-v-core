@@ -421,7 +421,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('radioDragStart(event, station, row)', ui)
         self.assertIn('document.addEventListener("pointermove", radioDragMove', ui)
         self.assertIn('document.addEventListener("pointerup", radioDragEnd', ui)
-        self.assertIn('grip.className = "pl-grip"', ui)
+        # §Ревизия: ручка ⋮⋮ удалена — drag стартует с карточки по долгому
+        # удержанию (radioRowPressBind), порог 220 мс / 8 px.
+        self.assertIn('function radioRowPressBind(', ui)
+        self.assertIn('let timer = null, sx = 0, sy = 0', ui)
         self.assertIn('touch-action:none', ui)
         self.assertIn('action:"move", url:station.url, before:beforeUrl', ui)
         self.assertIn('id="radioNumSw"', ui)
@@ -799,7 +802,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('strcmp(request.action, "star")', web)
         self.assertIn('item->starred ?', web)
         for token in ('role="tablist"', 'role="tabpanel"', 'aria-controls="radioSearchPanel"',
-                      'aria-controls="radioPlaylistPanel"', 'radioStarredOnly', 'Только избранные ★',
+                      'aria-controls="radioPlaylistPanel"', 'id="srcToggle"', 'aria-expanded',
                       'text-overflow:ellipsis;white-space:nowrap', 'overscroll-behavior-y:contain',
                       'radioNowAdd', 'is-playing', 'is-selected', 'event.stopPropagation()'):
             self.assertIn(token, ui)
@@ -2740,7 +2743,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('fill="var(--logo-accent)"', header)
         self.assertIn('<rect x="16" y="18" width="58" height="36" rx="18"/>',
                       header)
-        self.assertIn('A15,15 0 0 1 124,33', header)
+        self.assertIn('M94,54 V18 L124,45 L154,18 V54', header)
         self.assertIn('<circle cx="45" cy="36" r="4.2"', header)
         self.assertIn('<path d="M78,76 L89,98 L100,76"/>', header)
         self.assertIn('<circle cx="186" cy="87" r="10.5"', header)
@@ -2833,11 +2836,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('width="164" height="50"', header)
         self.assertNotIn('<text', header)
         self.assertNotIn('ALL-IN-ONE', header)
-        # O: капсула rx=18 + точка (45,36); M: арки r=15, апекс y=18.
+        # O: капсула rx=18 + точка (45,36); M: две прямые диагонали к
+        # вершине V (124,45) со скруглёнными вершинами — геометрия референса.
         self.assertIn('<rect x="16" y="18" width="58" height="36" rx="18"/>',
                       header)
-        self.assertIn('A15,15 0 0 1 124,33', header)
-        self.assertIn('A15,15 0 0 1 154,33', header)
+        self.assertIn('M94,54 V18 L124,45 L154,18 V54', header)
+        self.assertIn('stroke-linecap="round" stroke-linejoin="round"', header)
         # N: скруглённые переходы; I: штрих y=30..54 + точка сверху;
         # A: шеврон без перекладины + точка у основания.
         self.assertIn('M174,54 V26 Q174,18 182,18', header)
@@ -2901,12 +2905,16 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(f'id="{select_id}"', ui)
         for option in ('≥192', 'Lossless', '>RU<', '>DE<', '>JP<'):
             self.assertIn(option, ui)
-        self.assertIn('id="genreChips"', ui)
+        # §Ревизия: чипы жанров убраны — селект «Жанр»: ТОП-подборки + каталог.
+        self.assertNotIn('id="genreChips"', ui)
+        self.assertIn('RADIO_TOPS', ui)
+        for top in ('top-world', 'top-flac', 'top-320', 'top-new'):
+            self.assertIn(top, ui)
         self.assertIn('bitrateMin=192', ui)
         self.assertIn('codec=flac', ui)
-        for genre in ('Synthwave', 'Retrowave', 'Lo-Fi', 'Ambient/Chillout',
+        for genre in ('Synthwave', 'Retrowave', 'Vaporwave', 'Lo-Fi', 'Ambient',
                       'Deep House', 'Drum & Bass', 'Classic Rock',
-                      'Soundtracks', 'Russian'):
+                      'Soundtracks', 'Русский эфир', 'Русский рок', 'Liquid DnB'):
             self.assertIn(genre, ui)
         # URL уже в плейлисте → «✓ В списке» без дубля.
         self.assertIn('"✓ В списке"', ui)
@@ -2938,6 +2946,82 @@ class ProjectContract(unittest.TestCase):
         for key in ('ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'):
             self.assertIn(key, ui)
 
+
+    def test_final_ux2_mobile_src_osd_row_settings_lufs(self):
+        """Финальный UX-PR: компактная мобильная шапка (2 строки), свернутый
+        панель ИСТОЧНИК, LIVE OSD по умолчанию выключен (localStorage),
+        компактная строка плейлиста (drag по долгому удержанию, LUFS-бейдж
+        под названием, звезда-иконка, меню ⋮ с Редактировать/Удалить,
+        marquee на играющей строке), ТОП-подборки + каталог жанров в селекте,
+        select в цвет темы, сон/нумерация в Настройках, LUFS: стоп-скан,
+        цель −18.0 и перескан текущей."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+        header = ui[ui.index('<header>'):ui.index('</header>')]
+
+        # --- Часть 1: мобильная шапка — nav прямой ребёнок header,
+        # статус-полоска второй строкой с равномерным распределением. ---
+        self.assertIn('@media (max-width:640px)', ui)
+        self.assertIn('.statusline{order:3;width:100%;justify-content:space-between;gap:4px}',
+                      ui)
+        self.assertIn('nav{order:2}', ui)
+        # nav выведен из .statusline (двухстрочный mobile-макет).
+        status_end = header.index('class="statusline"')
+        nav_pos = header.index('<nav id="nav"')
+        self.assertGreater(nav_pos, status_end, 'nav must follow statusline')
+
+        # --- ИСТОЧНИК: свёрнут по умолчанию, компактная строка + шеврон. ---
+        self.assertIn('id="srcToggle"', ui)
+        self.assertIn('aria-expanded="false"', ui)
+        self.assertIn('id="srcBody" class="src-body" hidden', ui)
+        self.assertIn('function updateSourceNote(', ui)
+        self.assertIn('$("srcCurrent").textContent = (src ? src.name : "NETWORK") + " · " + mode',
+                      ui)
+
+        # --- LIVE OSD: по умолчанию ВЫКЛ, состояние в localStorage. ---
+        self.assertIn('localStorage.getItem("omnia.osd") === "1"', ui)
+        self.assertNotIn('osdSw.checked = true; /* default', ui)
+
+        # --- Круглая ✓/+: жёсткий размер и flex. ---
+        self.assertIn('#radioNowAdd{width:32px;height:32px;min-width:32px;flex:0 0 32px;',
+                      ui)
+
+        # --- Часть 2: строка плейлиста. ---
+        self.assertIn('function radioRowPressBind(', ui)
+        self.assertIn('let timer = null, sx = 0, sy = 0', ui)
+        self.assertIn('row._suppressClick', ui)
+        self.assertNotIn('pl-grip', ui)
+        self.assertIn('star.className = "fav-star no-drag"', ui)
+        self.assertIn('menu.className = "row-menu no-drag"', ui)
+        self.assertIn('rename.textContent = "Редактировать"', ui)
+        self.assertIn('remove.textContent = "Удалить"', ui)
+        self.assertIn('meta.appendChild(chip)', ui)
+        self.assertIn('title._mqPlain = title.textContent', ui)
+        self.assertIn('setMarquee(title, title._mqPlain);', ui)
+
+        # --- Часть 3: ТОП + каталог жанров, select в цвет темы. ---
+        self.assertIn('const RADIO_TOPS', ui)
+        self.assertNotIn('genreChips', ui)
+        self.assertIn('color-scheme:dark', ui)
+        self.assertIn('body[data-persona="daylight"] select{color-scheme:light}', ui)
+        self.assertIn('select option{background:var(--card2);color:var(--txt)}', ui)
+
+        # --- Шапка плейлиста разгружена: сон и нумерация в Настройках. ---
+        settings = ui[ui.index('id="screen-settings"'):]
+        self.assertIn('id="sleepTimer"', settings)
+        self.assertIn('id="radioNumSw"', settings)
+        head = ui[ui.index('class="playlist-head"'):
+                   ui.index('id="radioResults"')]
+        self.assertNotIn('id="sleepTimer"', head)
+        self.assertNotIn('radioStarredOnly', ui)
+
+        # --- LUFS: стоп-скан, цель −18.0, перескан текущей. ---
+        self.assertIn('id="scanStopBtn"', ui)
+        self.assertIn('$("scanStopBtn").onclick = () => radioLufsScanStop()', ui)
+        self.assertIn('$("scanStopBtn").classList.toggle("hide", !st)', ui)
+        self.assertIn('Целевой уровень −18.0 LUFS', ui)
+        self.assertIn('id="lufsRescanBtn"', ui)
+        self.assertIn('lufsRescanTimer', ui)
+        self.assertIn('trim:127', ui)
 
 if __name__ == '__main__':
     unittest.main()

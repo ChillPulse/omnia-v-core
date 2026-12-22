@@ -48,7 +48,8 @@
   .lufs-chip{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
     font-size:10px;color:var(--dim);border:1px solid var(--line);
     border-radius:6px;padding:1px 5px;white-space:nowrap;flex:0 0 auto;
-    letter-spacing:.02em;font-variant-numeric:tabular-nums}
+    letter-spacing:.02em;font-variant-numeric:tabular-nums;
+    margin-left:6px;vertical-align:1px}   /* §ревизия: chip живёт в small */
   /* Метка недоступной станции после скана доступности: аккуратный ×,
    * trim не перезаписывается — станцию можно перепроверить позже. */
   .dead-x{color:var(--err);font-size:13px;font-weight:600;line-height:1;
@@ -85,6 +86,17 @@
   nav button.sel{background:rgba(56,189,248,.16);color:#bfe8ff}
   nav svg{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.7;
     stroke-linecap:round;stroke-linejoin:round}
+  /* §Ревизия (360–412 px): компактная мобильная шапка в 2 логичные строки —
+   * (1) логотип слева + кнопки действий Play/EQ/Настройки справа на одной
+   * линии; (2) статус-полоска DSP/WS/Wi-Fi на всю ширину с равномерным
+   * распределением. nav — прямой ребёнок header, порядок задаётся order. */
+  @media (max-width:640px){
+    header{gap:8px}
+    .brand{margin-right:auto}
+    nav{order:2}
+    .statusline{order:3;width:100%;justify-content:space-between;gap:4px}
+    .statusline #link{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
+  }
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
   .lbl{font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--dim);margin-bottom:10px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -126,6 +138,16 @@
   input[type=text],input[type=password],input[type=search],input[type=url]{width:100%;font:inherit;font-size:16px;padding:12px;
     border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--txt)}
   #radioSearch{min-width:0;flex:1}
+  /* §Ревизия: все <select> и <option> — в цвет активной темы. Тёмные темы:
+   * тёмный читаемый фон (--card2) и светлый текст (--txt); Daylight Pure —
+   * светлый фон и тёмный текст через color-scheme. Берутся битрейт/формат/
+   * страна/жанр/жанр-категория/сон/импорт/буфер. */
+  select{font:inherit;font-size:14px;padding:9px 10px;
+    border:1px solid var(--line);border-radius:10px;
+    background:var(--card2);color:var(--txt);color-scheme:dark;
+    cursor:pointer;max-width:100%}
+  select option{background:var(--card2);color:var(--txt)}
+  body[data-persona="daylight"] select{color-scheme:light}
   #bl::-webkit-slider-thumb{background:var(--warn);box-shadow:0 2px 8px rgba(255,180,84,.45)}
   #bl::-moz-range-thumb{background:var(--warn)}
   #toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translate(-50%,80px);
@@ -181,12 +203,32 @@
   /* Нумерация строк: моноширинный префикс «1.» перед названием станции. */
   .pl-num{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
     color:var(--dim);font-size:12px;margin-right:6px;font-weight:400}
-  /* Ручка перетаскивания ⋮⋮ слева: широкий захват пальцем; pointer-события
-     (mouse + touch) и touch-action:none не уводят список в скролл. */
-  .radio-entry .pl-grip{flex:0 0 34px;width:34px;min-width:34px;height:40px;
-    padding:0;font-size:14px;letter-spacing:-1px;cursor:grab;touch-action:none;
-    background:transparent;border:1px solid var(--line);color:var(--dim)}
-  .radio-entry .pl-grip:active{cursor:grabbing;color:var(--acc);border-color:var(--acc)}
+  /* §Ревизия: отдельной ручки ⋮⋮ больше нет — вся карточка строки это
+     область перетаскивания по долгому удержанию (~220 мс). touch-action:pan-y
+     отдаёт вертикальный скролл браузеру, пока палец не задержится. */
+  .radio-entry{touch-action:pan-y}
+  .radio-entry.dragging{opacity:.75;border-color:var(--acc)}
+  /* Звёздочка — лёгкая иконочная кнопка строго по размеру иконки. */
+  .radio-entry .fav-star{flex:0 0 auto;width:auto;min-width:0;height:auto;
+    padding:1px 3px;border:none;background:transparent;color:var(--dim);
+    font-size:16px;line-height:1;cursor:pointer}
+  .radio-entry .fav-star[aria-pressed="true"]{color:var(--acc)}
+  /* Компактное вертикальное меню ⋮ у правого края: Редактировать/Удалить. */
+  .radio-entry .row-menu{position:relative;flex:0 0 auto;display:flex}
+  .radio-entry .row-more{width:26px;min-width:26px;height:32px;min-height:32px;
+    padding:0;border:none;background:transparent;color:var(--dim);
+    font-size:17px;line-height:1;cursor:pointer;border-radius:8px}
+  .radio-entry .row-more:hover{color:var(--txt);background:var(--card2)}
+  .radio-entry .row-pop{position:absolute;right:0;top:calc(100% + 3px);z-index:25;
+    display:flex;flex-direction:column;min-width:136px;padding:4px;
+    background:var(--card);border:1px solid var(--line);border-radius:10px;
+    box-shadow:0 10px 24px rgba(0,0,0,.4)}
+  .radio-entry .row-pop[hidden]{display:none}
+  .radio-entry .row-pop button{width:100%;flex:0 0 auto;height:34px;min-height:34px;
+    padding:6px 10px;border:none;background:transparent;color:var(--txt);
+    text-align:left;font-size:13px;cursor:pointer;border-radius:7px}
+  .radio-entry .row-pop button:hover{background:var(--card2)}
+  .radio-entry .row-pop button.danger{color:var(--err)}
   .radio-entry.drop-before{outline:2px dashed var(--acc);outline-offset:-2px}
   /* Строка «Авто-уровень громкости (LUFS)» + автоскан — в разделе Настройки. */
   .lufs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}
@@ -194,10 +236,11 @@
   #lufsBadge.lufs-active{border-color:var(--acc);color:#bfe8ff}
   #lufsReset{flex:0 0 auto;width:30px;height:30px;min-height:30px;padding:0;
     border-radius:9px;font-size:13px}
-  /* §Часть2.2: компактный +/✓ справа от названия — круглая 32×32 в стиле
-   * звёздочки плейлиста (Apple Music/WiiM). */
-  #radioNowAdd{width:32px;height:32px;min-width:32px;padding:0;
-    border-radius:50%;font-size:16px;line-height:1;flex:0 0 auto}
+  /* §Часть2.2/ревизия: компактный +/✓ справа от названия — строгий круг
+   * 32×32 даже на узких экранах: flex-basis фиксирует ширину, элемент не
+   * сплющивается в эллипс при нехватке места в flex-строке. */
+  #radioNowAdd{width:32px;height:32px;min-width:32px;flex:0 0 32px;
+    padding:0;border-radius:50%;font-size:16px;line-height:1}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент. */
   #radioNowAdd[aria-pressed="true"]{background:var(--acc);color:#fff;
     border-color:var(--acc);font-weight:700}
@@ -208,6 +251,18 @@
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
   .src-strip .btns{grid-template-columns:repeat(4,1fr)}
   .src-strip .btns button{font-size:13px;letter-spacing:.03em;padding:10px 6px}
+  /* §Ревизия: сворачиваемая шапка панели «Источник» (свёрнута по умолчанию). */
+  .src-toggle{display:flex;align-items:center;gap:10px;width:100%;min-height:38px;
+    padding:7px 10px;background:transparent;border:1px solid transparent;
+    border-radius:11px;cursor:pointer;text-align:left}
+  .src-toggle:hover{border-color:var(--line)}
+  .src-toggle .lbl{margin:0;flex:0 0 auto}
+  .src-current{flex:1;min-width:0;font-size:13px;color:var(--txt);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .src-chev{flex:0 0 auto;color:var(--dim);font-size:12px;transition:transform .15s}
+  .src-toggle[aria-expanded="true"] .src-chev{transform:rotate(180deg)}
+  .src-body{margin-top:10px}
+  .src-body[hidden]{display:none}
   /* §Часть1.3: сетка тем — строго 2×3, чтобы «Stealth Monochrome»
    * помещался в последний ряд целиком. */
   #personaBtns{grid-template-columns:repeat(3,1fr)}
@@ -352,20 +407,13 @@
    * задаёт syncMarquee() через Web Animations API; здесь только clipping. */
   .mq-in{display:inline-block;white-space:nowrap;will-change:transform}
   .mq-on{text-align:left!important}
-  /* §Часть3.2: чипы жанров — один клик = мгновенный поиск по жанру. */
-  .genre-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
-  .genre-chips button{font-size:12px;padding:5px 11px;border-radius:999px;
-    background:transparent;color:var(--dim);border:1px solid var(--line);
-    cursor:pointer}
-  .genre-chips button:hover{color:var(--fg);border-color:var(--acc)}
-  .genre-chips button.sel{background:var(--acc);border-color:var(--acc);
-    color:#fff}
   /* §Часть3.3: шапка плейлиста (жанр/категория, случайная, таймер сна). */
   .playlist-head{display:flex;align-items:center;gap:8px;margin-top:10px}
   .playlist-head select{flex:1;min-width:0}
   .playlist-head .rand-btn{flex:0 0 auto;min-width:44px;font-size:17px}
-  .playlist-head .sleep-box{display:flex;align-items:center;gap:6px;
-    flex:0 0 auto;color:var(--dim);font-size:12px}
+  .sleep-box{display:flex;align-items:center;gap:8px;
+    color:var(--dim);font-size:13px;margin-top:10px}
+  .sleep-box select{flex:0 0 auto}
   /* §Часть3.1: сентинел бесконечной подгрузки в конце выдачи поиска. */
   .load-sentinel{height:2px}
   .transport{display:flex;align-items:center;justify-content:center;gap:12px;margin:14px 0 6px}
@@ -472,8 +520,10 @@
          role="img" aria-label="OMNIA V-CORE">
       <!-- §Часть1.2: только векторные контуры — без текстовых элементов и
            слогана. O — капсула
-           (rx=18) с центральной точкой; M — две полукруглые арки (r=15,
-           апекс y=18) с общим центральным штрихом; N — вертикали с плавной
+           (rx=18) с центральной точкой; M — ОРИГИНАНАЛЬНАЯ геометрия из
+           референса: две прямые диагонали, сходящиеся по центру (вершина
+           124,45), со скруглёнными вершинами (linecap/linejoin round);
+           N — вертикали с плавной
            диагональю и скруглёнными переходами; I — штрих y=30..54 с точкой
            на уровне верхнего края; A — шеврон без перекладины, вершина
            (295,18), точка у основания; ниже тонкий разделитель и
@@ -482,7 +532,7 @@
       <g fill="none" stroke="var(--logo-fg)" stroke-width="6.5"
          stroke-linecap="round" stroke-linejoin="round">
         <rect x="16" y="18" width="58" height="36" rx="18"/>
-        <path d="M94,54 V33 A15,15 0 0 1 124,33 V54 M124,33 A15,15 0 0 1 154,33 V54"/>
+        <path d="M94,54 V18 L124,45 L154,18 V54"/>
         <path d="M174,54 V26 Q174,18 182,18 L218,48 Q226,54 226,46 V18"/>
         <path d="M246,30 V54"/>
         <path d="M266,54 L295,18 L324,54"/>
@@ -508,25 +558,25 @@
     <span id="hdrWifi" class="wifi-ico hide" role="img"
           aria-label="Уровень сигнала Wi-Fi" title="Уровень Wi-Fi"><i></i><i></i><i></i><i></i></span>
     <span id="hdrWifiDbm" class="hide">—</span>
-    <nav id="nav" aria-label="Экраны">
-      <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
-        <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-      </button>
-      <button data-screen="dsp" aria-label="DSP" title="DSP">
-        <svg viewBox="0 0 24 24"><path d="M4 20V10M9 20V4M15 20v-6M20 20V8"/></svg>
-      </button>
-      <button data-screen="settings" aria-label="Настройки" title="Настройки">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/>
-          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3
-                   1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1
-                   a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1
-                   a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9
-                   a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1
-                   a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1
-                   a1.7 1.7 0 0 0-1.5 1z"/></svg>
-      </button>
-    </nav>
   </div>
+  <nav id="nav" aria-label="Экраны">
+    <button data-screen="player" class="sel" aria-label="Плеер" title="Плеер">
+      <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+    </button>
+    <button data-screen="dsp" aria-label="DSP" title="DSP">
+      <svg viewBox="0 0 24 24"><path d="M4 20V10M9 20V4M15 20v-6M20 20V8"/></svg>
+    </button>
+    <button data-screen="settings" aria-label="Настройки" title="Настройки">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/>
+        <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3
+                 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1
+                 a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1
+                 a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9
+                 a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1
+                 a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1
+                 a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </nav>
 </header>
 
 <!-- ============ Экран 1: Плеер (главная) ============ -->
@@ -534,14 +584,23 @@
 <section class="screen active" id="screen-player">
   <!-- Все 4 входа — одной горизонтальной полосой в самом верху под шапкой;
        синхронизируется с /api/state (см. renderSrc/render). -->
+  <!-- §Ревизия: панель «Источник» сворачивается и по умолчанию свёрнута —
+       в свёрнутом виде компактная строка текущего источника + шеврон. -->
   <section class="card src-strip">
-    <div class="lbl">Источник</div>
-    <div class="btns" id="srcBtns"></div>
-    <div class="src-sub">
-      <div class="note" id="srcNote">Web-радио и DLNA</div>
-      <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
-        <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
-        <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
+    <button id="srcToggle" class="src-toggle" aria-expanded="false"
+            aria-controls="srcBody" aria-label="Показать выбор источника">
+      <span class="lbl">Источник</span>
+      <span class="src-current" id="srcCurrent">NETWORK · Web-радио</span>
+      <span class="src-chev" aria-hidden="true">▾</span>
+    </button>
+    <div id="srcBody" class="src-body" hidden>
+      <div class="btns" id="srcBtns"></div>
+      <div class="src-sub">
+        <div class="note" id="srcNote">Web-радио и DLNA</div>
+        <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
+          <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
+          <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
+        </div>
       </div>
     </div>
   </section>
@@ -640,9 +699,6 @@
         </select>
       </label>
     </div>
-    <!-- §Часть3.2: лента чипов-жанров — один клик и поиск уже отфильтрован. -->
-    <div class="genre-chips" id="genreChips" role="group"
-         aria-label="Быстрый выбор жанра"></div>
     <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
     </div>
     <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
@@ -654,18 +710,9 @@
       </select>
       <button id="radioRandomBtn" class="rand-btn" title="Случайная станция"
               aria-label="Случайная станция из плейлиста">🎲</button>
-      <span class="sleep-box">Сон
-        <select id="sleepTimer" aria-label="Таймер сна">
-          <option value="0" selected>Выкл</option>
-          <option value="15">15 мин</option>
-          <option value="30">30 мин</option>
-          <option value="45">45 мин</option>
-          <option value="60">60 мин</option>
-        </select>
-      </span>
     </div>
-    <label class="radio-filter"><input id="radioStarredOnly" type="checkbox"> Только избранные ★</label>
-    <label class="radio-filter"><input id="radioNumSw" type="checkbox"> Нумерация строк</label>
+    <!-- §Ревизия: «Только избранные ★» убрано — категория ★ живёт в списке
+         «Жанр / Категория»; нумерация строк переехала в Настройки. -->
     <div id="radioFavorites" class="netlist radio-scroll" aria-live="polite"></div>
     <div class="note">Плейлист · до 1024 станций. Нажмите строку для запуска эфира;
       тяните за ручку <b>⋮⋮</b> слева, чтобы менять порядок.</div>
@@ -809,9 +856,14 @@
     <div class="lbl">Авто-уровень громкости (LUFS)</div>
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
-      <span class="note" style="margin:0">Авто-уровень (LUFS, −18 LUFS)</span>
+      <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
       <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
       <button id="radioAvailScan" title="Одним проходом проверяет доступность всех станций плейлиста и меряет LUFS там, где станция играет">Быстрый скан доступности + LUFS</button>
+      <!-- §Ревизия: явная остановка любого работающего скана — видна рядом
+           с обеими кнопками сканера только во время работы. -->
+      <button id="scanStopBtn" class="hide">Стоп скан</button>
+      <!-- §Ревизия: единичный свежий замер текущей играющей станции. -->
+      <button id="lufsRescanBtn" title="Сбрасывает прежний trim и запускает свежие 3 окна по 1.5 с на текущей станции; бейдж громкости обновляется сразу">Пересканировать текущую</button>
     </div>
     <div class="note">Автоскан последовательно проигрывает некалиброванные станции
       плейлиста и сохраняет поправку каждой (включая точные 0.0 дБ). Станции,
@@ -821,6 +873,23 @@
       поправки.</div>
     <button id="deadRemoveBtn" class="danger hide" style="margin-top:8px"
             title="Удалить из плейлиста станции, недоступные после скана">Удалить недоступные (0)</button>
+  </section>
+
+  <!-- §Ревизия: «Нумерация строк» и «Таймер сна» переехали сюда из шапки
+       плейлиста — окно плейлиста разгружено. -->
+  <section class="card">
+    <div class="lbl">Плейлист</div>
+    <label class="radio-filter"><input id="radioNumSw" type="checkbox"> Нумерация строк</label>
+    <div class="sleep-box">Таймер сна
+      <select id="sleepTimer" aria-label="Таймер сна">
+        <option value="0" selected>Выкл</option>
+        <option value="15">15 мин</option>
+        <option value="30">30 мин</option>
+        <option value="45">45 мин</option>
+        <option value="60">60 мин</option>
+      </select>
+      <span class="note" style="margin:0">затухание 60 с, громкость восстанавливается</span>
+    </div>
   </section>
 
   <section class="card">
@@ -1235,7 +1304,21 @@ function updateSourceNote(srcId){
   const active = SRC_DESC[srcId] ? srcId : "esp32";
   if ($("srcNote")) $("srcNote").textContent = SRC_DESC[active];
   if ($("netModeBtns")) $("netModeBtns").classList.toggle("hide", active !== "esp32");
+  /* §Ревизия: компактная строка свёрнутой панели «NETWORK · Web-радио». */
+  if ($("srcCurrent")){
+    const src = SRC.find(s => s.id === active);
+    const mode = active !== "esp32" ? SRC_DESC[active]
+      : (netMode === "dlna" ? "DLNA" : "Web-радио");
+    $("srcCurrent").textContent = (src ? src.name : "NETWORK") + " · " + mode;
+  }
 }
+/* §Ревизия: раскрытие/свертка панели «Источник» (по умолчанию свёрнута). */
+$("srcToggle").onclick = () => {
+  const body = $("srcBody");
+  const open = !!body.hidden;
+  body.hidden = !open;
+  $("srcToggle").setAttribute("aria-expanded", String(open));
+};
 
 function renderSrc(){
   const box = $("srcBtns");
@@ -1263,6 +1346,7 @@ function renderSrc(){
         x.classList.toggle("sel", active);
         x.setAttribute("aria-pressed", String(active));
       });
+      updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
     };
   });
   updateSourceNote(state ? state.source : "esp32");
@@ -1730,6 +1814,28 @@ function radioUpdateSelection(){
     row.classList.toggle("is-selected", selected && !playing);
     row.querySelector(".radio-entry-info").setAttribute("aria-current", selected ? "true" : "false");
   }
+  /* §Ревизия: syncMarquee подключается к АКТИВНОЙ (играющей) строке списка
+   * плейлиста — длинное название плавно прокручивается и внутри списка;
+   * у остальных строк — обычный текст без анимации. */
+  const plBox = $("radioFavorites");
+  if (plBox && plBox.children){
+    for (const prow of plBox.children){
+      if (!prow || !prow.children || !prow.children[0]) continue;
+      const info = prow.children[0];
+      const title = info && info.children ? info.children[0] : null;
+      if (!title || title._mqPlain == null) continue;
+      const playingRow = !!(prow.classList && prow.classList.contains("is-playing"));
+      if (playingRow){
+        setMarquee(title, title._mqPlain);
+      } else if (title._mqText != null){
+        const m = mqAnims.get(title);
+        if (m){ m.anim.cancel(); mqAnims.delete(title); }
+        if (title.classList && title.classList.remove) title.classList.remove("mq-on");
+        title.textContent = title._mqPlain;
+        title._mqText = null;
+      }
+    }
+  }
   const now = $("radioNowAdd");
   const saved = radioFavorites.some(item => item.url === url);
   /* Настоящий тумблер (Б7): «+» — нет в плейлисте; яркий акцентный «✓» —
@@ -1765,13 +1871,23 @@ function radioMakeEntry(name, detail, url){
   row.className = "net radio-entry";
   row.dataset.url = url;
   row.dataset.stationId = stationIdFor(url);
-  row.onclick = () => radioPlay(url, name, false);
+  row.onclick = (e) => {
+    /* §Ревизия: клик, завершивший жест долгого удержания (drag), не играет. */
+    if (row._suppressClick){ row._suppressClick = false; return Promise.resolve(); }
+    /* Кнопки меню/звёзды не должны дёргать запуск станции. */
+    if (e && e.target && e.target.closest && e.target.closest(".no-drag"))
+      return Promise.resolve();
+    /* Промис возвращаем намеренно (как и раньше): системный click() ждёт
+     * завершения, включая радио-обновление — на этом держатся тесты. */
+    return radioPlay(url, name, false);
+  };
   const info = document.createElement("button");
   info.type = "button";
   info.className = "radio-entry-info";
   info.setAttribute("aria-label", "Слушать " + name);
   const title = document.createElement("b");
   title.textContent = name || "Интернет-радио";
+  title._mqPlain = title.textContent;   /* §ревизия: база для syncMarquee */
   const meta = document.createElement("small");
   meta.textContent = detail || "";
   info.append(title, meta);
@@ -1845,6 +1961,38 @@ function radioDragClear(){
     document.removeEventListener("pointercancel", radioDragEnd);
   }
   radioDrag = null;
+}
+/* §Ревизия: перетаскивание всей карточкой строки по долгому удержанию
+ * (~220 мс). До срабатывания таймера обычный клик запускает станцию;
+ * смещение >8 px до срабатывания отменяет жест — вертикальный скролл
+ * пальцем (touch-action:pan-y) и выделение текста не страдают. */
+function radioRowPressBind(row, station){
+  let timer = null, sx = 0, sy = 0;
+  const cleanup = () => {
+    if (timer){ clearTimeout(timer); timer = null; }
+    row.removeEventListener("pointermove", onMove);
+    row.removeEventListener("pointerup", onAbort);
+    row.removeEventListener("pointercancel", onAbort);
+  };
+  const onMove = e => {
+    if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) cleanup();
+  };
+  const onAbort = () => cleanup();
+  row.addEventListener("pointerdown", event => {
+    if (event.button !== undefined && event.button !== 0) return;
+    if (event.target && event.target.closest && event.target.closest(".no-drag")) return;
+    sx = event.clientX; sy = event.clientY;
+    timer = setTimeout(() => {
+      timer = null;
+      row._suppressClick = true;
+      setTimeout(() => { row._suppressClick = false; }, 400);  /* окно для click */
+      radioDragStart(event, station, row);
+      cleanup();   /* document-слушатели drag уже вешены внутри radioDragStart */
+    }, 220);
+    row.addEventListener("pointermove", onMove);
+    row.addEventListener("pointerup", onAbort);
+    row.addEventListener("pointercancel", onAbort);
+  });
 }
 function radioDragStart(event, station, row){
   if (event.button !== undefined && event.button !== 0) return;
@@ -1951,34 +2099,39 @@ function radioFavoritesRender(){
   const category = $("radioGenreFilter") ? $("radioGenreFilter").value : "all";
   for (let idx = 0; idx < radioFavorites.length; ++idx){
     const station = radioFavorites[idx];
-    if ($("radioStarredOnly").checked && !station.starred) continue;
     if (!radioCategoryMatch(station, category)) continue;
     radioVisibleFavorites.push(station);
     /* Нумерация строк: моноширинный «1.» перед названием (опция в localStorage). */
     const displayName = radioNumbering ? (idx + 1) + ". " + station.name : station.name;
     const row = radioMakeEntry(displayName, station.url, station.url);
-    const grip = document.createElement("button");
-    grip.type = "button";
-    grip.className = "pl-grip";
-    grip.textContent = "⋮⋮";
-    grip.title = "Перетащить станцию";
-    grip.setAttribute("aria-label", "Перетащить: " + station.name);
-    grip.onclick = event => event.stopPropagation(); /* клик по ручке не играет */
-    grip.addEventListener("pointerdown", event => radioDragStart(event, station, row));
-    row.prepend(grip);
+    /* §Ревизия: звёздочка — лёгкая иконочная кнопка строго по иконке. */
     const star = radioIcon(station.starred ? "★" : "☆", "Избранное: " + station.name, async () => {
       try {
         await api("/api/radio/favorites", {action:"star", url:station.url, starred:!station.starred});
         await radioFavoritesRefresh();
       } catch(e){ toast(e.message, "bad"); }
     });
+    star.className = "fav-star no-drag";
     star.setAttribute("aria-pressed", String(!!station.starred));
+    /* §Ревизия: ✎ и ✕ спрятаны в компактное вертикальное меню ⋮ у правого
+     * края строки (два пункта: Редактировать и Удалить). */
+    const menu = document.createElement("div");
+    menu.className = "row-menu no-drag";
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "row-more";
+    more.textContent = "\u22ee";
+    more.title = "Действия со станцией";
+    more.setAttribute("aria-label", "Меню: " + station.name);
+    const pop = document.createElement("div");
+    pop.className = "row-pop";
+    pop.hidden = true;
     const rename = document.createElement("button");
-    rename.textContent = "✎";
-    rename.title = "Переименовать";
-    rename.setAttribute("aria-label", rename.title);
+    rename.type = "button";
+    rename.textContent = "Редактировать";
     rename.onclick = async event => {
       event.stopPropagation();
+      pop.hidden = true;
       const nextName = prompt("Название станции", station.name);
       if (nextName === null || !nextName.trim()) return;
       try {
@@ -1987,32 +2140,47 @@ function radioFavoritesRender(){
       } catch(e){ toast(e.message, "bad"); }
     };
     const remove = document.createElement("button");
-    remove.textContent = "✕";
-    remove.title = "Удалить из плейлиста";
-    remove.setAttribute("aria-label", remove.title);
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "Удалить";
     remove.onclick = async event => {
       event.stopPropagation();
+      pop.hidden = true;
       await radioFavoriteRemove(station.url);
     };
-    /* Моноширинный микро-бейдж калибровки (справа) + метка недоступной
-     * станции — trim не трогаем, только визуальная пометка (§Часть2). */
-    if (lufsCalibrated(station.lufs)){
+    pop.append(rename, remove);
+    more.onclick = event => {
+      event.stopPropagation();   /* клик по ⋮ не запускает строку */
+      pop.hidden = !pop.hidden;
+      if (!pop.hidden){
+        const close = () => { pop.hidden = true; document.removeEventListener("click", close); };
+        document.addEventListener("click", close);
+      }
+    };
+    menu.append(more, pop);
+    /* §Ревизия: метка LUFS и пометка недоступности — во вторую подстроку
+     * рядом с URL/форматом; верхняя строка целиком отдана названию. */
+    const info = row.children[0];
+    const meta = info && info.children ? info.children[1] : null;
+    if (meta && lufsCalibrated(station.lufs)){
       const chip = document.createElement("span");
       chip.className = "lufs-chip";
       const tenths = station.lufs * 5;
-      chip.textContent = (tenths > 0 ? "+" : "") +
-        (tenths / 10).toFixed(1) + " дБ";
+      chip.textContent = (tenths > 0 ? "+" : "") + (tenths / 10).toFixed(1) + " дБ";
       chip.title = "LUFS-поправка станции";
-      row.appendChild(chip);
+      meta.appendChild(chip);
     }
-    if (radioDeadUrls.has(station.url)){
+    if (meta && radioDeadUrls.has(station.url)){
       const deadMark = document.createElement("span");
       deadMark.className = "dead-x";
       deadMark.textContent = "\u00d7";
       deadMark.title = "Станция недоступна после скана — перепроверьте позже";
-      row.appendChild(deadMark);
+      meta.appendChild(deadMark);
     }
-    row.append(star, rename, remove);
+    row.append(star, menu);
+    /* §Ревизия: вся карточка — drag-область по долгому удержанию (~220 мс);
+     * обычный клик и вертикальный скролл пальцем при этом не страдают. */
+    radioRowPressBind(row, station);
     box.appendChild(row);
   }
   if (!box.children.length) box.textContent = "Нет избранных станций. Отметьте их звёздочкой в плейлисте.";
@@ -2066,27 +2234,63 @@ const RADIO_MIRRORS = ["all", "de1", "de2", "nl1", "nl2", "at1", "at2", "fi1", "
 /* Жанровая сетка: ключ → метка; паттерны идут от частного к общему
  * (Classic Rock проверяется раньше Rock). Ключи же — и значение селекта,
  * и тег запроса к каталогу, и категория шапки плейлиста. */
+/* §Ревизия: ТОП-подборки каталога (серверные фильтры, без паттернов). */
+const RADIO_TOPS = [
+  ["top-world", "ТОП мира"],
+  ["top-flac", "ТОП Lossless FLAC"],
+  ["top-320", "ТОП Hi-Fi 320k"],
+  ["top-new", "ТОП новых"]
+];
+/* §Ревизия: расширенный каталог — 45 жанров (+4 ТОП сверху). Ключ = значение
+ * селекта и тег каталога (там, где тег с пробелом/кириллицей — задан явно);
+ * паттерны идут от частного к общему (Psytrance раньше Trance, Dubstep
+ * раньше Dub, Русский рок раньше Русского эфира, Smooth Jazz раньше Jazz). */
 const RADIO_GENRES = [
   ["synthwave", "Synthwave", ["synthwave"]],
   ["retrowave", "Retrowave", ["retrowave", "synthpop", "synth pop", "outrun"]],
+  ["vaporwave", "Vaporwave", ["vaporwave", "vapor"]],
+  ["darkwave", "Darkwave", ["darkwave", "dark wave"]],
   ["lofi", "Lo-Fi", ["lofi", "lo-fi", "lo fi"]],
-  ["ambient", "Ambient/Chillout", ["ambient", "chillout", "chill", "downtempo"]],
+  ["chillhop", "Chillhop", ["chillhop", "chill hop"]],
+  ["ambient", "Ambient", ["ambient"]],
+  ["chillout", "Chillout", ["chillout", "chill out", "chill-out"]],
+  ["downtempo", "Downtempo", ["downtempo", "down tempo"]],
+  ["triphop", "Trip-Hop", ["trip-hop", "trip hop", "tripwave"]],
+  ["nujazz", "Nu Jazz", ["nu jazz", "nujazz"]],
+  ["smoothjazz", "Smooth Jazz", ["smooth jazz"]],
   ["jazz", "Jazz", ["jazz"]],
+  ["bossanova", "Bossa Nova", ["bossa nova", "bossa"]],
   ["lounge", "Lounge", ["lounge"]],
   ["deephouse", "Deep House", ["deep house", "deephouse"]],
+  ["progressivehouse", "Progressive House", ["progressive house", "prog house"]],
+  ["techhouse", "Tech House", ["tech house", "tech-house"]],
+  ["psytrance", "Psytrance", ["psytrance", "psy trance"]],
   ["trance", "Trance", ["trance"]],
+  ["minimal", "Minimal", ["minimal"]],
   ["techno", "Techno", ["techno"]],
-  ["dnb", "Drum & Bass", ["drum and bass", "drum & bass", "dnb", "jungle"]],
-  ["classicrock", "Classic Rock", ["classic rock", "classic"]],
-  ["rock", "Rock", ["rock"]],
+  ["liquiddnb", "Liquid DnB", ["liquid drum", "liquid dnb", "liquid drum'n'bass"]],
+  ["dnb", "Drum & Bass", ["drum and bass", "drum & bass", "dnb"]],
+  ["dubstep", "Dubstep", ["dubstep", "dub step"]],
+  ["dub", "Dub", ["dub "]],
+  ["idm", "IDM", ["idm"]],
+  ["indie", "Indie", ["indie"]],
+  ["alternative", "Alternative", ["alternative", "alt rock"]],
+  ["classicrock", "Classic Rock", ["classic rock"]],
+  ["hardrock", "Hard Rock", ["hard rock"]],
+  ["postrock", "Post-Rock", ["post-rock", "post rock"]],
   ["metal", "Metal", ["metal"]],
   ["classical", "Classical", ["classical", "orchestra", "symphony"]],
+  ["opera", "Opera", ["opera"]],
   ["blues", "Blues", ["blues"]],
-  ["soulfunk", "Soul/Funk", ["soul", "funk", "r&b"]],
+  ["soul", "Soul", ["soul"]],
+  ["funk", "Funk", ["funk"]],
+  ["disco", "Disco", ["disco"]],
   ["reggae", "Reggae", ["reggae", "ska"]],
-  ["y2k", "80s/90s", ["80s", "90s", "80's", "90's"]],
+  ["y80s", "80s", ["80s", "80's", "1980"]],
+  ["y90s", "90s", ["90s", "90's", "1990"]],
   ["soundtrack", "Soundtracks", ["soundtrack", "movie", "film", "cinema"]],
-  ["russian", "Russian", ["russian", "russia", "русск"]]
+  ["russianrock", "Русский рок", ["русский рок", "russian rock", "ру рок"], "russian rock"],
+  ["russian", "Русский эфир", ["русск", "russian"], "russian"]
 ];
 function genreOf(text){
   const s = String(text || "").toLowerCase();
@@ -2117,10 +2321,20 @@ function radioSearchPath(offset){
   const genre = $("radioGenre").value;
   const country = $("radioCountry").value;
   const bit = $("radioBitrate").value || "any";
+  /* §Ревизия: ТОП-подборки — серверные сортировки/фильтры каталога;
+   * «ТОП новых» — свежие станции (lastclick), остальные — по кликам. */
+  let order = "clickcount";
+  if (genre === "top-new") order = "lastclick";
   const params = ["limit=60&offset=" + offset, "hidebroken=true",
-                  "order=clickcount", "reverse=true"];
+                  "order=" + order, "reverse=true"];
   if (query) params.push("name=" + encodeURIComponent(query));
-  if (genre) params.push("tag=" + encodeURIComponent(genre));
+  if (genre === "top-flac") params.push("codec=flac");
+  else if (genre === "top-320") params.push("bitrateMin=320");
+  else if (genre && !genre.startsWith("top-")){
+    /* Тег может отличаться от ключа селекта (4-й элемент: «russian rock»). */
+    const entry = RADIO_GENRES.find(x => x[0] === genre);
+    params.push("tag=" + encodeURIComponent(entry && entry[3] ? entry[3] : genre));
+  }
   if (country) params.push("country=" + encodeURIComponent(country.toUpperCase()));
   if (bit === "192") params.push("bitrateMin=192");
   else if (bit === "320") params.push("bitrateMin=320");
@@ -2174,7 +2388,9 @@ function radioRenderSearchResults(){
     if (bit === "320" && entry.bitrate && entry.bitrate < 320 && !entry.flac) return false;
     if (bit === "lossless" && !(entry.flac || entry.format === "flac")) return false;
     if (country && entry.country !== country) return false;
-    if (genre && genreOf(entry.tags + " " + entry.name) !== genre) return false;
+    /* ТОП-подборки — серверный фильтр, клиентские паттерны к ним не применимы. */
+    if (genre && !genre.startsWith("top-") &&
+        genreOf(entry.tags + " " + entry.name) !== genre) return false;
     if (query && !entry.name.toLowerCase().includes(query) &&
         !entry.details.toLowerCase().includes(query)) return false;
     return true;
@@ -2325,7 +2541,8 @@ for (const id of ["radioSearchTab", "radioPlaylistTab"]){
     $(playlist ? "radioPlaylistTab" : "radioSearchTab").focus();
   };
 }
-$("radioStarredOnly").onchange = radioFavoritesRender;
+/* §Ревизия: чекбокс «Только избранные ★» убран — категория «★ Избранные»
+ * живёт внутри выпадающего списка «Жанр / Категория». */
 /* §Часть3.3: фильтр шапки плейлиста и случайная станция из видимого списка. */
 $("radioGenreFilter").addEventListener("change", radioFavoritesRender);
 $("radioRandomBtn").onclick = () => {
@@ -2361,34 +2578,24 @@ $("radioSearch").addEventListener("input", () => {
 $("radioFormat").addEventListener("change", () => {
   if (radioSearchResults.length) radioRenderSearchResults();
 });
-/* ═══ §Часть3.2: селекты каталога + лента чипов-жанров. ═══ Смена любого
- * фильтра перезапускает поиск с нулевой порции (offset=0); чип — один
- * клик и выдача уже отобрана по жанру, повторный клик снимает фильтр. */
-function radioSyncChips(){
-  const current = $("radioGenre").value;
-  for (const b of document.querySelectorAll("#genreChips button")){
-    b.classList.toggle("sel", b.dataset.genre === current);
-  }
+/* ═══ §Ревизия: селект «Жанр» — ТОП-подборки + расширенный каталог ═══
+ * (чипы под строкой поиска убраны). Смена любого фильтра перезапускает
+ * поиск с нулевой порции (offset=0); уточнения по уже загруженной выдаче —
+ * мгновенно, без запросов. */
+for (const top of RADIO_TOPS){
+  const opt = document.createElement("option");
+  opt.value = top[0];
+  opt.textContent = top[1];
+  $("radioGenre").appendChild(opt);
 }
 for (const genreEntry of RADIO_GENRES){
-  const key = genreEntry[0], label = genreEntry[1];
   const opt = document.createElement("option");
-  opt.value = key;
-  opt.textContent = label;
+  opt.value = genreEntry[0];
+  opt.textContent = genreEntry[1];
   $("radioGenre").appendChild(opt);
-  const chip = document.createElement("button");
-  chip.type = "button";
-  chip.dataset.genre = key;
-  chip.textContent = label;
-  chip.onclick = () => {
-    $("radioGenre").value = ($("radioGenre").value === key) ? "" : key;
-    radioSyncChips();
-    radioSearch(true);
-  };
-  $("genreChips").appendChild(chip);
 }
 for (const id of ["radioBitrate", "radioCountry", "radioGenre"]){
-  $(id).addEventListener("change", () => { radioSyncChips(); radioSearch(true); });
+  $(id).addEventListener("change", () => radioSearch(true));
 }
 $("radioPlayUrl").onclick = () => radioPlay($("radioUrl").value.trim(), $("radioName").value.trim() || "Своя станция", false);
 $("radioSavePlay").onclick = async () => {
@@ -2482,6 +2689,8 @@ function radioLufsScanButton(){
   /* Пока идёт скан, вторая кнопка заблокирована — без параллельных проходов. */
   $("radioLufsScan").disabled = !!st && !quick;
   $("radioAvailScan").disabled = !!quick;
+  /* §Ревизия: явная кнопка «Стоп скан» видна только во время работы. */
+  $("scanStopBtn").classList.toggle("hide", !st);
 }
 async function radioLufsScanFinish(completed, note){
   const st = radioLufsScanState;
@@ -2610,6 +2819,51 @@ $("radioLufsScan").onclick = () => {
 $("radioAvailScan").onclick = () => {
   if (radioLufsScanState) radioLufsScanStop();
   else void radioLufsScanStart("quick");
+};
+/* §Ревизия: явная остановка любого работающего скана (авто/быстрый). */
+$("scanStopBtn").onclick = () => radioLufsScanStop();
+/* §Ревизия: единичный перескан ТЕКУЩЕЙ играющей станции — прежний trim
+ * сбрасывается в маркер INT8_MAX, эфир перезапускается (свежие 3 окна
+ * по 1.5 с считает прошивка при включённом авто-уровне), бейдж громкости
+ * и строка плейлиста обновляются сразу после калибровки. */
+let lufsRescanTimer = null;
+$("lufsRescanBtn").onclick = async () => {
+  const data = radioData || {};
+  const url = data.requested_url || data.url ||
+    (radioLastSelection ? radioLastSelection.url : "");
+  if (!radioIsHttpUrl(url)){ toast("Нет текущей станции для перескана", "bad"); return; }
+  if (radioLufsScanState){ toast("Дождитесь окончания скана", "bad"); return; }
+  if (lufsRescanTimer){ toast("Перескан уже идёт", "bad"); return; }
+  try {
+    await api("/api/radio/favorites", {action:"lufs", url:url, trim:127});
+    if (!$("radioLufsSw").checked){
+      await api("/api/radio/lufs", {enabled:true});
+      $("radioLufsSw").checked = true;
+    }
+    const name = radioHumanName(data.station) ||
+      (radioLastSelection ? radioLastSelection.name : "") || "станция";
+    await radioPlay(url, name, false);
+    toast("Перескан «" + name + "»: замер 3 окна по 1.5 с…", "good");
+    const started = Date.now();
+    lufsRescanTimer = setInterval(() => {
+      api("/api/radio/favorites?url=" + encodeURIComponent(url))
+        .then(r => {
+          const item = r && r.items && r.items[0];
+          if (item && lufsCalibrated(item.lufs)){
+            clearInterval(lufsRescanTimer); lufsRescanTimer = null;
+            void radioFavoritesRefresh();   /* бейдж + строка плейлиста */
+            const tenths = item.lufs * 5;
+            toast("Готово: поправка " + (tenths > 0 ? "+" : "") +
+              (tenths / 10).toFixed(1) + " дБ", "good");
+          } else if (Date.now() - started > 20000){
+            clearInterval(lufsRescanTimer); lufsRescanTimer = null;
+            void radioFavoritesRefresh();
+            toast("Не откалибровалась за 20 с — повторите", "");
+          }
+        })
+        .catch(() => { /* разовый сбой опроса — ждём следующего тика */ });
+    }, 1500);
+  } catch(e){ toast(e.message, "bad"); }
 };
 /* Очистка «трупов»: подтверждение + пакетное удаление из плейлиста. */
 $("deadRemoveBtn").onclick = async () => {

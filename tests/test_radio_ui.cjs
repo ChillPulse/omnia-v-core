@@ -169,22 +169,23 @@ vm.runInContext(`(async () => {
   radioData.state = 'paused'; radioUpdateSelection();
   assert.equal(row.classList.contains('is-playing'), false);
   assert.equal(row.classList.contains('is-selected'), true);
-  /* Строки плейлиста теперь: [0] ручка ⋮⋮, [1] инфо, [2] ★, [3] ✎, [4] ✕. */
+  /* §Ревизия: строки плейлиста — [0] инфо, [1] ★, [2] меню ⋮ (✎/✕ внутри
+   * popover'а); карточка целиком — drag-область, ручка ⋮⋮ удалена. */
   let saved = $('radioFavorites').children[0];
-  assert.equal(saved.children[0].className, 'pl-grip', 'drag handle is first');
-  await saved.children[2].click();
+  assert.equal(saved.children[0].className, 'radio-entry-info', 'info card is the drag surface, no grip');
+  await saved.children[1].click();
   assert.equal(getPlays(), 1, 'star must not play');
   assert.equal(radioFavorites[0].starred, true);
-  $('radioStarredOnly').checked = true; radioFavoritesRender();
+  $('radioGenreFilter').value = 'starred'; radioFavoritesRender();
   assert.equal($('radioFavorites').children.length, 1);
-  await $('radioFavorites').children[0].children[3].click();
+  await $('radioFavorites').children[0].children[2].children[1].children[0].click();
   assert.equal(radioFavorites[0].name, 'Renamed');
   assert.equal(getPlays(), 1, 'rename must not play');
-  await $('radioFavorites').children[0].children[2].click();
+  await $('radioFavorites').children[0].children[1].click();
   assert.equal($('radioFavorites').children.length, 0, 'unstar removes filtered row only');
   assert.equal(radioFavorites.length, 1, 'unstar must keep playlist membership');
-  $('radioStarredOnly').checked = false; radioFavoritesRender();
-  await $('radioFavorites').children[0].children[4].click();
+  $('radioGenreFilter').value = ''; radioFavoritesRender();
+  await $('radioFavorites').children[0].children[2].children[1].children[1].click();
   assert.equal(radioFavorites.length, 0);
   assert.equal(getPlays(), 1, 'remove must not play');
   assert.equal($('radioNowAdd').textContent, '+');
@@ -354,12 +355,13 @@ vm.runInContext(`(async () => {
   /* --- Флагманский UX: нумерация, drag-and-drop, LUFS-бейдж, автоскан --- */
   radioFavoritesRender();
   let plRow = $('radioFavorites').children[0];
-  assert.equal(plRow.children[0].className, 'pl-grip', 'drag handle ⋮⋮ is first child');
-  /* «Нумерация строк»: моноширинный префикс «1.» перед названием станции. */
-  radioNumbering = true; radioFavoritesRender();
+  /* §Ревизия: ручка ⋮⋮ удалена — первым ребёнком идёт инфо-карточка. */
+  assert.equal(plRow.children[0].className, 'radio-entry-info', 'info card is first, drag surface is the row');
+  /* «Нумерация строк» (теперь переключатель в Настройках): префикс «1.» перед названием станции. */
+  radioNumbering = true; $('radioNumSw').checked = true; radioFavoritesRender();
   plRow = $('radioFavorites').children[0];
-  assert.ok(plRow.children[1].textContent.startsWith('1. '), 'numbering prefix in name');
-  radioNumbering = false; radioFavoritesRender();
+  assert.ok(plRow.children[0].children[0].textContent.startsWith('1. '), 'numbering prefix in name');
+  radioNumbering = false; $('radioNumSw').checked = false; radioFavoritesRender();
 
   /* Drag-and-drop: pointerdown/pointerup переносят станцию в конец,
    * локальный порядок меняется сразу, сервер получает move. */
