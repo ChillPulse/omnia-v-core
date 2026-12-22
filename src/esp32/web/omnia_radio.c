@@ -238,6 +238,9 @@ static inline void expand_mono_s32_inplace(int32_t *buf, size_t frames)
     }
 }
 static session_codec_t s_session_codec;
+/* Кодек, назначенный HLS-сессией по init-сегменту (stsd): decoder task
+ * применяет его вместо байтовой детекции (фрагменты fMP4 без сигнатур). */
+EXT_RAM_BSS_ATTR static volatile session_codec_t s_hls_codec_hint;
 static const omnia_decoder_ops_t *s_plugin_ops;
 static omnia_decoder_format_t s_plugin_format;
 /* Адаптивное окно FLAC-сессии (см. RADIO_FLAC_WINDOW_BASE_BYTES). */
@@ -343,6 +346,9 @@ static bool stream_active(uint32_t generation)
     return radio_active() && current_stream_generation() == generation;
 }
 
+/* Сброс телеметрии [DIAG] (NET+DEC); определён ниже, рядом с push. */
+static void diag_net_reset(void);
+
 static void compressed_ring_reset(uint32_t generation)
 {
     if (!s_compressed_lock) return;
@@ -354,6 +360,9 @@ static void compressed_ring_reset(uint32_t generation)
     s_compressed_consumed_bytes = 0U;
     xSemaphoreGive(s_compressed_lock);
     if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+    /* Остановка станции/смена поколения: скорость NET и имя кодека в
+     * [DIAG] сбрасываются вместе с кольцом. */
+    diag_net_reset();
 }
 
 static void compressed_ring_mark_eof(uint32_t generation)
@@ -1243,6 +1252,7 @@ static void radio_decoder_task(void *arg)
             if (s_plugin_ops) s_plugin_ops->reset(NULL);
             s_plugin_ops = NULL;
             s_session_codec = SESSION_UNKNOWN;
+            s_hls_codec_hint = SESSION_UNKNOWN;   /* HLS-назначение старой сессии */
             memset(&s_plugin_format, 0, sizeof(s_plugin_format));
             /* Быстрое переподключение (Auto-Heal) не сбрасывает общий кап10 с. */
             omnia_start_wd_restart_after_success(&s_start_wd);
@@ -1476,8 +1486,13 @@ static void radio_decoder_task(void *arg)
          * SESSION_AAC — AAC-плагин дождётся первого валидного ADTS. */
         if (s_session_codec == SESSION_UNKNOWN && available > 0U &&
             id3_skip_remaining == 0U) {
-            s_session_codec = detect_session_codec(s_parser.content_type,
-                                                   decode_window, available);
+            /* HLS: кодек назначен по init-сегменту (stsd: mp4a/fLaC/Opus) —
+             * байтовая детекция не участвует, фрагменты fMP4 без сигнатур. */
+            const session_codec_t hinted = s_hls_codec_hint;
+            s_session_codec = (hinted != SESSION_UNKNOWN)
+                ? hinted
+                : detect_session_codec(s_parser.content_type,
+                                       decode_window, available);
             s_flac_wide_window = false;  /* свежая сессия — окно пика заново */
             if (session_is_plugin(s_session_codec)) {
                 if (s_session_codec == SESSION_FLAC) s_plugin_ops = omnia_flac_ops();
@@ -2116,6 +2131,9 @@ static void diag_net_reset(void)
     s_diag_sock_state = "READ";
     omnia_diag_net_update(0U, (uint32_t)OMNIA_COMPRESSED_RING_BYTES,
                           0U, "READ");
+    /* Ошибка подключения/остановка станции: сбрасываем и имя кодека —
+     * [DIAG] не должен показывать устаревший DEC из прошлой сессии. */
+    omnia_diag_dec_reset();
 }
 
 /* Аудит §3.6 (P1): здоровое воспроизведение = сессия активна, не на паузе и
@@ -2309,7 +2327,7 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
 #define RADIO_HLS_RETRIES_MAX    3U
 #define RADIO_HLS_POLL_MIN_MS    1000U
 #define RADIO_HLS_REDIRECT_MAX   4U
-#define RADIO_HLS_PRE_CAP        4096U   /* байты fMP4 до 'mdat' */
+#define RADIO_HLS_PRE_CAP        8192U   /* байты fMP4 до 'mdat' (ftyp+moof) */
 
 EXT_RAM_BSS_ATTR static uint8_t s_hls_manifest[RADIO_HLS_MANIFEST_CAP];
 static size_t s_hls_manifest_len;
@@ -2333,6 +2351,67 @@ static esp_err_t hls_http_event(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
+/* ---- Keep-alive HLS: одно HTTP/TLS-соединение на несколько сегментов ----
+ * Между последовательными GET одного хоста соединение переиспользуется
+ * через esp_http_client_set_url (без полного cleanup + нового handshake);
+ * закрытие — только при ошибке подключения, смене origin или выходе. */
+static esp_http_client_handle_t s_hls_client;
+static char s_hls_origin[OMNIA_RADIO_URL_CAP];
+
+/* origin = "scheme://authority" (URL без пути) для сравнения хостов. */
+static bool hls_url_origin(const char *url, char *out, size_t cap)
+{
+    const char *sch = strstr(url, "://");
+    if (!sch || sch == url) return false;
+    const char *auth = sch + 3;
+    const char *end = strchr(auth, '/');
+    if (!end) end = url + strlen(url);
+    const size_t n = (size_t)(end - url);
+    if (n == 0U || n >= cap) return false;
+    memcpy(out, url, n);
+    out[n] = '\0';
+    return true;
+}
+
+static void hls_client_close(void)
+{
+    if (s_hls_client) {
+        esp_http_client_cleanup(s_hls_client);
+        s_hls_client = NULL;
+    }
+    s_hls_origin[0] = '\0';
+}
+
+/* Тот же origin → set_url (соединение живёт); иной/первый — свежий init. */
+static esp_http_client_handle_t hls_client_acquire(const char *url)
+{
+    char origin[OMNIA_RADIO_URL_CAP];
+    if (!hls_url_origin(url, origin, sizeof(origin))) return NULL;
+    if (s_hls_client && strcmp(s_hls_origin, origin) == 0) {
+        esp_http_client_set_url(s_hls_client, url);
+        return s_hls_client;
+    }
+    hls_client_close();
+    esp_http_client_config_t config = {
+        .url = url,
+        .event_handler = hls_http_event,
+        .timeout_ms = RADIO_HTTP_TIMEOUT_MS,
+        .buffer_size = RADIO_HTTP_BUFFER_BYTES,
+        .buffer_size_tx = 512,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .user_agent = "Lavf/60.16.100",
+        .disable_auto_redirect = true,
+        .keep_alive_enable = true,
+    };
+    s_hls_client = esp_http_client_init(&config);
+    if (!s_hls_client) return NULL;
+    copy_text(s_hls_origin, sizeof(s_hls_origin), origin);
+    (void)esp_http_client_set_method(s_hls_client, HTTP_METHOD_GET);
+    (void)esp_http_client_set_header(s_hls_client, "Accept", "*/*");
+    (void)esp_http_client_set_header(s_hls_client, "Cache-Control", "no-cache");
+    return s_hls_client;
+}
+
 /* GET с ограничением редиректов (≤4), чтение тела чанками → sink.
  * Отдаёт true, если тело прочитано до конца (FIN) без ошибок. */
 static bool hls_http_get(const char *url, uint32_t generation,
@@ -2344,22 +2423,8 @@ static bool hls_http_get(const char *url, uint32_t generation,
         if (!stream_active(generation)) return false;
         s_hls_location[0] = '\0';
         s_hls_location_seen = false;
-        esp_http_client_config_t config = {
-            .url = target,
-            .event_handler = hls_http_event,
-            .timeout_ms = RADIO_HTTP_TIMEOUT_MS,
-            .buffer_size = RADIO_HTTP_BUFFER_BYTES,
-            .buffer_size_tx = 512,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-            .user_agent = "Lavf/60.16.100",
-            .disable_auto_redirect = true,
-            .keep_alive_enable = true,
-        };
-        esp_http_client_handle_t client = esp_http_client_init(&config);
+        esp_http_client_handle_t client = hls_client_acquire(target);
         if (!client) return false;
-        (void)esp_http_client_set_method(client, HTTP_METHOD_GET);
-        (void)esp_http_client_set_header(client, "Accept", "*/*");
-        (void)esp_http_client_set_header(client, "Cache-Control", "no-cache");
         bool done = false;
         if (esp_http_client_open(client, 0) == ESP_OK) {
             (void)esp_http_client_set_timeout_ms(client,
@@ -2403,13 +2468,30 @@ static bool hls_http_get(const char *url, uint32_t generation,
                 if (omnia_radio_url_resolve(target, s_hls_location,
                                             resolved, sizeof(resolved))) {
                     copy_text(target, sizeof(target), resolved);
-                    esp_http_client_cleanup(client);
                     vTaskDelay(pdMS_TO_TICKS(100));
-                    goto next_hop;  /* redirect: новый GET */
+                    goto next_hop;  /* redirect: acquire сам сменит origin */
                 }
+                hls_client_close();
+                diag_net_reset();   /* редирект без Location — ошибка */
+                return false;
+            } else {
+                /* Ошибка подключения/статус: закрываем сокет (следующий
+                 * запрос сделает свежий handshake) и сбрасываем [DIAG]. */
+                hls_client_close();
+                diag_net_reset();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                return false;
             }
+        } else {
+            hls_client_close();
+            diag_net_reset();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            return false;
         }
-        esp_http_client_cleanup(client);
+        if (!done) {
+            /* Stall/обрыв/остановка: соединение грязное — не храним. */
+            hls_client_close();
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
         return done;
 next_hop:
@@ -2433,6 +2515,299 @@ static bool hls_manifest_sink(const uint8_t *data, size_t len, void *ctxv)
     return true;
 }
 
+/* ---- fMP4: кодек по init-сегменту (stsd) и ADTS для сэмплов mdat ----
+ * На стенде SomaFM 320K AAC HLS автодетект по телу сегмента ошибочно
+ * выбирал MP3 (в fMP4 нет сигнатур) и давал n=0. Кодек назначается по
+ * init-сегменту: mp4a/esds → AAC (+7-байтовый ADTS перед каждым сэмплом
+ * из trun/mdat), fLaC → FLAC, Opus → OPUS. */
+typedef enum {
+    HLS_MP4_NONE = 0,
+    HLS_MP4_AAC,
+    HLS_MP4_FLAC,
+    HLS_MP4_OPUS,
+} hls_mp4_codec_t;
+
+#define HLS_MP4_MAX_SAMPLES    1024U   /* cap sizes сэмплов одного сегмента */
+
+EXT_RAM_BSS_ATTR static hls_mp4_codec_t s_hls_mp4_codec;
+/* ADTS: profile (objectType-1), частотный индекс, каналы — из init. */
+static uint8_t s_hls_adts_profile = 1U;   /* AAC LC */
+static uint8_t s_hls_adts_freq = 4U;      /* 44100 */
+static uint8_t s_hls_adts_ch = 2U;        /* stereo */
+/* stsz из init (fallback размеров, если trun без sample_size). */
+static uint32_t s_hls_stsz_fixed;
+static uint32_t s_hls_stsz_count;
+EXT_RAM_BSS_ATTR static uint32_t s_hls_stsz_var[HLS_MP4_MAX_SAMPLES];
+static size_t s_hls_stsz_var_count;
+/* Размеры сэмплов текущего media-сегмента (из trun/stsz). */
+EXT_RAM_BSS_ATTR static uint32_t s_hls_trun_sizes[HLS_MP4_MAX_SAMPLES];
+static size_t s_hls_trun_count;
+static void hls_mp4_reset(void)
+{
+    s_hls_mp4_codec = HLS_MP4_NONE;
+    s_hls_codec_hint = SESSION_UNKNOWN;
+    s_hls_stsz_fixed = 0U;
+    s_hls_stsz_count = 0U;
+    s_hls_stsz_var_count = 0U;
+    s_hls_trun_count = 0U;
+    s_hls_adts_profile = 1U;
+    s_hls_adts_freq = 4U;
+    s_hls_adts_ch = 2U;
+}
+
+static uint32_t hls_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Частотный индекс ADTS из Hz (0xF = escape, не используется). */
+static uint8_t hls_freq_index(uint32_t hz)
+{
+    static const uint32_t table[13] = {
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+        16000, 12000, 11025, 8000, 7350
+    };
+    for (uint8_t i = 0; i < 13U; ++i) {
+        if (hz == table[i]) return i;
+    }
+    return 4U;   /* 44100 по умолчанию */
+}
+
+/* Рекурсивный обход mp4-боксов (глубина ≤8: moov→trak→mdia→minf→stbl). */
+static void hls_mp4_walk(const uint8_t *p, size_t start, size_t end,
+                         int depth)
+{
+    if (depth > 8) return;
+    size_t off = start;
+    while (off + 8U <= end) {
+        uint32_t sz = hls_be32(p + off);
+        const uint8_t *t = p + off + 4U;
+        if (sz < 8U || (uint64_t)off + sz > (uint64_t)end) return;
+        const size_t body = off + 8U;
+        const size_t next = off + sz;
+        const bool container =
+            memcmp(t, "moov", 4) == 0 || memcmp(t, "trak", 4) == 0 ||
+            memcmp(t, "mdia", 4) == 0 || memcmp(t, "minf", 4) == 0 ||
+            memcmp(t, "stbl", 4) == 0;
+        if (container) {
+            hls_mp4_walk(p, body, next, depth + 1);
+        } else if (memcmp(t, "stsd", 4) == 0 && body + 8U <= next) {
+            /* version/flags(4) + entry_count(4) → entries */
+            uint32_t count = hls_be32(p + body + 4U);
+            size_t eo = body + 8U;
+            for (uint32_t i = 0; i < count && eo + 8U <= next; ++i) {
+                const uint32_t esz = hls_be32(p + eo);
+                if (esz < 8U || eo + esz > next) break;
+                const uint8_t *fmt = p + eo + 4U;
+                if (memcmp(fmt, "mp4a", 4) == 0) {
+                    s_hls_mp4_codec = HLS_MP4_AAC;
+                    /* fixed header mp4a: channelcount(2) @+24, samplerate Q16.16 @+32 */
+                    if (esz >= 36U) {
+                        const uint32_t ch =
+                            ((uint32_t)p[eo + 24U] << 8) | p[eo + 25U];
+                        const uint32_t hz =
+                            ((uint32_t)p[eo + 32U] << 8) | p[eo + 33U];
+                        if (ch >= 1U && ch <= 7U) {
+                            s_hls_adts_ch = (uint8_t)ch;
+                        }
+                        if (hz >= 8000U && hz <= 96000U) {
+                            s_hls_adts_freq = hls_freq_index(hz);
+                        }
+                    }
+                    /* child boxes: esds → AudioSpecificConfig */
+                    size_t co = eo + 36U;
+                    if (co > eo + esz) co = eo + esz;
+                    while (co + 8U <= eo + esz) {
+                        const uint32_t csz = hls_be32(p + co);
+                        if (csz < 8U || co + csz > eo + esz) break;
+                        if (memcmp(p + co + 4U, "esds", 4) == 0 &&
+                            csz > 12U) {
+                            /* Скан payload: tag0x05 (DecoderSpecificInfo) */
+                            const uint8_t *es = p + co + 12U;
+                            const size_t elen = csz - 12U;
+                            for (size_t k = 0; k + 2U < elen; ++k) {
+                                if (es[k] != 0x05U) continue;
+                                const size_t alen = es[k + 1U];
+                                if (alen < 2U || alen > 4U ||
+                                    k + 2U + alen > elen) {
+                                    continue;
+                                }
+                                const uint8_t *a = es + k + 2U;
+                                const uint8_t obj =
+                                    (uint8_t)((a[0] >> 3) & 0x1FU);
+                                const uint8_t freq = (uint8_t)(
+                                    ((a[0] & 0x07U) << 1) | (a[1] >> 7));
+                                const uint8_t cfg =
+                                    (uint8_t)((a[1] >> 3) & 0x0FU);
+                                /* ADTS profile = objectType-1; SBR/HE-AAC
+                                 * (5/29) сигнализируется как AAC LC (1). */
+                                if (obj == 2U || obj == 5U || obj == 29U) {
+                                    s_hls_adts_profile = 1U;
+                                } else if (obj >= 1U && obj <= 4U) {
+                                    s_hls_adts_profile = (uint8_t)(obj - 1U);
+                                }
+                                if (freq > 0U && freq < 12U) {
+                                    s_hls_adts_freq = freq;
+                                }
+                                if (cfg >= 1U && cfg <= 7U) {
+                                    s_hls_adts_ch = cfg;
+                                }
+                                break;
+                            }
+                        }
+                        co += csz;
+                    }
+                } else if (memcmp(fmt, "fLaC", 4) == 0) {
+                    s_hls_mp4_codec = HLS_MP4_FLAC;
+                } else if (memcmp(fmt, "Opus", 4) == 0) {
+                    s_hls_mp4_codec = HLS_MP4_OPUS;
+                }
+                eo += esz;
+            }
+        } else if (memcmp(t, "stsz", 4) == 0 && body + 12U <= next) {
+            /* version/flags(4) + sample_size(4) + sample_count(4) + sizes */
+            const uint32_t fixed = hls_be32(p + body + 4U);
+            uint32_t count = hls_be32(p + body + 8U);
+            if (fixed > 0U) {
+                s_hls_stsz_fixed = fixed;
+                s_hls_stsz_count = count;
+            } else if (count > 0U) {
+                size_t so = body + 12U;
+                const uint32_t take = (count < HLS_MP4_MAX_SAMPLES)
+                    ? count : HLS_MP4_MAX_SAMPLES;
+                if ((uint64_t)so + (uint64_t)take * 4U <= (uint64_t)next) {
+                    for (uint32_t i = 0; i < take; ++i) {
+                        s_hls_stsz_var[i] = hls_be32(p + so + i * 4U);
+                    }
+                    s_hls_stsz_var_count = take;
+                    s_hls_stsz_count = count;
+                }
+            }
+        }
+        off = next;
+    }
+}
+
+/* init-сегмент (ftyp+moov): кодек сессии + параметры ADTS + stsz. */
+static void hls_mp4_parse_init(const uint8_t *p, size_t n)
+{
+    hls_mp4_reset();
+    hls_mp4_walk(p, 0U, n, 0);
+    switch (s_hls_mp4_codec) {
+    case HLS_MP4_AAC:
+        s_hls_codec_hint = SESSION_AAC;
+        break;
+    case HLS_MP4_FLAC:
+        s_hls_codec_hint = SESSION_FLAC;
+        break;
+    case HLS_MP4_OPUS:
+        s_hls_codec_hint = SESSION_OPUS;
+        break;
+    default:
+        break;
+    }
+    if (s_hls_codec_hint != SESSION_UNKNOWN) {
+        omnia_diag_event("HLS init: кодек %s (stsd)",
+                         s_hls_codec_hint == SESSION_AAC ? "AAC" :
+                         s_hls_codec_hint == SESSION_FLAC ? "FLAC" : "OPUS");
+    }
+}
+
+/* media-сегмент: moof→traf→trun → размеры сэмплов для ADTS-wrapping. */
+static void hls_mp4_parse_fragment(const uint8_t *p, size_t n)
+{
+    s_hls_trun_count = 0U;
+    /* Верхнеуровневые боксы сегмента: ftyp/moof/mdat. */
+    size_t off = 0U;
+    while (off + 8U <= n) {
+        const uint32_t sz = hls_be32(p + off);
+        if (sz < 8U || (uint64_t)off + sz > (uint64_t)n) return;
+        if (memcmp(p + off + 4U, "moof", 4) == 0) {
+            size_t fo = off + 8U;
+            const size_t fnext = off + sz;
+            while (fo + 8U <= fnext) {
+                const uint32_t fsz = hls_be32(p + fo);
+                if (fsz < 8U || fo + fsz > fnext) break;
+                if (memcmp(p + fo + 4U, "traf", 4) == 0) {
+                    size_t to = fo + 8U;
+                    const size_t tnext = fo + fsz;
+                    while (to + 8U <= tnext) {
+                        const uint32_t tsz = hls_be32(p + to);
+                        if (tsz < 8U || to + tsz > tnext) break;
+                        if (memcmp(p + to + 4U, "trun", 4) == 0 &&
+                            tsz >= 16U) {
+                            const uint8_t flags = p[to + 11U];
+                            const uint32_t scnt = hls_be32(p + to + 12U);
+                            size_t ro = to + 16U;
+                            if (flags & 0x01U) ro += 4U;  /* data_offset */
+                            if (flags & 0x02U) ro += 4U;  /* first flags */
+                            if (scnt == 0U || scnt > HLS_MP4_MAX_SAMPLES) {
+                                /* больше лимита — без ADTS (пишем как есть) */
+                            } else if ((flags & 0x200U) != 0U) {
+                                /* sample_size_present: sizes прямо в trun.
+                                 * Порядок полей: duration(0x100), size(0x200),
+                                 * flags(0x400), ctso(0x800). */
+                                bool valid = true;
+                                size_t so = ro;
+                                for (uint32_t i = 0; i < scnt; ++i) {
+                                    const size_t size_off =
+                                        so + ((flags & 0x100U) ? 4U : 0U);
+                                    if (size_off + 4U > to + tsz) {
+                                        valid = false;
+                                        break;
+                                    }
+                                    s_hls_trun_sizes[i] =
+                                        hls_be32(p + size_off);
+                                    so = size_off + 4U +
+                                        ((flags & 0x400U) ? 4U : 0U) +
+                                        ((flags & 0x800U) ? 4U : 0U);
+                                }
+                                if (valid) s_hls_trun_count = scnt;
+                            } else if (s_hls_stsz_count > 0U) {
+                                /* trun без sizes → размеры из stsz (init) */
+                                for (uint32_t i = 0; i < scnt; ++i) {
+                                    if (s_hls_stsz_var_count > 0U) {
+                                        const uint32_t vi =
+                                            (i < s_hls_stsz_var_count)
+                                                ? i : 0U;
+                                        s_hls_trun_sizes[i] =
+                                            s_hls_stsz_var[vi];
+                                    } else {
+                                        s_hls_trun_sizes[i] =
+                                            s_hls_stsz_fixed;
+                                    }
+                                }
+                                s_hls_trun_count = scnt;
+                            }
+                        }
+                        to += tsz;
+                    }
+                }
+                fo += fsz;
+            }
+            return;   /* первый moof — единственный в сегменте */
+        }
+        off += sz;
+    }
+}
+
+/* 7-байтовый ADTS-заголовок (без CRC) для сэмпла длиной frame_len. */
+static void hls_adts_header(uint8_t out[7], uint32_t frame_len)
+{
+    if (frame_len > 8191U) frame_len = 8191U;
+    out[0] = 0xFFu;
+    out[1] = 0xF1u;   /* sync, MPEG-4, layer 0, protection absent */
+    out[2] = (uint8_t)((s_hls_adts_profile << 6) |
+                       (s_hls_adts_freq << 2) |
+                       ((s_hls_adts_ch >> 2) & 0x01u));
+    out[3] = (uint8_t)(((s_hls_adts_ch & 0x03u) << 6) |
+                       ((frame_len >> 11) & 0x03u));
+    out[4] = (uint8_t)((frame_len >> 3) & 0xFFu);
+    out[5] = (uint8_t)(((frame_len & 0x07u) << 5) | 0x1Fu);
+    out[6] = 0xFCu;
+}
+
 /* Контекст извлечения аудио из сегмента: raw (FLAC/AAC-ADTS/MP3) пишется
  * как есть; fMP4 — state-машина по 'mdat' (перекрытие хвоста между чанками). */
 typedef struct {
@@ -2447,6 +2822,11 @@ typedef struct {
     size_t pend_len;
     uint8_t carry[3];                /* хвост чанка для split-мача "mdat" */
     size_t carry_len;
+    bool init_segment;               /* это init (moov) — не парсим moof */
+    bool adts_started;               /* wrap уже включался для сегмента */
+    bool wrap_adts;                  /* AAC: ADTS перед каждым сэмплом */
+    size_t sample_idx;               /* индекс сэмпла в s_hls_trun_sizes */
+    size_t sample_pos;               /* байт сэмпла уже записано */
 } hls_seg_ctx_t;
 
 static bool hls_mdat_begin(hls_seg_ctx_t *c, const uint8_t *hdr, size_t hdr_len,
@@ -2467,20 +2847,40 @@ static bool hls_mdat_begin(hls_seg_ctx_t *c, const uint8_t *hdr, size_t hdr_len,
     }
     c->in_mdat = true;
     *consumed = 8U;
+    if (!c->init_segment && !c->adts_started) {
+        /* Первый mdat сегмента: размеры сэмплов — из moof/trun в pre. */
+        hls_mp4_parse_fragment(c->pre, c->pre_len);
+        c->adts_started = true;
+        if (s_hls_mp4_codec == HLS_MP4_AAC && s_hls_trun_count > 0U) {
+            c->wrap_adts = true;
+            c->sample_idx = 0U;
+            c->sample_pos = 0U;
+        }
+    }
     return true;
 }
 
 static bool hls_seg_sink(const uint8_t *data, size_t len, void *ctxv);
 
-/* Загрузка одного сегмента (init или медиа) → сжатое кольцо. */
-static bool hls_fetch_segment(const char *url, uint32_t generation, bool mp4)
+/* Один общий ctx на сессию (pre 8 КБ — в PSRAM, не на стеке задачи):
+ * сегменты качаются строго последовательно. */
+EXT_RAM_BSS_ATTR static hls_seg_ctx_t s_hls_seg;
+
+/* Загрузка одного сегмента (init или медиа) → сжатое кольцо.
+ * init (EXT-X-MAP): после чтения разбираем moov (stsd) — кодек сессии. */
+static bool hls_fetch_segment(const char *url, uint32_t generation,
+                              bool mp4, bool is_init)
 {
-    hls_seg_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.generation = generation;
-    ctx.mp4 = mp4;
-    ctx.mdat_left = UINT64_MAX;
-    const bool ok = hls_http_get(url, generation, hls_seg_sink, &ctx);
+    hls_seg_ctx_t *ctx = &s_hls_seg;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->generation = generation;
+    ctx->mp4 = mp4;
+    ctx->init_segment = is_init;
+    ctx->mdat_left = UINT64_MAX;
+    const bool ok = hls_http_get(url, generation, hls_seg_sink, ctx);
+    if (ok && mp4 && is_init && ctx->pre_len > 0U) {
+        hls_mp4_parse_init(ctx->pre, ctx->pre_len);
+    }
     return ok && stream_active(generation);
 }
 
@@ -2601,11 +3001,55 @@ find_mdat:
             break;
         }
     }
-    /* Фаза 4: payload mdat → в сжатое кольцо. */
-    if (c->in_mdat && off < len) {
+    /* Фаза 4: payload mdat → в сжатое кольцо. Для AAC (mp4a из init)
+     * перед КАЖДЫМ сэмплом (границы из trun/stsz) вставляется 7-байтовый
+     * ADTS-заголовок — AAC-плагин принимает только ADTS-поток. */
+    while (c->in_mdat && off < len) {
         size_t chunk = len - off;
         if (c->mdat_left != UINT64_MAX && (uint64_t)chunk > c->mdat_left) {
             chunk = (size_t)c->mdat_left;
+        }
+        if (chunk == 0U) break;
+        if (c->wrap_adts && c->sample_idx < s_hls_trun_count) {
+            const uint32_t slen = s_hls_trun_sizes[c->sample_idx];
+            if (slen == 0U || c->sample_idx >= HLS_MP4_MAX_SAMPLES) {
+                c->wrap_adts = false;   /* битые sizes — пишем как есть */
+                continue;
+            }
+            if (c->sample_pos == 0U) {
+                uint8_t adts[7];
+                hls_adts_header(adts, slen + 7U);
+                if (!compressed_ring_write(adts, sizeof(adts),
+                                           c->generation)) {
+                    return false;
+                }
+            }
+            const size_t need = (size_t)slen - c->sample_pos;
+            const size_t take = (chunk < need) ? chunk : need;
+            if (take > 0U) {
+                if (!compressed_ring_write(data + off, take,
+                                           c->generation)) {
+                    return false;
+                }
+                if (c->mdat_left != UINT64_MAX) c->mdat_left -= take;
+                c->sample_pos += take;
+                off += take;
+                chunk -= take;
+            }
+            if (c->sample_pos >= (size_t)slen) {
+                ++c->sample_idx;
+                c->sample_pos = 0U;
+                if (c->sample_idx >= s_hls_trun_count) {
+                    c->wrap_adts = false;  /* sizes кончились — хвост как есть */
+                }
+            }
+            if (c->mdat_left == 0U) {
+                c->in_mdat = false;
+                c->found_mdat = false;
+                if (off < len) goto find_mdat;
+                break;
+            }
+            continue;
         }
         if (chunk > 0U) {
             if (!compressed_ring_write(data + off, chunk, c->generation)) {
@@ -2618,6 +3062,7 @@ find_mdat:
             c->in_mdat = false;      /* mdat кончился — ищем следующий */
             c->found_mdat = false;
             if (off < len) goto find_mdat;
+            break;
         }
     }
     /* Хвост чанка — в carry для split-мача следующего чанка. */
@@ -2649,6 +3094,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
     s_hls_next_seq = 0U;
     s_hls_seq_valid = false;
     s_hls_init_pending = false;
+    hls_mp4_reset();          /* кодек/ADTS-состояние свежей сессии */
     diag_net_reset();
 
     if (initial_body && initial_len > 0U &&
@@ -2727,7 +3173,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
                 store_error(generation, "HLS: bad init URI");
                 return false;
             }
-            if (!hls_fetch_segment(init_url, generation, map_is_mp4)) {
+            if (!hls_fetch_segment(init_url, generation, map_is_mp4, true)) {
                 store_error(generation, "HLS: init segment failed");
                 diag_net_reset();
                 return false;
@@ -2753,7 +3199,8 @@ static bool radio_hls_run(const char *url, uint32_t generation,
                                              init_url, sizeof(init_url))) {
                     continue;
                 }
-                if (!hls_fetch_segment(init_url, generation, map_is_mp4)) {
+                if (!hls_fetch_segment(init_url, generation, map_is_mp4,
+                                       true)) {
                     store_error(generation, "HLS: init after DISCONTINUITY");
                     return false;
                 }
@@ -2768,7 +3215,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
             }
             const bool mp4 = has_suffix_ci(seg->uri, ".mp4") ||
                              has_suffix_ci(seg->uri, ".m4s");
-            if (!hls_fetch_segment(seg_url, generation, mp4)) {
+            if (!hls_fetch_segment(seg_url, generation, mp4, false)) {
                 store_error(generation, "HLS: сегмент не получен");
                 diag_net_reset();
                 return false;
@@ -3170,6 +3617,7 @@ static void run_station(const radio_cmd_t *cmd)
             if (hls_response_detected()) {
                 radio_hls_run(s_worker.url, cmd->generation,
                               s_parser.playlist, s_parser.playlist_len);
+                hls_client_close();   /* keep-alive закрыть на выходе */
                 compressed_ring_mark_eof(cmd->generation);
                 return;
             }
