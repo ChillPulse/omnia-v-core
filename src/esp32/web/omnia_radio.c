@@ -2307,7 +2307,7 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
  * .dram0.bss; бюджет .ext_ram.bss 2.2 МБ). */
 #define RADIO_HLS_MANIFEST_CAP   8192U
 #define RADIO_HLS_RETRIES_MAX    3U
-#define RADIO_HLS_POLL_MIN_MS    1000
+#define RADIO_HLS_POLL_MIN_MS    1000U
 #define RADIO_HLS_REDIRECT_MAX   4U
 #define RADIO_HLS_PRE_CAP        4096U   /* байты fMP4 до 'mdat' */
 
@@ -2327,7 +2327,7 @@ static esp_err_t hls_http_event(esp_http_client_event_t *evt)
 {
     if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key &&
         evt->header_value && header_name_is(evt->header_key, "Location")) {
-        copy_text(s_hls_location, sizeof(s_hls_location), evt->value);
+        copy_text(s_hls_location, sizeof(s_hls_location), evt->header_value);
         s_hls_location_seen = true;
     }
     return ESP_OK;
@@ -2738,7 +2738,9 @@ static bool radio_hls_run(const char *url, uint32_t generation,
         for (uint32_t i = 0; i < s_hls_media.segment_count; ++i) {
             if (!stream_active(generation)) return false;
             const omnia_hls_segment_t *seg = &s_hls_media.segments[i];
-            if (seg->sequence < s_hls_next_seq) continue;   /* без повторов */
+            /* Номер сегмента = MEDIA-SEQUENCE + позиция в плейлисте. */
+            const uint32_t seg_seq = s_hls_media.media_sequence + i;
+            if (seg_seq < s_hls_next_seq) continue;   /* без повторов */
             if (seg->discontinuity && s_hls_media.has_map) {
                 /* после разрыва потока фрагмент может смениться: init
                  * перезапускается перед следующим сегментом. */
@@ -2761,7 +2763,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
             copy_text(base, sizeof(base), media_url);
             if (!omnia_radio_url_resolve(base, seg->uri, seg_url,
                                          sizeof(seg_url))) {
-                s_hls_next_seq = seg->sequence + 1U;
+                s_hls_next_seq = seg_seq + 1U;
                 continue;
             }
             const bool mp4 = has_suffix_ci(seg->uri, ".mp4") ||
@@ -2771,7 +2773,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
                 diag_net_reset();
                 return false;
             }
-            s_hls_next_seq = seg->sequence + 1U;
+            s_hls_next_seq = seg_seq + 1U;
             s_hls_seq_valid = true;
             new_segments = true;
         }
