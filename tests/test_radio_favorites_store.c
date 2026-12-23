@@ -549,4 +549,50 @@ int main(void)
     test_order_with_content_changes();
     puts("[OK] radio-order: move пишет только индекс 2072 Б, fallback на битый "
          "CRC/count/поколение, состав — куски 2 КиБ + 20 мс");
+
+    /* ---- Единая дедупликация URL при добавлении (store_add, п.5) ---- */
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
+    reboot();
+    bool dup = true;
+    assert(omnia_radio_favorites_store_add("Soma FM Groove Salad",
+            "https://SomaFM.com/groovesalad.mp3/", &dup) == ESP_OK);
+    assert(!dup && s_favorites.count == 1U);
+    /* http vs https, другой регистр хоста, без завершающего '/' —
+     * один ключ: дубль, список и имя не меняются. */
+    dup = false;
+    assert(omnia_radio_favorites_store_add("Soma FM",
+            "http://somafm.com/groovesalad.mp3", &dup) == ESP_OK);
+    assert(dup && s_favorites.count == 1U);
+    assert(strcmp(s_favorites.items[0].name, "Soma FM Groove Salad") == 0);
+    /* Query — часть ключа: другой query = другая станция. */
+    dup = true;
+    assert(omnia_radio_favorites_store_add("Groove Salad",
+            "https://somafm.com/groovesalad.mp3?a=1", &dup) == ESP_OK);
+    assert(!dup && s_favorites.count == 2U);
+    /* Некорректная запись (пустое имя) — INVALID_ARG, не дубль. */
+    dup = true;
+    assert(omnia_radio_favorites_store_add("", "https://bad.example",
+                                           &dup) == ESP_ERR_INVALID_ARG);
+    assert(!dup && s_favorites.count == 2U);
+    /* Лимит 1024: новая станция -> NO_MEM. */
+    for (size_t i = s_favorites.count; i < OMNIA_RADIO_FAVORITES_MAX; ++i) {
+        char url[64];
+        (void)snprintf(url, sizeof(url), "https://fill.example/%zu", i);
+        assert(omnia_radio_favorites_store_add("Fill", url, &dup) == ESP_OK);
+        assert(!dup);
+    }
+    assert(s_favorites.count == OMNIA_RADIO_FAVORITES_MAX);
+    dup = false;
+    assert(omnia_radio_favorites_store_add("Full", "https://full.example/x",
+                                           &dup) == ESP_ERR_NO_MEM);
+    assert(!dup);
+    /* Дубль при ПОЛНОМ плейлисте возвращает существующую запись. */
+    dup = false;
+    assert(omnia_radio_favorites_store_add("Dup",
+            "http://FILL.example/3/", &dup) == ESP_OK);
+    assert(dup && s_favorites.count == OMNIA_RADIO_FAVORITES_MAX);
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    puts("[OK] store_add: нормализованный ключ URL (http/https, регистр, '/'), "
+         "duplicate:true, лимит NO_MEM");
 }

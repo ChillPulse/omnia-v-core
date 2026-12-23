@@ -54,13 +54,16 @@ const nodes = Object.create(null);
 const $ = id => nodes[id] ||= new Element();
 $('radioFormat').value = 'all';
 let items = [], plays = 0, radio = {state:'stopped'}, lufsEnabled = false;
+const toasts = [];   /* лог toast() для ассертов сообщений (п.5 duplicate) */
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
+  toasts,   /* общий массив с toast-стабом: ассерты сообщений внутри vm */
   /* Таймеры стаба выполняются сразу: окна suppressClick / отложенное
    * вешание сброса перестановки не требуют реального времени. */
   setTimeout(fn) { if (typeof fn === 'function') fn(); return 0; },
   clearTimeout() {},
-  toast() {}, confirm: () => true, prompt: () => 'Renamed', sendMute() {},
+  toast(msg, kind) { toasts.push({msg, kind: kind || ''}); },
+  confirm: () => true, prompt: () => 'Renamed', sendMute() {},
   document: {
     createElement: tag => new Element(tag),
     querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children],
@@ -81,7 +84,11 @@ const context = vm.createContext({
     }
     if (path === '/api/radio/favorites') {
       if (body) {
-        if (body.action === 'add' && !items.some(s => s.url === body.url)) items.push({...body, starred:false});
+        /* Серверная дедупликация (п.5): дубль URL -> duplicate:true, без
+         * изменения списка — UI обязан сообщить и вернуть true. */
+        if (body.action === 'add' && items.some(s => s.url === body.url))
+          return {ok:true, duplicate:true, items: items.map(s => ({...s}))};
+        if (body.action === 'add') items.push({...body, starred:false});
         if (body.action === 'star') items.find(s => s.url === body.url).starred = body.starred;
         if (body.action === 'rename') items.find(s => s.url === body.url).name = body.name;
         if (body.action === 'remove') items = items.filter(s => s.url !== body.url);
@@ -142,6 +149,11 @@ assert(html.includes('"?mode=" + mode'), 'import request carries ?mode=');
 assert(html.includes('<option value="opus">Opus</option>'), 'Opus filter option exists');
 assert(html.includes('<option value="vorbis">Vorbis</option>'), 'Vorbis filter option exists');
 assert(html.includes('id="radioBufferSel"'), 'radioBufferSel select exists');
+/* П.4: подпись селекта и справка i — глубина FLAC-подушки 4000 мс
+ * (старые 2400 мс не возвращаются). */
+assert(html.includes('4000 мс для Lossless FLAC'),
+  'buffer help states 4000 ms for Lossless FLAC');
+assert(!html.includes('2400 мс'), 'no stale 2400 ms buffer depth anywhere');
 assert(html.includes('value="auto" selected'), 'auto-by-stream is the default buffer mode');
 assert(html.includes('id="radioExportBtn"'), 'single Export dropdown button exists');
 /* §Части1–3 (финальный UX): векторный логотип без текста и слогана,
@@ -173,7 +185,7 @@ assert(html.includes('id="pLogoImg"') && html.includes('id="pArtFallback"'),
 assert(html.includes('id="pArt"'), 'logo lives in the big cover square');
 assert(html.includes('loading="lazy"') && html.includes('referrerpolicy="no-referrer"'),
   'logo img is lazy and sends no referrer');
-assert(html.includes('omnia.stationLogos'), 'logo cache key is omnia.stationLogos');
+assert(html.includes('omnia.stationLogos.v2'), 'logo cache key is omnia.stationLogos.v2');
 assert(html.includes('/json/stations/byurl?'), 'existing stations resolve favicon via byurl');
 assert(html.includes('object-fit:contain'), 'logo contained with soft padding');
 assert(!html.includes('id="pLogoMono"'), 'no monogram glyph in the player');
@@ -513,8 +525,10 @@ vm.runInContext(`(async () => {
   assert.equal($('pArtFallback').hidden, false, 'clean card shown when playback stopped');
   /* byurl-путь не падает без fetch (стаб) и позитивно кэшируется. */
   stationLogoSet('https://logo.example/c', 'https://icon.example/y.png');
-  assert.equal(stationLogoCache['https://logo.example/c'],
-    'https://icon.example/y.png', 'logo cache stores favicon');
+  assert.equal(stationLogoCache['https://logo.example/c'].i,
+    'https://icon.example/y.png', 'logo cache stores favicon record {i,t}');
+  assert.ok(stationLogoCache['https://logo.example/c'].t > 0,
+    'logo cache record carries a timestamp');
 
   /* Хвост фонового автоскана из проверок выше: он сам меняет станцию. */
   for (let i = 0; i < 50; ++i) await settle();
@@ -602,7 +616,8 @@ vm.runInContext(`(async () => {
       pLogoUrl = '';
       stationLogoApply();
       for (let i = 0; i < 40; ++i) await settle();
-      return stationLogoCache[url];
+      const rec = stationLogoCache[url];
+      return rec && typeof rec === 'object' ? rec.i : '';
     };
     /* В каталоге станция записана по https и со слэшем. */
     catalog = {'/json/stations/byurl?url=https://radio.example/live/':
@@ -630,6 +645,28 @@ vm.runInContext(`(async () => {
     await settle();
     assert.equal(calls.length, 0, 'a found logo is served from the cache');
 
+    /* П.3: очистка имени от служебных суффиксов скобок/кодеков/частот. */
+    assert.equal(stationSearchName('Soma FM Groove Salad 320K AAC HLS Surround'),
+      'Soma FM Groove Salad', 'stream suffixes stripped for byname');
+    assert.equal(stationSearchName('SomaFM Groove Salad'), 'SomaFM Groove Salad',
+      'plain names pass through unchanged');
+    assert.equal(stationSearchName('Groove Salad (SomaFM)'), 'Groove Salad',
+      'bracket suffix stripped');
+    assert.equal(stationSearchName('Drone Zone (FLAC 44.1kHz)'), 'Drone Zone',
+      'brackets with format/frequency tokens stripped');
+    assert.equal(stationSearchName('320K AAC'), '',
+      'all-token name leaves nothing to search');
+
+    /* Кейс стенда: один byname-запрос по ОЧИЩЕННОМУ имени. */
+    catalog = {'/json/stations/byname/Soma FM Groove Salad?':
+      [{name:'Soma FM Groove Salad', favicon:'https://icon.example/soma.png'}]};
+    assert.equal(
+      await show('https://soma.example/gs', 'Soma FM Groove Salad 320K AAC HLS Surround'),
+      'https://icon.example/soma.png', 'byname uses the cleaned station name');
+    assert.equal(calls.length, 5, 'four byurl variants, then one cleaned byname');
+    assert.ok(calls.some(p => p.startsWith('/json/stations/byname/Soma FM Groove Salad?')),
+      'cleaned name goes into the byname query');
+
     /* Похожее имя — не совпадение; заглушка «Интернет-радио» не ищется. */
     catalog = {'/json/stations/byname/': byName};
     assert.equal(await show('https://x.example/1', 'Groove'), '', 'substring is not a match');
@@ -648,11 +685,30 @@ vm.runInContext(`(async () => {
     assert.equal(await show('https://x.example/3', 'Good FM'), 'https://icon.example/ok.png',
       'a poisoned byurl hit falls through to the name search');
 
-    /* «Не нашли» живёт до перезагрузки, в localStorage не пишется. */
-    const kept = stationLogosFound({'https://a.example/':'', 'https://b.example/':
-      'https://icon.example/b.png'});
-    assert.deepEqual(Object.keys(kept), ['https://b.example/'],
-      'legacy empty entries are dropped so saved stations are looked up again');
+    /* «Не нашли» живёт ровно 24 часа (TTL), потом запись выпадает и поиск
+     * повторяется; позитивы бессрочны; строки-значения v1 не кэшируются. */
+    const now = Date.now();
+    const kept = stationLogosFound({
+      'https://a.example/': {i: '', t: now},
+      'https://b.example/': {i: 'https://icon.example/b.png', t: now},
+      'https://c.example/': {i: '', t: now - 25 * 60 * 60 * 1000},
+      'https://d.example/': 'https://legacy.example/v1.png'});
+    assert.deepEqual(Object.keys(kept), ['https://a.example/', 'https://b.example/'],
+      'fresh empty kept (TTL), positive kept, expired empty and v1 strings dropped');
+    assert.equal(kept['https://a.example/'].i, '', 'fresh empty keeps {i,t} shape');
+    /* TTL живёт и в рантайме: свежий «не нашли» не долбит byname повторно,
+     * истёкший — ищется заново, позитив не протухает. */
+    stationLogoCache['https://fresh.example/'] = {i: '', t: Date.now()};
+    stationLogoCache['https://stale.example/'] = {i: '', t: Date.now() - 25 * 3600 * 1000};
+    stationLogoCache['https://pos.example/'] = {i: 'https://icon.example/p.png', t: 1};
+    assert.equal(stationLogoHas('https://fresh.example/'), true,
+      'fresh empty remembered for 24h');
+    assert.equal(stationLogoHas('https://stale.example/'), false,
+      'expired empty triggers a refetch');
+    assert.equal(stationLogoHas('https://pos.example/'), true, 'positive never expires');
+    delete stationLogoCache['https://fresh.example/'];
+    delete stationLogoCache['https://stale.example/'];
+    delete stationLogoCache['https://pos.example/'];
     /* Нет интернета: одна попытка, без цикла запросов. */
     fetch = async full => { calls.push(full); throw new Error('offline'); };
     assert.equal(await show('https://x.example/4', 'Offline FM'), '');
@@ -671,6 +727,23 @@ vm.runInContext(`(async () => {
     'marquee text is readable through the wrapper');
   setMarquee($('pTrack'), 'Длинное имя станции · live');
   assert.equal($('pTrack').children.length, 1, 'same text does not rewrap');
+
+  /* П.5: серверный дубль URL (нормализованный ключ) — UI сообщает
+   * «Станция уже есть в плейлисте», возвращает true (радио продолжает
+   * играть) и не плодит строку в плейлисте. */
+  toasts.length = 0;
+  const dupeUrl = 'https://dupe.example/live';
+  assert.equal(await radioFavoriteAdd('Первое имя', dupeUrl), true);
+  assert.ok(toasts.some(t => t.msg === 'Станция добавлена в плейлист' &&
+    t.kind === 'good'), 'first add reports success');
+  toasts.length = 0;
+  assert.equal(await radioFavoriteAdd('Второе имя', dupeUrl), true,
+    'duplicate add still returns true so playback continues');
+  assert.ok(toasts.some(t => t.msg === 'Станция уже есть в плейлисте' && !t.kind),
+    'neutral duplicate toast shown');
+  assert.equal(radioFavorites.filter(s => s.url === dupeUrl).length, 1,
+    'no duplicate row in the playlist');
+  toasts.length = 0;
 
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

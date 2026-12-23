@@ -710,26 +710,98 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
 
 /* Одна станция плейлиста: имя с фолбэком, полный список — дедупликация по URL.
  * Переполнение ёмкости — единственный жёсткий отказ (too_many). */
-/* Есть ли URL уже в списке (режим merge-импорта «Добавить к текущему»). */
+/* Нормализованный ключ URL — ЕДИНЫЙ для всех путей добавления (ручной
+ * ввод в «Своей станции», импорт M3U/JSON): схема http/https = один
+ * поток, схема и хост в нижнем регистре, query (стримовые подстановки)
+ * сохраняется, завершающий '/' хоста срезается.
+ *   https://SomaFM.com/live.mp3/  ->  somafm.com/live.mp3
+ * Переполнение out (нет завершающего NUL) -> пустой ключ, -1 (caller
+ * отвечает отказом). Методы локации/звёздочек НЕ нормализуют «https» из
+ * исторических плейлистов — им нужен ровно тот URL, что в файле. */
+int omnia_radio_favorites_url_key(const char *url, char *out, size_t cap)
+{
+    if (!url || !out || cap < 4U) return -1;
+    out[0] = '\0';
+    const char *p = url;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+
+    const char *host = p;
+    const bool has_scheme = (strncmp(p, "http://", 7) == 0) ||
+                            (strncmp(p, "https://", 8) == 0);
+    if (has_scheme) {
+        p += (p[4] == ':') ? 7 : 8;
+        host = p;
+    }
+    /* Path/query начинается с первого '/'; пустой путь — ключ без '/'. */
+    const char *slash = strchr(host, '/');
+    const size_t host_len = slash ? (size_t)(slash - host) : strlen(host);
+    if (host_len == 0U) return -1; /* не URL — ключ не строим */
+    const char *rest = slash ? slash : host + host_len;
+
+    size_t o = 0U;
+    for (size_t i = 0U; i < host_len && o + 1U < cap; ++i) {
+        const char c = host[i];
+        out[o++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    const size_t rest_len = strlen(rest);
+    size_t rlen = rest_len;
+    while (rlen > 0U && rest[rlen - 1U] == '/') --rlen;  /* завершающий '/' */
+    if (o + rlen + 1U > cap) { out[0] = '\0'; return -1; }
+    memcpy(out + o, rest, rlen);
+    out[o + rlen] = '\0';
+    return 0;
+}
+
+/* Индекс записи по нормализованному ключу (сравнение ключей ОБЕИХ
+ * сторон: исторический плейлист может содержать http/https-варианты и
+ * завершающие '/'), -1 — не найдено. Чистая функция над структурой —
+ * блокировку держит caller. */
+int omnia_radio_favorites_find_url(const omnia_radio_favorites_t *items,
+                                   const char *url)
+{
+    if (!items || !url || !url[0]) return -1;
+    char want[OMNIA_RADIO_FAV_URL_CAP], have[OMNIA_RADIO_FAV_URL_CAP];
+    if (omnia_radio_favorites_url_key(url, want, sizeof(want)) != 0 ||
+        want[0] == '\0')
+        return -1;
+    for (size_t i = 0U; i < items->count; ++i) {
+        if (items->items[i].url[0] == '\0') continue;
+        if (omnia_radio_favorites_url_key(items->items[i].url, have,
+                                          sizeof(have)) != 0)
+            continue;
+        if (strcmp(want, have) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/* Есть ли URL уже в списке (режим merge-импорта «Добавить к текущему») —
+ * по НОРМАЛИЗОВАННОМУ ключу: импорт не плодит дубли http/https и
+ * завершающих '/'. */
 static bool playlist_url_present(const omnia_radio_favorites_t *items,
                                  const char *url)
 {
-    if (!items || !url) return false;
-    for (size_t i = 0U; i < items->count; ++i) {
-        if (strcmp(items->items[i].url, url) == 0) return true;
-    }
-    return false;
+    return omnia_radio_favorites_find_url(items, url) >= 0;
 }
 
-/* merge=false (замена списка): обычная семантика upsert — повторный URL
- * обновляет имя. merge=true (дополнение к текущему плейлисту): уже
- * существующие URL ПРОПУСКАЮТСЯ — имя и ★ сохранённой станции не трогаются,
- * новые записи дописываются в конец. */
+/* merge=false (замена списка): повторный URL (по нормализованному ключу —
+ * http/https и завершающий '/' = один поток) обновляет имя на месте, ★
+ * сохраняется. merge=true (дополнение к текущему плейлисту): уже
+ * существующие URL ПРОПУСКАЮТСЯ — имя и ★ сохранённой станции не
+ * трогаются, новые записи дописываются в конец. */
 static bool playlist_add_entry(omnia_radio_favorites_t *items, const char *name,
                                const char *url, bool *too_many, bool merge)
 {
     if (!items || !url || !url[0]) return true;
-    if (merge && playlist_url_present(items, url)) return true;
+    const int dup = omnia_radio_favorites_find_url(items, url);
+    if (dup >= 0) {
+        if (merge) return true;    /* дубль не добавляем */
+        char normalized_name[OMNIA_RADIO_STATION_CAP];
+        if (valid_entry(name, url, normalized_name, sizeof(normalized_name)))
+            omnia_radio_copy_text(items->items[dup].name,
+                                  sizeof(items->items[dup].name),
+                                  normalized_name);
+        return true;
+    }
     if (omnia_radio_favorites_upsert(items, name, url)) return true;
     if (items->count >= OMNIA_RADIO_FAVORITES_MAX) {
         if (too_many) *too_many = true;

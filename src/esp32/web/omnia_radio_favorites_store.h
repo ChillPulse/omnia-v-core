@@ -41,6 +41,14 @@ void omnia_radio_favorites_store_mark_dirty(void);
  * radio-order-N.bin (~2 КиБ), поэтому чистый move не душит PSRAM/I2S.
  * ESP_ERR_NOT_FOUND — нет url или before; лок берёт сама. */
 esp_err_t omnia_radio_favorites_store_move(const char *url, const char *before);
+
+/* Добавление с ЕДИНОЙ дедупликацией по нормализованному ключу URL
+ * (http/https = один поток, завершающий '/' срезается). Дубль ->
+ * *duplicate = true, ESP_OK и список без изменений; полон ->
+ * ESP_ERR_NO_MEM; бад-запись -> ESP_ERR_INVALID_ARG; лок берёт сама
+ * (рекурсивный — можно под уже взятым store-локом). */
+esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
+                                          bool *duplicate);
 /* Принудительный сброс (запись сейчас же), если есть что писать; идущую
  * фоновую запись дожидается. Вызывается перед перезагрузкой
  * (shutdown-хендлер) и перед «выключением» домашнего доступа («Забыть

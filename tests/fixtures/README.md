@@ -58,6 +58,35 @@ sf.write('in44.wav', st, 44100, subtype='PCM_16')          # и in48.wav @48000
 Проверка ADTS-частоты: байты 2..3, `sf_index = (b[2] >> 2) & 0x0F`
 (таблица: 4→44100, 7→22050, 6→24000).
 
+### 5.1-фикстура (`tone_51_48k.aac`) — регресс тишины Surround
+
+Тон пишется чистым stdlib (numpy/soundfile не нужны): 0.4 с, 48 кГц, 6
+каналов в порядке FAAD C, L, R, Lb, Rb, LFE — тоны 440/660/880/1320/1760
+Гц по каналам C..Rs и 80 Гц в LFE, амплитуда 0.5:
+
+```python
+import math, struct, wave
+sr, dur, ch = 48000, 0.4, 6
+freqs = [440, 660, 880, 1320, 1760, 80]
+n = int(sr * dur)
+frames = bytearray()
+for i in range(n):
+    for f in freqs:
+        frames += struct.pack('<h', int(0.5 * 32767 * math.sin(2 * math.pi * f * i / sr)))
+with wave.open('in51.wav', 'wb') as w:
+    w.setnchannels(ch); w.setsampwidth(2); w.setframerate(sr)
+    w.writeframes(bytes(frames))
+```
+
+```bash
+./aac-enc -r 320 in51.wav tests/fixtures/tone_51_48k.aac  # AAC-LC 48 кГц, 6ch
+```
+
+Стеновая проверка (пайплайн до п.2 PR): FAAD2 с `conf->downMatrix = 1`
+отдавал 2ch с пиком ≈ 1 (тишина) — фикстура закрывает регресс:
+`test_aac_decoder` обязан получить 48000/2ch и пик/среднее в пределах
+звукового сигнала (см. `aac_downmix_inplace`).
+
 ## Состав
 
 | Файл | Что проверяет |
@@ -71,3 +100,4 @@ sf.write('in44.wav', st, 44100, subtype='PCM_16')          # и in48.wav @48000
 | `tone_44k1_lc.aac` | AAC-LC ADTS 44,1 кГц |
 | `tone_44k1_he.aac` | HE-AAC: ядро 22,05 кГц → выход 44,1 кГц (SBR) |
 | `tone_48k_he.aac` | HE-AAC: ядро 24 кГц → выход 48 кГц (SBR) |
+| `tone_51_48k.aac` | 5.1 (6ch) → downmix 5.1→2 без тишины (пик ≫ 1) |

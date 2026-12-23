@@ -1093,7 +1093,7 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('Неподдерживаемый MPEG Layer', decoder)
         # Пропуск тега не расходует лимит «MP3 lock» и сбрасывается на EOF.
         self.assertIn('id3_skip_remaining', decoder)
-        # Stage-2: пропуск тега паузирует общий кап 10 с (вместо first_audio_us).
+        # Stage-2: пропуск тега паузирует стартовый кап (вместо first_audio_us).
         self.assertIn('id3_pause_from_us = now_wd;   /* пропуск тега', decoder)
         self.assertIn('id3_skip_remaining = 0U;  /* тег оборван на EOF', decoder)
         self.assertIn('omnia_mp3_id3v2_size', decoder)
@@ -2014,8 +2014,11 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_start_wd_take_fast_reconnect', ah)
         self.assertIn('Старт эфира не удался: %s — поток остановлен', ah)
         self.assertIn('пока start_completed == false', wd_h)
-        # Кап/окно 10 с и 1 быстрый реконнект остаются в чистом watchdog.
-        self.assertIn('OMNIA_START_TIMEOUT_US', wd_h)
+        # Динамический кап (функция цели буфера) и 1 быстрый реконнект —
+        # в чистом watchdog (п.1: 4000 мс → 20 с, мёртвый поток — STALL 6 с).
+        self.assertIn('static inline int64_t omnia_start_timeout_us(uint32_t target_ms)',
+                      wd_h)
+        self.assertIn('OMNIA_START_TIMEOUT_MIN_US', wd_h)
         self.assertIn('if (!autoheal_wait(cmd->generation, &reconnect_retries',
                       radio[radio.index('static void run_station('):])
 
@@ -2102,10 +2105,15 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(radio,
                          r'#define RADIO_DECODER_YIELD_INTERVAL_US \(250LL \* 1000LL\)')
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(1))', radio)
-        # Стартовые правила: минимум 600 мс подушки и кап 16 с
-        # (§Часть1-финал: дальние Hi-Res FLAC из Чили не укладывались в 10 с).
+        # Стартовые правила: минимум 600 мс подушки и динамический кап
+        # 12–20 с по активной цели (п.1: дальние Hi-Res FLAC из Чили).
         self.assertRegex(prebuffer, r'#define OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
-        self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', watchdog)
+        self.assertIn('#define OMNIA_START_TIMEOUT_MIN_US    (12LL * 1000000LL)',
+                      watchdog)
+        self.assertIn('omnia_start_timeout_us(uint32_t target_ms)', watchdog)
+        # Кап задаётся от активной цели каждый цикл декодера.
+        self.assertIn('omnia_start_wd_set_target(&s_start_wd, omnia_audio_get_prebuffer_ms())',
+                      radio)
 
         # 3) Gapless: при FIN/RST с целой подушкой кольцо не сбрасывают.
         ah = radio[radio.index('static bool autoheal_wait('):
@@ -2262,7 +2270,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('ps_ptr<int32_t>', flac_core)
 
         aac = (ROOT / 'src/esp32/web/omnia_aac_decoder.cpp').read_text()
-        self.assertIn('OMNIA_AAC_EXT_BSS int16_t g_pcm16[4096 + 64];', aac)
+        # Сырой кадр до downmix: 8 ch × 2048 сэмплов (SBR ×2) = 16384 int16.
+        self.assertIn('OMNIA_AAC_EXT_BSS int16_t g_pcm16[16384];', aac)
+        # П.2: вендорный downMatrix=1 на 5.1 отдавал тишину — сводим сами.
+        self.assertIn('conf->downMatrix = 0;', aac)
+        self.assertIn('aac_downmix_inplace', aac)
+        self.assertIn('OMNIA_AAC_LOGI', aac)
 
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
         self.assertIn('EXT_RAM_BSS_ATTR static mp3dec_t s_mp3;', radio)
@@ -2598,7 +2611,7 @@ class ProjectContract(unittest.TestCase):
            синхронизация по первому sync-кадру 0xFFF8..0xFFFF без ожидания
            нового BOS/STREAMINFO (смена станции — полный reset);
         3) сетевая фаза старта — отдельный бюджет 8 с до Radio locked;
-           кап 10 с на набор PCM живёт от первых аудио-байтов.
+           стартовый кап (12–20 с по цели) живёт от первых аудио-байтов.
         """
         # --- 1) Громкость: AT32 -30 дБ + NVS/дебаунс ESP32 + порядок в app_main.
         dsp = (ROOT / 'src/at32/dsp_engine.c').read_text()
@@ -2790,7 +2803,7 @@ class ProjectContract(unittest.TestCase):
 
 
     def test_final_polish_hires_start_lufs_marker_and_ui(self):
-        """Финальная полировка: кап 16 с + ранний старт Hi-Res FLAC, маркер
+        """Финальная полировка: динамический кап + ранний старт Hi-Res FLAC, маркер
         INT8_MAX «не откалибрована», скан доступности с очисткой «трупов»,
         логотип по референсу, Wi-Fi dBm в шапке, кнопки 40 px, авто-буфер."""
         wd = (ROOT / 'src/esp32/web/omnia_start_watchdog.h').read_text()
@@ -2804,8 +2817,9 @@ class ProjectContract(unittest.TestCase):
         settings = ui[ui.index('id="screen-settings"'):
                       ui.index('id="screen-service"')]
 
-        # --- 1) Дальние Hi-Res FLAC: кап 16 с + открытие сразу на 4000 мс. ---
-        self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', wd)
+        # --- 1) Дальние Hi-Res FLAC: кап 12–20 с по цели + старт на 4000 мс. ---
+        self.assertIn('#define OMNIA_START_TIMEOUT_MIN_US    (12LL * 1000000LL)', wd)
+        self.assertIn('omnia_start_timeout_us(uint32_t target_ms)', wd)
         self.assertRegex(pb_h,
                          r'#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS\s+1400U')
         self.assertIn('s_start_wd.start_completed', radio)
@@ -2951,6 +2965,14 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(genre, ui)
         # URL уже в плейлисте → «✓ В списке» без дубля.
         self.assertIn('"✓ В списке"', ui)
+        # П.5: UI отвечает на серверный duplicate («Станция уже есть…»).
+        self.assertIn('Станция уже есть в плейлисте', ui)
+        self.assertIn('r.duplicate', ui)
+        # П.3: ключ кэша v2, TTL пустых и очистка имени для byname.
+        self.assertIn('omnia.stationLogos.v2', ui)
+        self.assertIn('STATION_LOGOS_TTL_MS', ui)
+        self.assertIn('function stationSearchName(', ui)
+        self.assertIn('Soma FM Groove Salad 320K AAC HLS Surround', ui)
 
         # --- Часть 3: шапка плейлиста — жанр/категория + 🎲. ---
         self.assertIn('id="radioGenreFilter"', ui)
@@ -3146,6 +3168,15 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_radio_favorites_store_mark_dirty();', fav_handler)
         self.assertNotIn('omnia_radio_favorites_store_save(', fav_handler)
         self.assertIn('omnia_radio_favorites_store_flush_if_dirty();', web)
+        # П.5: add идёт через store_add — единый нормализованный ключ URL
+        # (http/https, регистр хоста, завершающий '/'), дубль -> duplicate.
+        favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        self.assertIn('int omnia_radio_favorites_url_key(', favorites)
+        self.assertIn('int omnia_radio_favorites_find_url(', favorites)
+        self.assertIn('esp_err_t omnia_radio_favorites_store_add(', store_h)
+        self.assertIn('omnia_radio_favorites_find_url(&s_favorites, url)', store)
+        self.assertIn('omnia_radio_favorites_store_add(', fav_handler)
+        self.assertIn('\\"duplicate\\":true', fav_handler)
 
         # --- 2) Guard «Cannot read properties of null (reading items)»:
         # последний удачный плейлист + data && Array.isArray(data.items) +
@@ -3184,7 +3215,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('stream_type == 0x03U', hls)
         self.assertIn('ctx->ts', hls)
         self.assertIn('has_suffix_ci(url, ".ts")', radio)
-        self.assertIn('conf->downMatrix = 1;', aac)
+        self.assertIn('conf->downMatrix = 0;', aac)
         self.assertIn('conf->defObjectType = 2;', aac)
         # Каналы 1..7 (в т.ч. 6 = 5.1) в ADTS-заголовке.
         self.assertIn('if (cfg >= 1U && cfg <= 7U)', hls)

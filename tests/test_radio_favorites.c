@@ -445,6 +445,66 @@ static void test_move_and_lufs_request(void)
     puts("[OK] Drag-and-drop move + LUFS-trim request validation");
 }
 
+/* Единый нормализованный ключ URL (п.5): http/https = один поток, хост в
+ * нижнем регистре, завершающий '/' срезается, query сохраняется — и по нему
+ * же dedup у merge/replace-импорта. */
+static void test_url_key_dedup(void)
+{
+    char key[OMNIA_RADIO_FAV_URL_CAP];
+
+    assert(omnia_radio_favorites_url_key("https://SomaFM.com/live.mp3/",
+                                         key, sizeof(key)) == 0);
+    assert(strcmp(key, "somafm.com/live.mp3") == 0);
+    /* http/https и завершающий '/' — один и тот же ключ. */
+    assert(omnia_radio_favorites_url_key("http://somafm.com/live.mp3",
+                                         key, sizeof(key)) == 0);
+    assert(strcmp(key, "somafm.com/live.mp3") == 0);
+    /* Query — часть ключа (стримовые подстановки не склеиваются). */
+    assert(omnia_radio_favorites_url_key("https://somafm.com/live.mp3?a=1",
+                                         key, sizeof(key)) == 0);
+    assert(strcmp(key, "somafm.com/live.mp3?a=1") == 0);
+    /* Без схемы — хостом считается начало строки. */
+    assert(omnia_radio_favorites_url_key("Host.Example/Path/",
+                                         key, sizeof(key)) == 0);
+    assert(strcmp(key, "host.example/Path") == 0);
+    /* Переполнение ключа — отказ, а не обрезка (не склеиваем два URL). */
+    char tiny[8];
+    assert(omnia_radio_favorites_url_key("https://host.example/long-path",
+                                         tiny, sizeof(tiny)) != 0);
+    assert(tiny[0] == '\0');
+    /* Не URL (нет хоста) — отказ. */
+    assert(omnia_radio_favorites_url_key("https:///path", key, sizeof(key)) != 0);
+
+    /* find_url: ключи сравниваются у ОБЕИХ сторон списка (легаси http/https). */
+    memset(&favorites, 0, sizeof(favorites));
+    assert(omnia_radio_favorites_upsert(&favorites, "Legacy",
+                                        "http://legacy.example/live/"));
+    assert(omnia_radio_favorites_find_url(&favorites,
+                                          "https://LEGACY.example/live") >= 0);
+    assert(omnia_radio_favorites_find_url(&favorites,
+                                          "https://other.example/live") < 0);
+
+    /* Merge-импорт: вариант http/https + '/' — дубль пропускается,
+     * имя и ★ сохранённой станции не меняются. */
+    const char body[] =
+        "[{\"name\":\"Новое имя\",\"url\":\"https://legacy.example/live\"}]";
+    bool too_many = false;
+    assert(omnia_radio_favorites_parse_playlist_merge(body, sizeof(body) - 1U,
+                                                       &favorites, &too_many));
+    assert(favorites.count == 1U && !too_many);
+    assert(strcmp(favorites.items[0].name, "Legacy") == 0);
+
+    /* Replace-импорт: тот же поток под новым именем — имя обновляется
+     * на месте, дубль не появляется. */
+    const char repl[] =
+        "[{\"name\":\"Новое имя\",\"url\":\"http://legacy.example/live/\"}]";
+    assert(omnia_radio_favorites_parse_playlist(repl, sizeof(repl) - 1U,
+                                                 &favorites, &too_many));
+    assert(favorites.count == 1U && !too_many);
+    assert(strcmp(favorites.items[0].name, "Новое имя") == 0);
+    puts("[OK] URL key: http/https + регистр + '/' — один ключ, merge/replace без дублей");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -455,6 +515,7 @@ int main(void)
     test_playlist_star_levels();
     test_playlist_csv_batch_import();
     test_playlist_merge_import();
+    test_url_key_dedup();
     test_move_and_lufs_request();
     return 0;
 }

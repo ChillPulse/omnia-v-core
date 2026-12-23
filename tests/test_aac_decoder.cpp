@@ -205,6 +205,37 @@ static void test_id3_prefix_tolerated(void)
            run.pcm.size() / 2, run.consumed_total);
 }
 
+/* Регресс «Soma FM Groove Salad Surround» (п.2): 5.1 AAC (ADTS
+ * channel_config=6, фикстура 48 кГц / 6ch) обязан дать стерео с РЕАЛЬНЫМ
+ * сигналом. Пойман баг вендорного conf->downMatrix = 1: FAAD отдавал 2ch
+ * с пиком ≈ 1 (тишина) — сейчас downMatrix = 0 + явный downmix
+ * (aac_downmix_inplace), так что проверяем и каналы, и громкость. */
+static void test_downmix_51(void)
+{
+    const auto data = read_file("tests/fixtures/tone_51_48k.aac");
+    CHECK(!data.empty(), "фикстура 5.1");
+    const DecodeRun run = run_stream(omnia_aac_ops(), data);
+    CHECK(run.saw_format_changed, "5.1: FORMAT_CHANGED");
+    CHECK(!run.saw_error, "5.1: без ERROR");
+    CHECK(run.format.sample_rate_hz == 48000, "5.1: Fs 48000");
+    CHECK(run.format.channels == 2, "5.1: downmix в стерео (не 6ch)");
+    CHECK(run.format.valid_bits == 16, "5.1: 16 бит");
+    CHECK(run.format.layout == OMNIA_DECODER_PCM_S32_16, "5.1: layout S32_16");
+    const size_t frames = run.pcm.size() / 2;
+    /* 0.4 с @48 кГц = 19200 + хвост кодека; тишина не даёт PCM вовсе. */
+    CHECK(frames > 19000 && frames < 50000, "5.1: правдоподобное число кадров");
+    int32_t peak = 0;
+    for (size_t i = 0; i < run.pcm.size(); ++i) {
+        const int32_t v = run.pcm[i] >> 16;
+        const int32_t a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+    }
+    /* Тишина вендорного downMatrix = пик ≈ 1 — провал бы здесь. */
+    CHECK(peak >= 8000, "5.1: пик не тишина (downmix звучит)");
+    check_pcm_sanity(run, "5.1");
+    printf("  5.1->2 downmix: %zu кадров, пик %d\n", frames, (int)peak);
+}
+
 static void test_probe_and_reset(void)
 {
     const uint8_t adts[] = {0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0x01};
@@ -239,6 +270,7 @@ int main(void)
     test_he_48k();
     test_corrupt_tolerated();
     test_id3_prefix_tolerated();
+    test_downmix_51();
     if (failures) {
         fprintf(stderr, "test_aac_decoder: %d провалов\n", failures);
         return 1;

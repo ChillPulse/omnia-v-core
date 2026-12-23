@@ -1578,10 +1578,27 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
     }
 
     if (strcmp(request.action, "add") == 0) {
-        if (!omnia_radio_favorites_upsert(favorites, request.name, request.url)) {
+        /* Единая серверная защита от дублей (п.5): store_add сравнивает
+         * URL по нормализованному ключу — http/https и завершающий '/'
+         * не плодят дублей. Дубль -> 200 {duplicate:true} без mark_dirty
+         * («Станция уже есть в плейлисте»); полон/битая запись -> 409. */
+        bool duplicate = false;
+        const esp_err_t add_err =
+            omnia_radio_favorites_store_add(request.name, request.url,
+                                            &duplicate);
+        if (add_err == ESP_OK && duplicate) {
+            char response[96];
+            snprintf(response, sizeof(response),
+                     "{\"ok\":true,\"duplicate\":true,\"count\":%u}",
+                     (unsigned)favorites->count);
+            omnia_radio_favorites_store_unlock();
+            return send_json(req, 200, response);
+        }
+        if (add_err != ESP_OK) {
             omnia_radio_favorites_store_unlock();
             return send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}");
         }
+        /* Добавлено — общий путь ниже: unlock + mark_dirty + ответ. */
     } else if (strcmp(request.action, "star") == 0) {
         if (!omnia_radio_favorites_set_star(favorites, request.url, request.starred)) {
             omnia_radio_favorites_store_unlock();
