@@ -172,6 +172,145 @@ static void test_ogg_flac(void)
     printf("  Ogg-FLAC: %zu фреймов\n", run.pcm.size() / 2);
 }
 
+static uint32_t ogg_crc32(const uint8_t *data, size_t len);   /* ниже */
+
+/* §Часть2 (fix 2a): кадр FLAC, РАЗРЕЗАННЫЙ между Ogg-пакетами. Фикстуру
+ * перепаковываем: аудио-байты нарезаются на мелкие пакеты (97 Б) — каждый
+ * кадр занимает несколько пакетов, конец пакета даёт FLAC_NEED_MORE.
+ * Старый код терял такие кадры; с хвостом g_ogg_pkt_tail PCM обязан
+ * совпасть байт-в-байт с эталоном. Заголовок (BOS + метаданные) остаётся
+ * в исходных страницах — нарезается только аудио-часть. */
+static std::vector<uint8_t> ogg_repack_audio_small_packets(
+    const std::vector<uint8_t> &ogg, size_t pkt_bytes)
+{
+    struct Page {
+        size_t off, len, body_off, body_len;
+        uint8_t header_type;
+        int64_t granule;
+        uint32_t seq;
+    };
+    std::vector<Page> pages;
+    uint32_t serial = 0;
+    size_t first_audio_pkt = SIZE_MAX;
+    int audio_page = -1;
+    bool pkt_continues = false;
+    size_t pkt_start = 0;
+    size_t p = 0;
+    while (p + 27 <= ogg.size()) {
+        if (memcmp(ogg.data() + p, "OggS", 4) != 0) break;
+        const uint8_t nsegs = ogg[p + 26];
+        if (p + 27 + nsegs > ogg.size()) break;
+        size_t body = 0;
+        for (size_t i = 0; i < nsegs; ++i) body += ogg[p + 27 + i];
+        const size_t page_len = 27 + nsegs + body;
+        if (p + page_len > ogg.size()) break;
+        uint64_t gr = 0;
+        for (int i = 7; i >= 0; --i) gr = (gr << 8) | ogg[p + 6 + i];
+        uint32_t seq = 0;
+        for (int i = 3; i >= 0; --i) seq = (seq << 8) | ogg[p + 18 + i];
+        if (pages.empty()) {
+            for (int i = 3; i >= 0; --i) serial = (serial << 8) | ogg[p + 14 + i];
+        }
+        pages.push_back({p, page_len, p + 27 + nsegs, body, ogg[p + 5],
+                         static_cast<int64_t>(gr), seq});
+        /* Пакеты страницы: границы по lacing (255-сегменты склеиваются). */
+        size_t seg_off = p + 27;
+        size_t body_off = p + 27 + nsegs;
+        for (size_t i = 0; i < nsegs; ++i) {
+            const size_t sl = ogg[seg_off + i];
+            if (!pkt_continues) { pkt_start = body_off; pkt_continues = true; }
+            body_off += sl;
+            if (sl < 255) { /* конец пакета */
+                if (first_audio_pkt == SIZE_MAX &&
+                    body_off - pkt_start >= 2U &&
+                    ogg[pkt_start] == 0xFFU &&
+                    (ogg[pkt_start + 1] & 0xFEU) == 0xF8U) {
+                    first_audio_pkt = pkt_start;
+                    audio_page = (int)pages.size() - 1;
+                    /* Аудио должно начинать страницу (в фикстуре так). */
+                    if (pkt_start != pages.back().body_off) return {};
+                }
+                pkt_continues = false;
+            }
+        }
+        p += page_len;
+    }
+    if (audio_page < 0 || first_audio_pkt == SIZE_MAX) return {};
+
+    /* Аудио-байты = тела страниц, начиная со страницы с первым кадром. */
+    std::vector<uint8_t> audio;
+    for (size_t i = (size_t)audio_page; i < pages.size(); ++i) {
+        audio.insert(audio.end(), ogg.begin() + (ptrdiff_t)pages[i].body_off,
+                     ogg.begin() + (ptrdiff_t)(pages[i].body_off + pages[i].body_len));
+    }
+    if (audio.size() < pkt_bytes) return {};
+    const int64_t final_granule = pages.back().granule;
+    const uint32_t last_seq = pages.back().seq;
+
+    /* Заголовок — исходные страницы до аудио (BOS/метаданные без изменений). */
+    std::vector<uint8_t> out(ogg.begin(),
+                             ogg.begin() + (ptrdiff_t)pages[(size_t)audio_page].off);
+    /* Новые страницы: по 8 пакетов × pkt_bytes, EOS+granule на последней. */
+    uint32_t seq = last_seq + 1;
+    size_t off = 0;
+    while (off < audio.size()) {
+        const size_t left = audio.size() - off;
+        const size_t npkts = (left + pkt_bytes - 1) / pkt_bytes;
+        const size_t page_pkts = (npkts < 8U) ? npkts : 8U;
+        std::vector<uint8_t> page;
+        page.push_back('O'); page.push_back('g'); page.push_back('g'); page.push_back('S');
+        page.push_back(0);
+        const bool last = (off + page_pkts * pkt_bytes >= audio.size());
+        page.push_back(last ? 0x04U : 0x00U);   /* только EOS на финальной */
+        for (int i = 7; i >= 0; --i) {
+            page.push_back(static_cast<uint8_t>(
+                (last ? (uint64_t)final_granule : 0ULL) >> (8 * i)));
+        }
+        for (int i = 3; i >= 0; --i) page.push_back(static_cast<uint8_t>(serial >> (8 * i)));
+        for (int i = 3; i >= 0; --i) page.push_back(static_cast<uint8_t>(seq >> (8 * i)));
+        const size_t crc_at = page.size();
+        page.insert(page.end(), 4, 0);
+        page.push_back(static_cast<uint8_t>(page_pkts));
+        size_t written = 0;
+        for (size_t k = 0; k < page_pkts; ++k) {
+            const size_t plen = (audio.size() - (off + k * pkt_bytes) < pkt_bytes)
+                ? audio.size() - (off + k * pkt_bytes) : pkt_bytes;
+            page.push_back(static_cast<uint8_t>(plen));
+            written += plen;
+        }
+        page.insert(page.end(), audio.begin() + (ptrdiff_t)off,
+                    audio.begin() + (ptrdiff_t)(off + written));
+        const uint32_t crc = ogg_crc32(page.data(), page.size());
+        page[crc_at] = static_cast<uint8_t>(crc & 0xFFU);
+        page[crc_at + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+        page[crc_at + 2] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+        page[crc_at + 3] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+        out.insert(out.end(), page.begin(), page.end());
+        off += written;
+        ++seq;
+    }
+    return out;
+}
+
+static void test_ogg_split_frame_packets(void)
+{
+    const auto src = read_file("tests/fixtures/tone_44k1_16.ogg");
+    CHECK(!src.empty(), "фикстура для cut-frame");
+    const auto data = ogg_repack_audio_small_packets(src, 97);
+    CHECK(!data.empty(), "перепаковка аудио в пакеты по 97 Б");
+    if (data.empty()) return;
+    CHECK(omnia_flac_ops()->probe(data.data(), data.size()),
+          "probe: перепакованный OggS");
+    const DecodeRun run = run_stream(omnia_flac_ops(), data);
+    CHECK(run.saw_format_changed, "cut-frame: FORMAT_CHANGED");
+    CHECK(!run.saw_error, "cut-frame: без ERROR");
+    CHECK(!run.saw_eof, "cut-frame: без раннего EOF");
+    check_exact_pcm(run, "tests/fixtures/tone_44k1_16.ogg.pcm.bin",
+                    EXPECTED_TONE_44K1_16_OGG_LEN, "Ogg-FLAC cut-frame");
+    printf("  Ogg-FLAC cut-frame (пакеты 97 Б, кадр в нескольких пакетах): "
+           "%zu фреймов\n", run.pcm.size() / 2);
+}
+
 /* Стабилизация 24/7 (SECTOR Classical Ogg-FLAC): логический OggS EOS
  * (header_type & 0x04) в живой HTTP-сессии НЕ рвёт поток — за сегментом
  * приходит новый OggS + fLaC, декодер сбрасывается и декодирует второй
@@ -493,6 +632,7 @@ int main(void)
     test_native_16();
     test_native_24();
     test_ogg_flac();
+    test_ogg_split_frame_packets();
     test_ogg_eos_segment_restart();
     test_ogg_chained_new_serial_and_zero_eos();
     test_ogg_midstream_bos_recovery();

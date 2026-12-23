@@ -40,6 +40,7 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_ws.c
     esp32/web/omnia_wifi.c
     esp32/web/omnia_radio.c
+    esp32/web/omnia_hls_seg.c   # MP4-боксы/ADTS для HLS-сегментов (хост-тесты)
     # Stage-2 (§5.1a): push-ABI плагины FLAC/AAC/Opus/Vorbis + их вендоры.
     esp32/web/omnia_flac_decoder.cpp
     esp32/web/omnia_aac_decoder.cpp

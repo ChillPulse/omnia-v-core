@@ -233,6 +233,11 @@
   .radio-entry .row-pop button:hover{background:var(--card2)}
   .radio-entry .row-pop button.danger{color:var(--err)}
   .radio-entry.drop-before{outline:2px dashed var(--acc);outline-offset:-2px}
+  /* §Часть3: живая линия вставки в КОНЕЦ списка (drop-before — перед строкой). */
+  .radio-entry.drop-after{outline:none;box-shadow:inset 0 -3px 0 var(--acc)}
+  /* §Часть3: независимое состояние перестановки — только outline, не трогает
+     border/background: не конфликтует с .is-playing/.dragging/.is-selected. */
+  .radio-entry.is-reordering{outline:2px solid var(--acc);outline-offset:-2px}
   /* Строка «Авто-уровень громкости (LUFS)» + автоскан — в разделе Настройки. */
   .lufs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}
   .lufs-row .sw{flex:0 0 auto}
@@ -260,6 +265,15 @@
     color:#0d1114; -webkit-text-stroke:0.35px currentColor}
   .track-row{display:flex;align-items:center;justify-content:center;gap:10px;
     margin-bottom:2px}
+  /* §Часть4: логотип станции «Сейчас играет» — строго 56×56, скруглённые
+     углы, подложка из палитры темы; изображение целиком в рамке (cover). */
+  .now-logo{flex:0 0 56px;width:56px;height:56px;min-width:56px;
+    border-radius:12px;overflow:hidden;background:var(--card2);
+    border:1px solid var(--line);display:flex;align-items:center;justify-content:center}
+  .now-logo img{width:100%;height:100%;object-fit:cover;display:block}
+  .now-logo img[hidden]{display:none}
+  .now-logo .logo-mono{width:100%;height:100%;display:block}
+  .now-logo .logo-mono[hidden]{display:none}
   .track-row .track{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
     white-space:nowrap;margin-bottom:0}
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
@@ -642,6 +656,18 @@
   <div class="player">
     <div class="art">OMNIA · NOW PLAYING</div>
     <div class="track-row">
+      <!-- §Часть4: логотип станции 56×56 — чисто браузерный (localStorage
+           + radio-browser), через MCU не ходит; fallback — вектор-монограмма
+           OMNIA (inline-SVG, цвета темы --logo-fg/--logo-accent). -->
+      <div class="now-logo" id="pLogo">
+        <img id="pLogoImg" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
+        <svg id="pLogoMono" class="logo-mono" viewBox="0 0 48 48" role="img" aria-label="OMNIA">
+          <circle cx="24" cy="24" r="15" fill="none" stroke="var(--logo-fg)" stroke-width="3.5"/>
+          <circle cx="24" cy="24" r="5.5" fill="var(--logo-accent)"/>
+          <path d="M24 5.5v5M24 37.5v5M5.5 24h5M37.5 24h5" stroke="var(--logo-fg)"
+                stroke-width="2.5" stroke-linecap="round"/>
+        </svg>
+      </div>
       <div class="track" id="pTrack">—</div>
       <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
     </div>
@@ -897,14 +923,19 @@
               aria-label="Справка: авто-уровень громкости (LUFS)">i</button>
     </div>
     <div class="help-body" id="lufsHelp" hidden>Целевой уровень −18.0 LUFS
-      (ITU-R BS.1770,3 окна по 1.5 с). Уже откалиброванные станции
-      (включая 0.0 дБ) повторно не пересканируются и сразу играют с
-      сохранённой поправкой без сдвига ползунка громкости. «Автоскан LUFS» —
-      по очереди проигрывает некалиброванные станции; «Быстрый скан
-      доступности + LUFS» — одним проходом проверяет доступность станций и
-      меряет LUFS там, где эфир идёт; «Пересканировать текущую» — если в
-      начале замера попалась тихая речь или пауза. Сбросить замер — кнопка ×
-      рядом с бейджем громкости.</div>
+      по рекомендации ITU-R BS.1770: замер берёт три окна по 1.5 с и
+      использует медиану — случайная тишина или всплеск в одном окне итог
+      не портят. Готовая поправка применяется прямо в вычислительном цикле
+      выделенного ядра DSP, а не ползунком: пользовательская регулировка
+      громкости и динамический диапазон записи сохраняются полностью.
+      Уже откалиброванные станции (включая точные 0.0 дБ) повторно не
+      измеряются и сразу играют с сохранённой поправкой. «Автоскан LUFS» —
+      по очереди проигрывает некалиброванные станции плейлиста и сохраняет
+      их поправки; «Быстрый скан доступности + LUFS» — одним проходом
+      проверяет доступность станций и меряет LUFS только там, где эфир
+      реально идёт; «Пересканировать текущую» — если в начале замера
+      попалась тихая речь или пауза. Сбросить замер — кнопка × рядом с
+      бейджем громкости.</div>
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
@@ -1038,13 +1069,17 @@
               aria-expanded="false" aria-controls="bufHelp"
               aria-label="Справка: три буфера тракта">i</button>
     </div>
-    <div class="help-body" id="bufHelp" hidden>Схема трёх буферов тракта:
-      (1) сжатое кольцо в Octal PSRAM — 1.5 МБ для FLAC/Opus/Vorbis и
-      целевые 320 КиБ для MP3/AAC против простоя сокета; (2) PCM-кольцо в
-      Octal PSRAM — 2.5 МБ ≈ 7.4 с с авто-порогом 800 / 1500 / 1400→2400 мс;
-      (3) выходной пул I2S DMA — ~150 мс во внутренней DMA-SRAM. Для USB/SD
-      порог делается коротким ради быстрой перемотки, а для BT и USB-DAC
-      используется короткий джиттер-буфер без многосекундной задержки.</div>
+    <div class="help-body" id="bufHelp" hidden>Три независимых контура
+      буферизации тракта: (1) входной контур потока — сжатое кольцо в
+      буферной памяти стримера держит данные сокета и переживает простоя
+      сервера; (2) главный контур PCM — глубина подбирается автоматически
+      по битрейту и формату потока (800 / 1500 / 1400→2400 мс) и
+      сглаживает неравномерность эфира; (3) изолированный аппаратный
+      выходной контур (~150 мс) питает сам аппаратный выходной контур и
+      не зависит ни от сети, ни от двух предыдущих контуров. Для локального
+      хранения порог делается коротким — перемотка стартует мгновенно, а
+      для источников реального времени выбирается минимально возможная
+      задержка.</div>
     <div>Глубина буфера при старте и восстановлении</div>
     <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
       <option value="auto" selected>Авто (по потоку, по умолчанию)</option>
@@ -1690,6 +1725,101 @@ function mediaSessionUpdate(){
   } catch(e){ /* mediaSession опционален */ }
 }
 
+/* ---------- §Часть4: логотип станции в «Сейчас играет» ----------
+ * 100% браузерная сторона: url → favicon живёт в localStorage
+ * `omnia.stationLogos` (кэш capped, отрицательные ответы тоже кэшируются),
+ * недостающие станции догоняются ОДИН раз через radio-browser byurl с
+ * ротацией зеркал. На ESP32/в бинарь станции ничего не добавляется. */
+const STATION_LOGOS_KEY = "omnia.stationLogos";
+const STATION_LOGOS_CAP = 300;
+let stationLogoCache = (() => {
+  try {
+    const raw = localStorage.getItem(STATION_LOGOS_KEY);
+    const val = raw ? JSON.parse(raw) : {};
+    return (val && typeof val === "object" && !Array.isArray(val)) ? val : {};
+  } catch(e){ return {}; }
+})();
+function stationLogoHas(url){
+  return !!url && Object.prototype.hasOwnProperty.call(stationLogoCache, url);
+}
+function stationLogoSet(url, icon){
+  if (!url) return;
+  const val = String(icon || "");
+  if (stationLogoHas(url) && stationLogoCache[url] === val) return;
+  delete stationLogoCache[url];           /* свежая запись — в конец порядка */
+  stationLogoCache[url] = val;
+  const keys = Object.keys(stationLogoCache);
+  if (keys.length > STATION_LOGOS_CAP){
+    for (let i = 0; i < keys.length - STATION_LOGOS_CAP; ++i){
+      delete stationLogoCache[keys[i]];
+    }
+  }
+  try { localStorage.setItem(STATION_LOGOS_KEY, JSON.stringify(stationLogoCache)); }
+  catch(e){ /* приватный режим / переполнение — кэш остаётся в памяти */ }
+}
+let pLogoUrl = "";      /* url, для которого настроен логотип */
+let pLogoPending = "";  /* url, по которому уже идёт byurl-запрос */
+function stationLogoFetch(url){
+  if (pLogoPending === url || typeof fetch !== "function") return;
+  pLogoPending = url;
+  radioFetchJson("/json/stations/byurl?url=" + encodeURIComponent(url))
+    .then(list => {
+      const hit = Array.isArray(list) && list.length ? list[0] : null;
+      stationLogoSet(url, hit && hit.favicon ? hit.favicon : "");
+    })
+    .catch(() => stationLogoSet(url, ""))
+    .then(() => {
+      if (pLogoPending === url) pLogoPending = "";
+      stationLogoApply(true);
+    });
+}
+function stationLogoApply(force){
+  const img = $("pLogoImg");
+  const mono = $("pLogoMono");
+  if (!img || !mono) return;
+  const data = radioData || {};
+  const url = radioIsHttpUrl(data.requested_url || data.url || "")
+    ? (data.requested_url || data.url)
+    : ((radioLastSelection && radioIsHttpUrl(radioLastSelection.url))
+        ? radioLastSelection.url : "");
+  if (!url){
+    pLogoUrl = "";
+    img.hidden = true;
+    mono.hidden = false;
+    return;
+  }
+  if (!force && url === pLogoUrl) return;
+  pLogoUrl = url;
+  if (!stationLogoHas(url)){
+    /* Нет записи — вектор-монограмма + ОДИН byurl-запрос (кэш и пустой). */
+    img.hidden = true;
+    mono.hidden = false;
+    stationLogoFetch(url);
+    return;
+  }
+  const icon = stationLogoCache[url];
+  if (!icon){
+    img.hidden = true;
+    mono.hidden = false;      /* в кэше: favicon отсутствует */
+    return;
+  }
+  /* Иконка есть: mono, пока картинка не загрузится; ошибка → mono + очистка. */
+  img.hidden = true;
+  mono.hidden = false;
+  img.onload = () => {
+    if (pLogoUrl !== url) return;
+    img.hidden = false;
+    mono.hidden = true;
+  };
+  img.onerror = () => {
+    if (pLogoUrl !== url) return;
+    img.hidden = true;
+    mono.hidden = false;
+    stationLogoSet(url, "");   /* битая ссылка не должен повторяться */
+  };
+  img.src = icon;
+}
+
 function renderPlayer(){
   const st = state;
   const muted = (muteDesired !== null && audioPendingCount > 0)
@@ -1764,6 +1894,7 @@ function renderPlayer(){
   $("pFs").textContent = streamFs ? (streamFs / 1000).toFixed(1) + " кГц" : "Fs —";
   /* В эфире и на стопе с сохранённым кодеком частота уже внутри pCodec. */
   $("pFs").classList.toggle("hide", !!showRadioFormat);
+  stationLogoApply();   /* §Часть4: логотип станции (кэш/монограмма) */
   $("pChain").textContent = st.bit_perfect
     ? "BIT-PERFECT DIRECT"
     : "PCM → DSP → 24-bit";
@@ -1814,11 +1945,15 @@ function radioIcon(text, label, action){
   button.onclick = event => { event.stopPropagation(); return action(); };
   return button;
 }
-function radioAddButton(name, url){
+function radioAddButton(name, url, favicon){
   const saved = radioFavorites.some(item => item.url === url);
   /* §Часть3.2: URL уже в плейлисте → «✓ В списке», без повторного дубля. */
   const button = radioIcon(saved ? "✓" : "+", saved ? "✓ В списке" : "Добавить в плейлист",
-    () => radioFavoriteAdd(name, url));
+    () => {
+      /* §Часть4: иконка из каталога — в клиентский кэш (0 байт на MCU). */
+      if (favicon) stationLogoSet(url, favicon);
+      return radioFavoriteAdd(name, url);
+    });
   button.disabled = saved;
   return button;
 }
@@ -2026,10 +2161,32 @@ async function radioFavoritesRefresh(){
  * командой move и сохраняется в Flash; при фильтре «Только избранные ★»
  * сопоставление идёт по URL, а не по позиции в видимом списке. */
 let radioDrag = null;
+/* §Часть3: состояние перестановки живёт по URL станции и переживает
+ * перерисовку списка: какое меню ⋮ открыто и кого двигают. Сбрасывается
+ * ТОЛЬКО явным кликом вне меню или закрытием меню (radioReorderClear). */
+let openRowMenuUrl = "";
+let movingStationUrl = "";
+function radioReorderClear(){
+  openRowMenuUrl = "";
+  movingStationUrl = "";
+  if (document.removeEventListener) {
+    document.removeEventListener("click", radioReorderClear);
+  }
+  const box = $("radioFavorites");
+  if (!box || !box.children) return;
+  for (const r of box.children){
+    if (r.classList) r.classList.toggle("is-reordering", false);
+    const pop = r.querySelector ? r.querySelector(".row-pop") : null;
+    if (pop && !pop.hidden) pop.hidden = true;
+  }
+}
 function radioDragClear(){
   if (!radioDrag) return;
   radioDrag.row.classList.toggle("dragging", false);
   if (radioDrag.marked) radioDrag.marked.classList.toggle("drop-before", false);
+  if (radioDrag.markedAfter) {
+    radioDrag.markedAfter.classList.toggle("drop-after", false);
+  }
   if (document.removeEventListener) {
     document.removeEventListener("pointermove", radioDragMove);
     document.removeEventListener("pointerup", radioDragEnd);
@@ -2050,7 +2207,17 @@ function radioRowPressBind(row, station){
     row.removeEventListener("pointercancel", onAbort);
   };
   const onMove = e => {
-    if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) cleanup();
+    if (Math.abs(e.clientX - sx) <= 8 && Math.abs(e.clientY - sy) <= 8) return;
+    /* §Часть3: ПК — drag стартует сразу при смещении >8 px (плавно, без
+     * ожидания 220 мс); таймер долгого удержания остаётся для hover-сред. */
+    if (e.pointerType !== "touch"){
+      cleanup();
+      row._suppressClick = true;
+      setTimeout(() => { row._suppressClick = false; }, 400);
+      radioDragStart(e, station, row);
+      return;
+    }
+    cleanup();   /* прежнее поведение: сдвиг отменяет жест долгого удержания */
   };
   const onAbort = () => cleanup();
   row.addEventListener("pointerdown", event => {
@@ -2102,13 +2269,36 @@ function radioDragMove(event){
     radioDrag.marked = before;
     if (before) before.classList.toggle("drop-before", true);
   }
+  /* §Часть3: живая линия вставки в конец списка — курсор ниже всех строк. */
+  let after = null;
+  if (!before && rows.length){
+    const last = rows[rows.length - 1];
+    if (last !== radioDrag.row) after = last;
+  }
+  if (radioDrag.markedAfter !== after){
+    if (radioDrag.markedAfter) {
+      radioDrag.markedAfter.classList.toggle("drop-after", false);
+    }
+    radioDrag.markedAfter = after;
+    if (after) after.classList.toggle("drop-after", true);
+  }
 }
 function radioDragEnd(event){
   if (!radioDrag) return;
   const station = radioDrag.station;
   const target = radioDrag.marked;
+  const dragRow = radioDrag.row;
   radioDragClear();
   if (event && event.preventDefault) event.preventDefault();
+  /* §Часть3: клик, завершающий отпускание drag, не должен запускать
+   * станцию — флаг ставится в MOMENT отпускания (а не старта) и живёт
+   * 400 мс; старая строка уже заменена перерисовкой, новая — по URL. */
+  const armSuppress = row => {
+    if (!row) return;
+    row._suppressClick = true;
+    setTimeout(() => { row._suppressClick = false; }, 400);
+  };
+  armSuppress(dragRow);
   const arr = radioFavorites;
   const from = arr.findIndex(s => s.url === station.url);
   if (from < 0) return;
@@ -2117,12 +2307,28 @@ function radioDragEnd(event){
       target.dataset.url !== station.url) beforeUrl = target.dataset.url;
   /* Оптимистичный локальный порядок + подтверждение на сервере (сервер при
    * неизменном порядке пропишет запись на Flash — radio_favorites_equal). */
+  const orderBefore = arr.map(s => s.url).join("\n");
   const moved = arr.splice(from, 1)[0];
   if (beforeUrl){
     const idx = arr.findIndex(s => s.url === beforeUrl);
     arr.splice(idx < 0 ? arr.length : idx, 0, moved);
   } else arr.push(moved);
+  const orderAfter = arr.map(s => s.url).join("\n");
+  if (orderAfter === orderBefore) return;   /* позиция не изменилась — тихо */
+  movingStationUrl = station.url;   /* §перестановка: outline до сброса */
   radioFavoritesRender();
+  armSuppress($("radioFavorites") && $("radioFavorites").children
+    ? Array.prototype.slice.call($("radioFavorites").children)
+        .find(r => r.dataset && r.dataset.url === station.url)
+    : null);
+  /* §Часть3: перемещённую строку подтягиваем в видимую область. */
+  const movedRow = $("radioFavorites") && $("radioFavorites").children
+    ? Array.prototype.slice.call($("radioFavorites").children)
+        .find(r => r.dataset && r.dataset.url === station.url)
+    : null;
+  if (movedRow && movedRow.scrollIntoView){
+    try { movedRow.scrollIntoView({block: "nearest"}); } catch(e){ /* старые браузеры */ }
+  }
   api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl})
     .then(() => radioFavoritesRefresh())
     .catch(e => { toast(e.message, "bad"); radioFavoritesRefresh(); });
@@ -2153,6 +2359,9 @@ async function radioFavoriteMoveBy(station, delta){
     const idx = arr.findIndex(s => s.url === beforeUrl);
     arr.splice(idx < 0 ? arr.length : idx, 0, moved);
   } else arr.push(moved);
+  /* §Часть3: какую станцию двигают — состояние по URL, переживает
+   * перерисовку (восстановление меню ⋮ и .is-reordering — в render). */
+  movingStationUrl = station.url;
   radioFavoritesRender();
   try {
     await api("/api/radio/favorites", {action:"move", url:station.url, before:beforeUrl});
@@ -2298,10 +2507,14 @@ function radioFavoritesRender(){
     pop.append(rename, remove, moveUp, moveDown);
     more.onclick = event => {
       event.stopPropagation();   /* клик по ⋮ не запускает строку */
-      pop.hidden = !pop.hidden;
-      if (!pop.hidden){
-        const close = () => { pop.hidden = true; document.removeEventListener("click", close); };
-        document.addEventListener("click", close);
+      const willOpen = pop.hidden;
+      radioReorderClear();       /* закрыть чужие меню + сброс состояния */
+      pop.hidden = !willOpen;
+      if (willOpen){
+        /* §Часть3: открытое меню помнится по URL станции и восстанавливается
+         * после перерисовки (move ↑/↓, подтверждение сервера). */
+        openRowMenuUrl = station.url;
+        document.addEventListener("click", radioReorderClear);
       }
     };
     menu.append(more, pop);
@@ -2331,7 +2544,41 @@ function radioFavoritesRender(){
     box.appendChild(row);
   }
   if (!box.children.length) box.textContent = "Нет избранных станций. Отметьте их звёздочкой в плейлисте.";
+  radioRowMenuRestore();
   radioUpdateSelection();
+}
+/* §Часть3: восстановление состояния перестановки ПОСЛЕ перерисовки —
+ * открытое меню ⋮ и .is-reordering ищутся по URL станции (openRowMenuUrl /
+ * movingStationUrl); сброс — только явным кликом вне меню или закрытием
+ * меню (radioReorderClear), без таймеров. */
+function radioRowMenuRestore(){
+  const box = $("radioFavorites");
+  if (!box || !box.children || !openRowMenuUrl && !movingStationUrl) return;
+  for (const r of box.children){
+    if (!r.dataset || !r.dataset.url) continue;
+    if (movingStationUrl && r.dataset.url === movingStationUrl && r.classList){
+      r.classList.toggle("is-reordering", true);
+    }
+    if (openRowMenuUrl && r.dataset.url === openRowMenuUrl){
+      const pop = r.querySelector ? r.querySelector(".row-pop") : null;
+      if (pop){
+        pop.hidden = false;
+        if (document.addEventListener) {
+          document.addEventListener("click", radioReorderClear);
+        }
+      }
+      if (r.classList) r.classList.toggle("is-reordering", true);
+    }
+  }
+  /* Перестановка без открытого меню (drag): вешаем сброс на следующий
+   * явный клик — с задержкой, чтобы отпускание drag не закрыло состояние. */
+  if (movingStationUrl && !openRowMenuUrl && document.addEventListener){
+    setTimeout(() => {
+      if (movingStationUrl && !openRowMenuUrl) {
+        document.addEventListener("click", radioReorderClear);
+      }
+    }, 450);
+  }
 }
 /* Обрезка по UTF-8-байтам под лимиты прошивки (имя 96 Б / URL 1024 Б):
  * длиннее — сервер ОТВЕРГАЕТ весь запрос (400), и станция из Поиска
@@ -2496,6 +2743,9 @@ function radioMapStation(station){
   return {
     name: station.name || urlValue || "Станция",
     url: urlValue,
+    /* §Часть4: favicon каталога — поле только на клиенте (бинарь станции
+     * не меняется, через MCU не ходит). */
+    favicon: String(station.favicon || ""),
     tags: tags,
     bitrate: Number(station.bitrate || 0),
     country: String(station.countrycode || "").toLowerCase(),
@@ -2550,7 +2800,7 @@ function radioRenderSearchResults(){
   }
   for (const entry of visible){
     const row = radioMakeEntry(entry.name, entry.details, entry.url);
-    row.appendChild(radioAddButton(entry.name, entry.url));
+    row.appendChild(radioAddButton(entry.name, entry.url, entry.favicon));
     box.appendChild(row);
   }
   radioUpdateSelection();

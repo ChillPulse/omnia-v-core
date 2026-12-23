@@ -11,6 +11,8 @@ class Element {
     this.style = {}; /* renderPlayer пишет width/height прогресс-бара */
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
+      add: name => { if (!this.classList.contains(name)) this.className = (this.className + ' ' + name).trim(); },
+      remove: name => { this.className = this.className.split(/\s+/).filter(c => c && c !== name).join(' '); },
       toggle: (name, on) => {
         const names = new Set(this.className.split(/\s+/).filter(Boolean));
         if (on) names.add(name); else names.delete(name);
@@ -27,7 +29,20 @@ class Element {
   prepend(...children) { this.children.unshift(...children); for (const child of children) child.parent = this; }
   addEventListener() {}
   focus() { this.focused = true; }
-  querySelector(selector) { return this.children.find(c => c.classList.contains(selector.slice(1))); }
+  /* Рекурсивный поиск по классу: restore меню ⋮ находит .row-pop внутри
+   * .row-menu (в проде querySelector ищет по всему поддереву). */
+  querySelector(selector) {
+    const cls = selector.slice(1);
+    const walk = node => {
+      for (const c of node.children){
+        if (c.classList && c.classList.contains(cls)) return c;
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  }
   async click() {
     if (this.disabled) return;
     const event = { stopped: false, stopPropagation() { this.stopped = true; } };
@@ -41,6 +56,10 @@ $('radioFormat').value = 'all';
 let items = [], plays = 0, radio = {state:'stopped'}, lufsEnabled = false;
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
+  /* Таймеры стаба выполняются сразу: окна suppressClick / отложенное
+   * вешание сброса перестановки не требуют реального времени. */
+  setTimeout(fn) { if (typeof fn === 'function') fn(); return 0; },
+  clearTimeout() {},
   toast() {}, confirm: () => true, prompt: () => 'Renamed', sendMute() {},
   document: {
     createElement: tag => new Element(tag),
@@ -135,6 +154,25 @@ assert(html.includes('#personaBtns{grid-template-columns:repeat(3,1fr)}'),
 assert(html.includes('limit=60&offset='), 'search fetches pages of 60');
 assert(html.includes('radioSearchLoading'), 'load-more re-entry guard exists');
 assert(html.includes('new IntersectionObserver'), 'infinite scroll observer');
+
+/* §Часть4: логотип станции в «Сейчас играет» — статические маркеры. */
+assert(html.includes('id="pLogoImg"') && html.includes('id="pLogoMono"'),
+  'player logo img + vector monogram fallback exist');
+assert(html.includes('loading="lazy"') && html.includes('referrerpolicy="no-referrer"'),
+  'logo img is lazy and sends no referrer');
+assert(html.includes('omnia.stationLogos'), 'logo cache key is omnia.stationLogos');
+assert(html.includes('/json/stations/byurl?'), 'existing stations resolve favicon via byurl');
+assert(html.includes('width:56px;height:56px'), 'logo box is 56x56');
+assert(html.includes('favicon: String(station.favicon || "")'),
+  'favicon field is client-side only in radioMapStation');
+assert(html.includes('if (favicon) stationLogoSet(url, favicon);'),
+  'radioAddButton caches catalog favicon on add');
+assert(html.includes('.radio-entry.is-reordering{outline:2px solid var(--acc)'),
+  'is-reordering is an independent outline (no border/background clash)');
+assert(html.includes('function radioReorderClear('),
+  'explicit reorder-state reset exists');
+assert(html.includes('function radioRowMenuRestore('),
+  'menu/reorder state restored by url after render');
 assert(html.includes('id="sleepTimer"'), 'sleep timer select exists');
 assert(html.includes('id="radioGenreFilter"'), 'playlist genre select exists');
 assert(html.includes('id="radioRandomBtn"'), 'random station button exists');
@@ -378,6 +416,26 @@ vm.runInContext(`(async () => {
     'dragged station moved to the end');
   await radioFavoritesRefresh(); /* дождаться подтверждения move на сервере */
 
+  /* §Часть3: состояние перестановки живёт по URL станции: открытое меню ⋮
+   * и .is-reordering переживают перерисовку, сброс — только явным
+   * закрытием (radioReorderClear), без таймеров. */
+  const rs0 = radioFavorites[0];
+  const row0 = $('radioFavorites').children[0];
+  row0.children[2].children[0].onclick({stopPropagation(){}});  /* открыть ⋮ */
+  assert.equal(openRowMenuUrl, rs0.url, 'open menu remembered by station url');
+  movingStationUrl = rs0.url;                                   /* «двигаем» */
+  radioFavoritesRender();
+  const row0b = $('radioFavorites').children.find(r => r.dataset.url === rs0.url);
+  assert.ok(row0b.classList.contains('is-reordering'),
+    'is-reordering restored on moved row after render');
+  assert.equal(row0b.children[2].children[1].hidden, false,
+    'open ⋮ menu restored after render');
+  radioReorderClear();   /* явное закрытие меню */
+  assert.equal(openRowMenuUrl, '', 'explicit close clears menu url');
+  assert.equal(movingStationUrl, '', 'explicit close clears moving url');
+  assert.ok(!row0b.classList.contains('is-reordering'),
+    'is-reordering cleared only on explicit close');
+
   /* LUFS-бейдж рядом со слайдером: −3.5 дБ виден, сброс — тоже;
    * точные 0.0 дБ — легальная калибровка (видна); маркер 127 —
    * «не откалибрована», бейдж скрыт (§Часть2). */
@@ -412,6 +470,30 @@ vm.runInContext(`(async () => {
   assert.equal($('radioLufsScan').textContent, 'Автоскан LUFS', 'stop restores button');
   assert.equal(radioLufsScanState, null, 'scan state cleared on stop');
 
+  /* §Часть4: логотип станции — кэш favicon применяется, битый/пустой
+   * favicon уходит в вектор-монограмму; без записи — byurl (в стабе fetch
+   * нет → stationLogoFetch рано выходит, кэш остаётся отрицательным). */
+  stationLogoSet('https://logo.example/a', 'https://icon.example/x.png');
+  radioData = {state:'playing', station:'L', title:'', url:'https://logo.example/a',
+    requested_url:'https://logo.example/a'};
+  stationLogoApply(true);
+  assert.equal($('pLogoImg').src, 'https://icon.example/x.png',
+    'cached favicon applied to player logo');
+  stationLogoSet('https://logo.example/b', '');
+  radioData = {state:'playing', station:'L', title:'', url:'https://logo.example/b',
+    requested_url:'https://logo.example/b'};
+  stationLogoApply(true);
+  assert.equal($('pLogoImg').hidden, true, 'img hidden when favicon is empty');
+  assert.equal($('pLogoMono').hidden, false, 'monogram fallback shown without favicon');
+  stationLogoApply(false);
+  radioData = {state:'stopped'};
+  stationLogoApply(true);
+  assert.equal($('pLogoMono').hidden, false, 'monogram shown when playback stopped');
+  /* byurl-путь не падает без fetch (стаб) и позитивно кэшируется. */
+  stationLogoSet('https://logo.example/c', 'https://icon.example/y.png');
+  assert.equal(stationLogoCache['https://logo.example/c'],
+    'https://icon.example/y.png', 'logo cache stores favicon');
+
   /* §Часть2.1: setMarquee кладёт текст во внутренний span; повтор с тем же
    * текстом не перестраивает разметку (syncMarquee в стабе — ранний выход). */
   setMarquee($('pTrack'), 'Длинное имя станции · live');
@@ -421,5 +503,5 @@ vm.runInContext(`(async () => {
   setMarquee($('pTrack'), 'Длинное имя станции · live');
   assert.equal($('pTrack').children.length, 1, 'same text does not rewrap');
 
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, финальный UX: вектор-логотип, 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции 56×56 + кэш favicon, финальный UX: вектор-логотип, 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

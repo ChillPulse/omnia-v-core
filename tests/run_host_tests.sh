@@ -153,6 +153,15 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -o /tmp/omnia-test-byte-ring-san
 /tmp/omnia-test-byte-ring-san
 
+echo "== Host: HLS mp4-боксы (size==0/1, raw pass-through, ADTS, moof>8K) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_hls_seg.c src/esp32/web/omnia_hls_seg.c -o /tmp/omnia-test-hls-seg
+/tmp/omnia-test-hls-seg
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 \
+  -Isrc/esp32/web tests/test_hls_seg.c src/esp32/web/omnia_hls_seg.c \
+  -o /tmp/omnia-test-hls-seg-san
+/tmp/omnia-test-hls-seg-san
+
 echo "== Host: adaptive PCM prebuffer/underrun gate =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/include \
   tests/test_pcm_prebuffer.c src/esp32/omnia_pcm_prebuffer.c -o /tmp/omnia-test-pcm-prebuffer
