@@ -29,6 +29,20 @@ static inline BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn,
     return pdPASS;
 }
 
+/* Паузы записи считаем, а не ждём: тест проверяет их число и длину.
+ * Хук вызывается «во время паузы» — так имитируется правка списка из
+ * httpd-задачи посреди фоновой записи. */
+static unsigned test_delay_calls;
+static TickType_t test_delay_last;
+static void (*test_delay_hook)(void);
+
+static inline void vTaskDelay(TickType_t ticks)
+{
+    ++test_delay_calls;
+    test_delay_last = ticks;
+    if (test_delay_hook) test_delay_hook();
+}
+
 static inline uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit,
                                         TickType_t ticks)
 {

@@ -109,6 +109,45 @@ static void test_default_and_presets(uint32_t rate)
            gate.stable_frames == 0U);
 }
 
+/* Авто-режим, Lossless FLAC >700 kbps: цель 4000 мс выше ручного потолка
+ * 2500 мс и не срезается зажимом пресета; запас переживает Auto-Heal до 3 с. */
+static void test_auto_flac_depth(uint32_t rate)
+{
+    const size_t flac_f = rate * 4000U / 1000U;
+    omnia_pcm_prebuffer_t gate;
+    omnia_pcm_prebuffer_init(&gate, rate);
+
+    /* Битрейт стал известен ещё при наборе: порог сразу 4000 мс. */
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS);
+    omnia_pcm_prebuffer_set_flac_target_ms(&gate, OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS);
+    assert(gate.base_ms == 4000U && gate.target_ms == 4000U);
+    assert(gate.flac_target_ms == 4000U);
+    assert(omnia_pcm_prebuffer_target_frames(&gate) == flac_f);
+    assert(!omnia_pcm_prebuffer_try_start(&gate, flac_f - 1U));
+    assert(omnia_pcm_prebuffer_try_start(&gate, flac_f));
+    assert(flac_f >= (size_t)rate * 3U);          /* Auto-Heal ≤ 3.0 с */
+    assert(flac_f * 8U < 2560U * 1024U);          /* кольцо 2.5 МиБ */
+
+    /* Потолок гейта: underrun и стабильный эфир глубину не сдвигают. */
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.buffering && gate.target_ms == 4000U);
+    assert(omnia_pcm_prebuffer_try_start(&gate, flac_f));
+    omnia_pcm_prebuffer_note_success(&gate, rate * 120U);
+    assert(gate.target_ms == 4000U);
+
+    /* reset той же сессии (смена Fs) базу 4000 мс не срезает до 2500. */
+    omnia_pcm_prebuffer_reset(&gate);
+    assert(gate.base_ms == 4000U && gate.target_ms == 4000U);
+
+    /* Битрейт узнали уже в PLAYING: первый underrun сразу даёт 4000 мс. */
+    omnia_pcm_prebuffer_set_base_ms(&gate, OMNIA_PCM_PREBUFFER_BALANCED_MS);
+    assert(omnia_pcm_prebuffer_try_start(&gate, rate * 1500U / 1000U));
+    omnia_pcm_prebuffer_set_flac_target_ms(&gate, OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS);
+    assert(!gate.buffering && gate.target_ms == 1500U);
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.target_ms == 4000U);
+}
+
 int main(void)
 {
     assert(omnia_pcm_prebuffer_valid_preset_ms(600U));
@@ -122,9 +161,16 @@ int main(void)
     assert(omnia_pcm_prebuffer_clamp_ms(100U) == 600U);
     assert(omnia_pcm_prebuffer_clamp_ms(1500U) == 1500U);
     assert(omnia_pcm_prebuffer_clamp_ms(9999U) == 2500U);
+    /* Гейт глубже ручного потолка: авто-FLAC 4000 мс; 4000 — не UI-пресет. */
+    assert(omnia_pcm_prebuffer_clamp_gate_ms(100U) == 600U);
+    assert(omnia_pcm_prebuffer_clamp_gate_ms(4000U) == 4000U);
+    assert(omnia_pcm_prebuffer_clamp_gate_ms(9999U) == 4000U);
+    assert(!omnia_pcm_prebuffer_valid_preset_ms(4000U));
 
     test_default_and_presets(44100U);
     test_default_and_presets(48000U);
+    test_auto_flac_depth(44100U);
+    test_auto_flac_depth(48000U);
 
     omnia_pcm_prebuffer_t gate;
     omnia_pcm_prebuffer_init(&gate, 0U);
@@ -132,6 +178,6 @@ int main(void)
            gate.target_ms == 1500U && gate.buffering);
     assert(!omnia_pcm_prebuffer_try_start(NULL, 0U));
     puts("[OK] PCM prebuffer: первый старт по пресету 600/1500/2500 мс + "
-         "адаптация +100 мс после underrun");
+         "адаптация +100 мс после underrun, авто-FLAC 4000 мс");
     return 0;
 }

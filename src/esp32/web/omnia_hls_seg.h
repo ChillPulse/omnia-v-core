@@ -38,6 +38,9 @@
  * stsd, сверх него байты отбрасываются (moov декодер не нужен). */
 #define OMNIA_HLS_PRE_CAP     8192U
 #define OMNIA_HLS_MAX_SAMPLES 1024U
+/* fMP4 FLAC: "fLaC"(4) + заголовок метаблока(4) + STREAMINFO(34). */
+#define OMNIA_HLS_STREAMINFO_BYTES  34U
+#define OMNIA_HLS_FLAC_PREFIX_BYTES (4U + 4U + OMNIA_HLS_STREAMINFO_BYTES)
 
 typedef enum {
     OMNIA_HLS_MP4_NONE = 0,
@@ -57,8 +60,9 @@ typedef struct {
     uint32_t stsz_count;
     uint32_t stsz_var[OMNIA_HLS_MAX_SAMPLES];
     size_t stsz_var_count;
-    /* fMP4 FLAC (RFC9639):34-байтовый STREAMINFO из stsd→fLaC→dfLa;
-     * flac_header_sent —42-байтовый префикс уже уходил в кольцо (сбрасывается
+    /* fMP4 FLAC (RFC 9639): 34-байтовый STREAMINFO из stsd→fLaC→dfLa (FullBox:
+     * version/flags(4) + заголовок метаблока(4) + STREAMINFO);
+     * flac_header_sent — 42-байтовый префикс уже уходил в кольцо (сбрасывается
      * переинициализацией сессии после DISCONTINUITY). */
     uint8_t streaminfo[34];
     bool has_streaminfo;
@@ -106,6 +110,14 @@ void omnia_hls_mp4_session_init(omnia_hls_mp4_session_t *session);
 /* init (ftyp+moov): кодек сессии по stsd + параметры ADTS + stsz. */
 void omnia_hls_mp4_parse_init(omnia_hls_mp4_session_t *session,
                               const uint8_t *p, size_t n);
+/* fMP4 FLAC: 42-байтовый префикс "fLaC" + 80 00 00 22 + STREAMINFO — ровно
+ * те байты, что уходят в кольцо перед первым байтом mdat. false — кодек не
+ * FLAC либо dfLa не разобран (префикса не будет, декодер не стартует). */
+bool omnia_hls_flac_prefix(const omnia_hls_mp4_session_t *session,
+                           uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES]);
+/* Частота/битность/каналы из разобранного STREAMINFO (для лога владельца). */
+bool omnia_hls_flac_format(const omnia_hls_mp4_session_t *session,
+                           uint32_t *rate_hz, uint8_t *bits, uint8_t *channels);
 /* Свежий контекст сегмента. */
 void omnia_hls_seg_begin(omnia_hls_seg_ctx_t *ctx, bool mp4, bool is_init);
 /* Свежий контекст MPEG-TS-сегмента (.ts): демуксер включён вместо BMFF. */

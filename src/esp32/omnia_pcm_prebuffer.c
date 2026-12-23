@@ -14,7 +14,8 @@ static size_t ms_to_frames(uint32_t hz, uint32_t ms)
 
 static uint32_t adapt_ceiling_ms(uint32_t base_ms)
 {
-    const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(base_ms);
+    const uint32_t clamped = omnia_pcm_prebuffer_clamp_gate_ms(base_ms);
+    if (clamped > OMNIA_PCM_PREBUFFER_MAX_MS) return clamped; /* авто-FLAC */
     if (clamped >= OMNIA_PCM_PREBUFFER_MAX_MS - OMNIA_PCM_PREBUFFER_ADAPT_SPAN_MS) {
         return OMNIA_PCM_PREBUFFER_MAX_MS;
     }
@@ -25,6 +26,13 @@ uint32_t omnia_pcm_prebuffer_clamp_ms(uint32_t ms)
 {
     if (ms < OMNIA_PCM_PREBUFFER_MIN_MS) return OMNIA_PCM_PREBUFFER_MIN_MS;
     if (ms > OMNIA_PCM_PREBUFFER_MAX_MS) return OMNIA_PCM_PREBUFFER_MAX_MS;
+    return ms;
+}
+
+uint32_t omnia_pcm_prebuffer_clamp_gate_ms(uint32_t ms)
+{
+    if (ms < OMNIA_PCM_PREBUFFER_MIN_MS) return OMNIA_PCM_PREBUFFER_MIN_MS;
+    if (ms > OMNIA_PCM_PREBUFFER_GATE_MAX_MS) return OMNIA_PCM_PREBUFFER_GATE_MAX_MS;
     return ms;
 }
 
@@ -49,7 +57,7 @@ void omnia_pcm_prebuffer_init(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_
 void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate)
 {
     if (!gate) return;
-    gate->base_ms = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
+    gate->base_ms = omnia_pcm_prebuffer_clamp_gate_ms(gate->base_ms);
     /* Первый старт и каждый reset открывают звук по выбранному пользователем
      * пресету (600/1500/2500 мс) — занижение до 600 мс убрано. */
     gate->target_ms = gate->base_ms;
@@ -69,7 +77,7 @@ void omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_r
 void omnia_pcm_prebuffer_set_base_ms(omnia_pcm_prebuffer_t *gate, uint32_t base_ms)
 {
     if (!gate) return;
-    gate->base_ms = omnia_pcm_prebuffer_clamp_ms(base_ms);
+    gate->base_ms = omnia_pcm_prebuffer_clamp_gate_ms(base_ms);
     if (gate->buffering) {
         /* Старте/восстановлении: сразу применяем новый порог. */
         gate->target_ms = gate->base_ms;
@@ -84,15 +92,15 @@ void omnia_pcm_prebuffer_set_base_ms(omnia_pcm_prebuffer_t *gate, uint32_t base_
 void omnia_pcm_prebuffer_set_flac_target_ms(omnia_pcm_prebuffer_t *gate, uint32_t ms)
 {
     if (!gate) return;
-    /* 0 — явное выключение подсказки (clamp_ms опустил бы его до MIN_MS). */
-    gate->flac_target_ms = (ms == 0U) ? 0U : omnia_pcm_prebuffer_clamp_ms(ms);
+    /* 0 — явное выключение подсказки (зажим поднял бы его до MIN_MS). */
+    gate->flac_target_ms = (ms == 0U) ? 0U : omnia_pcm_prebuffer_clamp_gate_ms(ms);
 }
 
 size_t omnia_pcm_prebuffer_target_frames(const omnia_pcm_prebuffer_t *gate)
 {
     if (!gate) return 0U;
     return ms_to_frames(gate->sample_rate_hz,
-                        omnia_pcm_prebuffer_clamp_ms(gate->target_ms));
+                        omnia_pcm_prebuffer_clamp_gate_ms(gate->target_ms));
 }
 
 bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available_frames)
@@ -112,13 +120,13 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
     gate->buffering = true;
     gate->stable_frames = 0U;
     ++gate->underruns;
-    const uint32_t base = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
+    const uint32_t base = omnia_pcm_prebuffer_clamp_gate_ms(gate->base_ms);
     const uint32_t flac = gate->flac_target_ms;
     uint32_t ceil_ms = adapt_ceiling_ms(base);
     if (flac > ceil_ms) ceil_ms = flac;   /* lossless-цель — потолок восстановления */
     if (flac > gate->target_ms) {
         /* Поток Lossless FLAC >700 kbps в авто-режиме: ПЕРВЫЙ underrun
-         * сразу поднимает порог до полной цели 2400 мс — без мелкого
+         * сразу поднимает порог до полной цели 4000 мс — без мелкого
          * шага +50 мс, который на тяжёлом FLAC тянется десятками
          * опустошений. */
         gate->target_ms = flac;
@@ -134,7 +142,7 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
 void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames)
 {
     if (!gate || gate->buffering || !valid_rate(gate->sample_rate_hz)) return;
-    const uint32_t base = omnia_pcm_prebuffer_clamp_ms(gate->base_ms);
+    const uint32_t base = omnia_pcm_prebuffer_clamp_gate_ms(gate->base_ms);
     /* Потолок стабилизации: база пресета либо (для Lossless-потока) подсказка
      * flac_target_ms — глубина не опускается ниже lossless-цели. */
     const uint32_t floor_ms = (gate->flac_target_ms > base) ? gate->flac_target_ms

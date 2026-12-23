@@ -66,10 +66,353 @@ static void legacy_fixture(void)
     }
     assert(fclose(file) == 0);
 }
+/* ---- Индекс порядка radio-order-{0,1}.bin (чистый move без rewrite) ---- */
+
+#define ORDER_TEST_STATIONS 499U   /* плейлист стенда */
+
+static omnia_radio_favorites_t model;   /* эталон порядка — та же модель */
+static uint8_t blob[4][600U * 1024U];
+
+static size_t slurp(const char *path, uint8_t *out)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0U;
+    const size_t n = fread(out, 1U, sizeof(blob[0]), file);
+    assert(n < sizeof(blob[0]) && fclose(file) == 0);
+    return n;
+}
+
+static void spit(const char *path, const uint8_t *data, size_t n)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(data, 1U, n, file) == n && fclose(file) == 0);
+}
+
+static void reboot(void)
+{
+    s_loaded = false;
+    s_dirty = s_order_dirty = false;
+    memset(&s_favorites, 0xA5, sizeof(s_favorites));
+    memset(s_order, 0xA5, sizeof(s_order));
+    assert(omnia_radio_favorites_store_init() == ESP_OK);
+}
+
+static void expect_order(const omnia_radio_favorites_t *want)
+{
+    const omnia_radio_favorites_t *got = omnia_radio_favorites_store_get();
+    assert(got->count == want->count);
+    for (size_t i = 0U; i < want->count; ++i) {
+        assert(strcmp(got->items[i].url, want->items[i].url) == 0);
+        assert(strcmp(got->items[i].name, want->items[i].name) == 0);
+        assert(got->items[i].starred == want->items[i].starred);
+    }
+}
+
+static const char *url_at(size_t i)
+{
+    static char url[2][64];
+    static unsigned turn;
+    turn ^= 1U;
+    (void)snprintf(url[turn], sizeof(url[turn]), "https://radio.example/%zu/stream", i);
+    return url[turn];
+}
+
+static void move_both(const char *url, const char *before)
+{
+    assert(omnia_radio_favorites_move(&model, url, before));
+    assert(omnia_radio_favorites_store_move(url, before) == ESP_OK);
+}
+
+/* Основной слот со снимком model + пустые файлы порядка. */
+static void order_fixture(size_t stations)
+{
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
+    reboot();
+    memset(&model, 0, sizeof(model));
+    for (size_t i = 0U; i < stations; ++i) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "Station %zu", i);
+        assert(omnia_radio_favorites_upsert(&model, name, url_at(i)));
+        assert(omnia_radio_favorites_set_star(&model, url_at(i), i % 3U == 0U));
+    }
+    omnia_radio_favorites_store_lock();
+    s_favorites = model;
+    omnia_radio_favorites_store_unlock();
+    /* Как на плате: правки только взводят таймер, а запись делает «фоновая
+     * задача» — в тесте явный favorites_flush_now(). */
+    s_flush_task = (TaskHandle_t)1;
+    omnia_radio_favorites_store_mark_dirty();
+    assert(s_dirty);
+    favorites_flush_now();
+    assert(!s_dirty);
+}
+
+static const char *newest_order_path(void)
+{
+    return s_order_active_slot == 0U ? RADIO_ORDER_SLOT0 : RADIO_ORDER_SLOT1;
+}
+
+/* Портит слот порядка и чинит (или нет) его CRC. */
+static void patch_order(const char *path, size_t at, uint16_t value, bool fix_crc)
+{
+    const size_t n = slurp(path, blob[3]);
+    assert(n == RADIO_ORDER_FILE_SIZE);
+    put_le16(&blob[3][at], value);
+    if (fix_crc) {
+        uint32_t crc = crc32_update(0xFFFFFFFFU, blob[3], 20U);
+        crc = crc32_update(crc, &blob[3][RADIO_ORDER_HEADER_SIZE],
+                           n - RADIO_ORDER_HEADER_SIZE);
+        put_le32(&blob[3][20], crc ^ 0xFFFFFFFFU);
+    }
+    spit(path, blob[3], n);
+}
+
+static void test_order_move_skips_main_slot(void)
+{
+    assert(crc32_update(0xFFFFFFFFU, (const uint8_t *)"123456789", 9U) ==
+           (0xCBF43926U ^ 0xFFFFFFFFU));   /* эталонный вектор CRC-32 */
+    assert(RADIO_ORDER_FILE_SIZE == 2072U);
+
+    test_delay_calls = 0U;
+    order_fixture(ORDER_TEST_STATIONS);
+    /* Состав: основной слот ушёл кусками по 2048 Б с паузой 20 мс. */
+    const size_t main_bytes = slurp(RADIO_FAVORITES_SLOT0, blob[0]);
+    assert(main_bytes > 10U * RADIO_FAVORITES_CHUNK_BYTES);
+    assert(test_delay_calls == main_bytes / RADIO_FAVORITES_CHUNK_BYTES);
+    assert(test_delay_last == 20U && RADIO_FAVORITES_CHUNK_BYTES == 2048U);
+    /* …и сразу синхронизирован индекс: исходный порядок 0..count-1. */
+    assert(slurp(newest_order_path(), blob[1]) == RADIO_ORDER_FILE_SIZE);
+    assert(memcmp(blob[1], "OMNIAOR1", 8U) == 0);
+    assert(get_le16(&blob[1][10]) == ORDER_TEST_STATIONS);
+    for (size_t i = 0U; i < ORDER_TEST_STATIONS; ++i)
+        assert(get_le16(&blob[1][RADIO_ORDER_HEADER_SIZE + i * 2U]) == i);
+    reboot();
+    expect_order(&model);
+
+    /* LUFS-trim едет вместе со станцией (привязан к URL, не к месту). */
+    assert(omnia_radio_favorites_store_set_trim(url_at(7U), -9) == ESP_OK);
+
+    /* Серия перестановок: до сброса — ни одного байта на Flash, после —
+     * только файл порядка; основной слот не тронут, пауз нет. */
+    const unsigned slot_before = s_active_slot;
+    const uint32_t generation_before = s_generation;
+    const uint32_t order_generation = s_order_generation;
+    test_delay_calls = 0U;
+    move_both(url_at(7U), url_at(0U));             /* вверх */
+    move_both(url_at(0U), url_at(300U));           /* вниз */
+    move_both(url_at(11U), "");                    /* в конец */
+    move_both(url_at(498U), url_at(7U));           /* с конца в начало */
+    assert(s_order_dirty && !s_dirty && s_order_generation == order_generation);
+    favorites_flush_now();
+    assert(!s_order_dirty && s_order_generation == order_generation + 1U);
+    assert(s_active_slot == slot_before && s_generation == generation_before);
+    assert(test_delay_calls == 0U);
+    assert(slurp(RADIO_FAVORITES_SLOT0, blob[1]) == main_bytes);
+    assert(memcmp(blob[0], blob[1], main_bytes) == 0);
+    assert(slurp(RADIO_FAVORITES_SLOT1, blob[1]) == 0U);
+    reboot();
+    expect_order(&model);
+    assert(s_favorites.items[1].lufs_trim_half_db == -9);
+
+    /* Пустой move (станция уже на месте) и неизвестные URL — без записи. */
+    assert(omnia_radio_favorites_store_move(url_at(7U), url_at(7U)) == ESP_OK);
+    assert(omnia_radio_favorites_store_move("https://no.example", "") == ESP_ERR_NOT_FOUND);
+    assert(omnia_radio_favorites_store_move(url_at(7U), "https://no.example") ==
+           ESP_ERR_NOT_FOUND);
+    assert(!s_order_dirty && !s_dirty);
+
+    /* Случайные перестановки с перезагрузками: индекс не накапливает ошибку. */
+    unsigned seed = 1U;
+    for (unsigned step = 0U; step < 400U; ++step) {
+        seed = seed * 1103515245U + 12345U;
+        const size_t a = (seed >> 8U) % ORDER_TEST_STATIONS;
+        const size_t b = (seed >> 18U) % ORDER_TEST_STATIONS;
+        if (a == b) continue;
+        move_both(url_at(a), step % 17U == 0U ? "" : url_at(b));
+        if (step % 40U == 0U) {
+            favorites_flush_now();
+            reboot();
+            expect_order(&model);
+        }
+    }
+    omnia_radio_favorites_store_flush_if_dirty();   /* как перед esp_restart() */
+    reboot();
+    expect_order(&model);
+    assert(s_active_slot == slot_before && s_generation == generation_before);
+}
+
+static void test_order_fallbacks(void)
+{
+    static omnia_radio_favorites_t in_file, first_move;
+    order_fixture(ORDER_TEST_STATIONS);
+    in_file = model;
+    move_both(url_at(5U), url_at(1U));
+    favorites_flush_now();
+    first_move = model;
+    move_both(url_at(9U), url_at(0U));
+    favorites_flush_now();
+    const char *newest = newest_order_path();
+    const char *older = s_order_active_slot == 0U ? RADIO_ORDER_SLOT1 : RADIO_ORDER_SLOT0;
+    const size_t newest_n = slurp(newest, blob[1]);
+    reboot();
+    expect_order(&model);
+
+    /* Битый CRC у нового слота: берётся второй слот (предыдущий порядок). */
+    patch_order(newest, RADIO_ORDER_HEADER_SIZE + 4U, 77U, false);
+    reboot();
+    expect_order(&first_move);
+    /* …и следующая запись перезатирает именно битый слот. */
+    move_both(url_at(9U), url_at(0U));
+    model = s_favorites;
+    favorites_flush_now();
+    assert(strcmp(newest_order_path(), newest) == 0);
+    reboot();
+    expect_order(&model);
+
+    /* CRC битый у обоих: порядок основного файла 0..count-1. */
+    patch_order(newest, RADIO_ORDER_HEADER_SIZE + 4U, 77U, false);
+    patch_order(older, RADIO_ORDER_HEADER_SIZE + 4U, 77U, false);
+    reboot();
+    expect_order(&in_file);
+    assert(order_is_permutation(s_order_count) && s_order_count == ORDER_TEST_STATIONS);
+
+    /* Оборванная запись (хвост файла не дописан). */
+    spit(newest, blob[1], newest_n - 700U);
+    (void)remove(older);
+    reboot();
+    expect_order(&in_file);
+
+    /* Валидный CRC, но count другой; не перестановка (дубль, номер вне
+     * диапазона); индекс от другого поколения основного слота. */
+    const struct { size_t at; uint16_t value; } bad[] = {
+        { 10U, ORDER_TEST_STATIONS - 1U },
+        { RADIO_ORDER_HEADER_SIZE, 3U },
+        { RADIO_ORDER_HEADER_SIZE, ORDER_TEST_STATIONS },
+        { 16U, 0xBEEFU },
+    };
+    for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        spit(newest, blob[1], newest_n);
+        patch_order(newest, bad[i].at, bad[i].value, true);
+        reboot();
+        expect_order(&in_file);
+    }
+    /* Контроль: тот же файл без порчи применяется. */
+    spit(newest, blob[1], newest_n);
+    reboot();
+    assert(strcmp(s_favorites.items[0].url, url_at(9U)) == 0);
+}
+
+/* Правка из «httpd-задачи», пока fav_flash спит между кусками. */
+static void move_mid_write(void)
+{
+    test_delay_hook = NULL;
+    move_both(url_at(20U), url_at(2U));
+}
+
+static void reload_mid_write(void)
+{
+    test_delay_hook = NULL;
+    assert(omnia_radio_favorites_store_reload() == ESP_OK);
+}
+
+static void test_order_with_content_changes(void)
+{
+    order_fixture(ORDER_TEST_STATIONS);
+    move_both(url_at(5U), url_at(1U));
+    favorites_flush_now();
+    const size_t order0 = slurp(RADIO_ORDER_SLOT0, blob[1]);
+    const size_t order1 = slurp(RADIO_ORDER_SLOT1, blob[2]);
+
+    /* Перестановка + правка поля в одном окне: полный слот в порядке показа,
+     * индекс сброшен в 0..count-1. */
+    const uint32_t generation = s_generation;
+    move_both(url_at(6U), url_at(0U));
+    assert(omnia_radio_favorites_rename(&model, url_at(6U), "Renamed"));
+    assert(omnia_radio_favorites_rename(&s_favorites, url_at(6U), "Renamed"));
+    omnia_radio_favorites_store_mark_dirty();
+    favorites_flush_now();
+    assert(s_generation == generation + 1U && !s_dirty && !s_order_dirty);
+    for (size_t i = 0U; i < ORDER_TEST_STATIONS; ++i) assert(s_order[i] == i);
+    reboot();
+    expect_order(&model);
+
+    /* Питание пропало между основным слотом и индексом: на Flash остались
+     * файлы порядка прежнего списка с ТЕМ ЖЕ count — применять их нельзя. */
+    spit(RADIO_ORDER_SLOT0, blob[1], order0);
+    spit(RADIO_ORDER_SLOT1, blob[2], order1);
+    reboot();
+    expect_order(&model);
+
+    /* Перестановка во время фоновой записи не теряется: входит в индекс,
+     * который пишется следом за слотом. */
+    assert(omnia_radio_favorites_upsert(&model, "Extra", "https://extra.example/"));
+    assert(omnia_radio_favorites_upsert(&s_favorites, "Extra", "https://extra.example/"));
+    omnia_radio_favorites_store_mark_dirty();
+    test_delay_hook = move_mid_write;
+    favorites_flush_now();
+    assert(test_delay_hook == NULL && !s_dirty && !s_order_dirty);
+    reboot();
+    expect_order(&model);
+    assert(model.count == ORDER_TEST_STATIONS + 1U);
+
+    /* Откат RAM (битый импорт) посреди записи: s_order относится к старому
+     * файлу, поэтому следующий move обязан уйти полной записью. */
+    assert(omnia_radio_favorites_remove(&s_favorites, url_at(3U)));
+    omnia_radio_favorites_store_mark_dirty();
+    test_delay_hook = reload_mid_write;
+    favorites_flush_now();
+    expect_order(&model);
+    const uint32_t reloaded = s_generation;
+    move_both(url_at(30U), url_at(4U));
+    favorites_flush_now();
+    assert(s_generation == reloaded + 1U);
+    reboot();
+    expect_order(&model);
+
+    /* Flash не принял основной слот: прежний слот цел, правка остаётся в
+     * очереди, и следующий сброс — снова полный, а не один индекс. */
+    assert(omnia_radio_favorites_remove(&model, url_at(8U)));
+    assert(omnia_radio_favorites_remove(&s_favorites, url_at(8U)));
+    omnia_radio_favorites_store_mark_dirty();
+    const char *target = s_active_slot == 0U ? RADIO_FAVORITES_SLOT1 : RADIO_FAVORITES_SLOT0;
+    (void)remove(target);
+    assert(mkdir(target, 0700) == 0);
+    favorites_flush_now();
+    assert(s_dirty);
+    move_both(url_at(40U), url_at(4U));
+    favorites_flush_now();
+    assert(s_dirty && remove(target) == 0);
+    favorites_flush_now();
+    assert(!s_dirty && !s_order_dirty);
+    reboot();
+    expect_order(&model);
+
+    /* Полная ёмкость 1024 станции и пустой список. */
+    order_fixture(OMNIA_RADIO_FAVORITES_MAX);
+    move_both(url_at(1023U), url_at(0U));
+    move_both(url_at(0U), "");
+    favorites_flush_now();
+    reboot();
+    expect_order(&model);
+    memset(&s_favorites, 0, sizeof(s_favorites));
+    omnia_radio_favorites_store_mark_dirty();
+    favorites_flush_now();
+    reboot();
+    assert(omnia_radio_favorites_store_get()->count == 0U);
+
+    s_flush_task = NULL;
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+}
+
 int main(void)
 {
     (void)mkdir(OMNIA_RADIO_STORAGE_PATH, 0700);
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
     assert(omnia_radio_favorites_upsert(&list, "Legacy One", "https://one.example"));
     assert(omnia_radio_favorites_upsert(&list, "Legacy Two", "https://two.example"));
     legacy_fixture();
@@ -200,4 +543,10 @@ int main(void)
     assert(live->count == 1 && live->items[0].starred);
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     puts("[OK] legacy long-URL slot: streaming checksum, усечение 383 Б, reload");
+
+    test_order_move_skips_main_slot();
+    test_order_fallbacks();
+    test_order_with_content_changes();
+    puts("[OK] radio-order: move пишет только индекс 2072 Б, fallback на битый "
+         "CRC/count/поколение, состав — куски 2 КиБ + 20 мс");
 }

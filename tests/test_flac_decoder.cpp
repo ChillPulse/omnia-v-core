@@ -2,11 +2,15 @@
  * test_flac_decoder.cpp — хост-тест FLAC-плагина (Stage-2 §5.1a):
  * native 16/24 бит, Ogg-FLAC, нестандартная частота 22,05 кГц, точное
  * сравнение PCM байт-в-байт (lossless), терпимый пропуск повреждённого
- * кадра, отказ на мусорном префиксе, probe/reset по ABI.
+ * кадра, отказ на мусорном префиксе, probe/reset по ABI, сквозной путь
+ * HLS fMP4 (dfLa FullBox → префикс 42 Б → декодер) с DISCONTINUITY.
  *
  * Фикстуры: tests/fixtures/ (генератор tests/gen_audio_fixtures.py).
  */
 #include "omnia_decoder_plugins.h"
+extern "C" {
+#include "omnia_hls_seg.h"
+}
 
 #include <cstdio>
 #include <cstring>
@@ -626,6 +630,125 @@ static void test_session_reset_keeps_streaminfo(void)
           "полный reset: кадры без fLaC/STREAMINFO не декодируются");
 }
 
+/* ---- HLS fMP4 FLAC сквозняком: реальный FLAC → init/media → декодер ---- */
+
+using Bytes = std::vector<uint8_t>;
+
+static Bytes mp4_box(const char *type, const Bytes &payload)
+{
+    const uint32_t n = (uint32_t)payload.size() + 8U;
+    Bytes box = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8),
+                 (uint8_t)n};
+    box.insert(box.end(), type, type + 4);
+    box.insert(box.end(), payload.begin(), payload.end());
+    return box;
+}
+
+/* Сжатое кольцо владельца: просто накапливаем записанные байты. */
+static bool hls_ring_append(void *user, const uint8_t *data, size_t len)
+{
+    Bytes *ring = static_cast<Bytes *>(user);
+    ring->insert(ring->end(), data, data + len);
+    return true;
+}
+
+static void hls_feed(omnia_hls_mp4_session_t *session, const Bytes &segment,
+                     bool is_init, Bytes *ring)
+{
+    static omnia_hls_seg_ctx_t ctx;
+    omnia_hls_seg_begin(&ctx, true, is_init);
+    for (size_t off = 0; off < segment.size(); off += 1460U) {
+        const size_t left = segment.size() - off;
+        CHECK(omnia_hls_seg_feed(&ctx, segment.data() + off,
+                                 left < 1460U ? left : 1460U, session,
+                                 hls_ring_append, ring),
+              "HLS: чанк сегмента принят");
+    }
+    if (is_init) omnia_hls_mp4_parse_init(session, ctx.pre, ctx.pre_len);
+}
+
+static void test_hls_fmp4_dfla_end_to_end(void)
+{
+    const Bytes flac = read_file("tests/fixtures/tone_44k1_16.flac");
+    const Bytes want = read_file("tests/fixtures/tone_44k1_16.flac.pcm.bin");
+    /* Метаблоки фикстуры (STREAMINFO + VORBIS_COMMENT) — до первого кадра. */
+    size_t frames_at = 4U;
+    for (bool last = false; !last && frames_at + 4U <= flac.size();) {
+        last = (flac[frames_at] & 0x80U) != 0U;
+        frames_at += 4U + (((size_t)flac[frames_at + 1U] << 16) |
+                           ((size_t)flac[frames_at + 2U] << 8) |
+                           (size_t)flac[frames_at + 3U]);
+    }
+    CHECK(frames_at > 42U && frames_at < flac.size(), "HLS: кадры найдены");
+
+    /* init как у SomaFM: dfLa — FullBox (version/flags) + метаблоки. */
+    Bytes dfla(4U, 0U);
+    dfla.insert(dfla.end(), flac.begin() + 4, flac.begin() + (long)frames_at);
+    const Bytes dfla_box = mp4_box("dfLa", dfla);
+    Bytes entry(28U, 0U);                    /* поля AudioSampleEntry */
+    entry[7] = 1U; entry[17] = 2U; entry[19] = 16U;
+    entry[24] = 0xACU; entry[25] = 0x44U;    /* 44100, Q16.16 */
+    entry.insert(entry.end(), dfla_box.begin(), dfla_box.end());
+    const Bytes entry_box = mp4_box("fLaC", entry);
+    Bytes stsd(8U, 0U);
+    stsd[7] = 1U;                            /* entry_count = 1 */
+    stsd.insert(stsd.end(), entry_box.begin(), entry_box.end());
+    const Bytes moov = mp4_box("moov", mp4_box("trak", mp4_box("mdia",
+        mp4_box("minf", mp4_box("stbl", mp4_box("stsd", stsd))))));
+    Bytes init = mp4_box("ftyp", Bytes(12U, 'i'));
+    init.insert(init.end(), moov.begin(), moov.end());
+
+    /* Два медиасегмента: moof + mdat с половинами потока кадров. */
+    const size_t cut = frames_at + (flac.size() - frames_at) / 2U;
+    Bytes media[2];
+    for (int i = 0; i < 2; ++i) {
+        const Bytes half(flac.begin() + (long)(i ? cut : frames_at),
+                         i ? flac.end() : flac.begin() + (long)cut);
+        media[i] = mp4_box("moof", mp4_box("traf", Bytes(16U, 0U)));
+        const Bytes mdat = mp4_box("mdat", half);
+        media[i].insert(media[i].end(), mdat.begin(), mdat.end());
+    }
+
+    /* Эфир: init, 2 сегмента, DISCONTINUITY (init заново), 2 сегмента. */
+    static omnia_hls_mp4_session_t session;
+    omnia_hls_mp4_session_init(&session);
+    Bytes ring;
+    size_t prefix_at[2] = {0U, 0U};
+    for (int part = 0; part < 2; ++part) {
+        prefix_at[part] = ring.size();
+        hls_feed(&session, init, true, &ring);
+        CHECK(ring.size() == prefix_at[part], "HLS: init в кольцо не пишется");
+        hls_feed(&session, media[0], false, &ring);
+        hls_feed(&session, media[1], false, &ring);
+    }
+    static const uint8_t magic[8] = {'f', 'L', 'a', 'C', 0x80, 0, 0, 0x22};
+    const size_t frames_n = flac.size() - frames_at;
+    CHECK(ring.size() == 2U * (42U + frames_n), "HLS: по префиксу на разрыв");
+    for (size_t at : prefix_at) {
+        if (ring.size() < at + 44U) continue;
+        CHECK(memcmp(&ring[at], magic, sizeof(magic)) == 0, "HLS: fLaC + 80 00 00 22");
+        CHECK(memcmp(&ring[at + 8U], &flac[8], 34U) == 0, "HLS: STREAMINFO дословно");
+        CHECK(ring[at + 42U] == 0xFFU && ring[at + 43U] == 0xF8U,
+              "HLS: сразу за префиксом — первый кадр mdat");
+    }
+
+    /* Кольцо → боевой декодер: PCM обеих частей совпал с эталоном. */
+    const DecodeRun run = run_stream(omnia_flac_ops(), ring);
+    CHECK(!run.saw_error, "HLS: FLAC-поток не повреждён");
+    CHECK(run.format.sample_rate_hz == 44100U && run.format.valid_bits == 16U &&
+              run.format.channels == 2U, "HLS: формат из dfLa");
+    CHECK(run.pcm.size() * sizeof(int32_t) == 2U * want.size(),
+          "HLS: PCM обеих частей целиком");
+    if (run.pcm.size() * sizeof(int32_t) == 2U * want.size()) {
+        const uint8_t *pcm = reinterpret_cast<const uint8_t *>(run.pcm.data());
+        CHECK(memcmp(pcm, want.data(), want.size()) == 0, "HLS: PCM до разрыва");
+        CHECK(memcmp(pcm + want.size(), want.data(), want.size()) == 0,
+              "HLS: PCM после DISCONTINUITY");
+    }
+    printf("  HLS fMP4 (dfLa FullBox, DISCONTINUITY): %zu фреймов\n",
+           run.pcm.size() / 2);
+}
+
 int main(void)
 {
     test_probe_and_reset();
@@ -641,6 +764,7 @@ int main(void)
     test_junk_prefix_rejected();
     test_corrupt_middle_tolerated();
     test_session_reset_keeps_streaminfo();
+    test_hls_fmp4_dfla_end_to_end();
     if (failures) {
         fprintf(stderr, "test_flac_decoder: %d провалов\n", failures);
         return 1;

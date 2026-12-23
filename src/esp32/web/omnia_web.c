@@ -530,6 +530,19 @@ static const char *wifi_state_name(omnia_wifi_state_t st)
     }
 }
 
+static const char *radio_state_name(omnia_radio_state_t state)
+{
+    switch (state) {
+    case OMNIA_RADIO_CONNECTING: return "connecting";
+    case OMNIA_RADIO_BUFFERING: return "buffering";
+    case OMNIA_RADIO_PLAYING: return "playing";
+    case OMNIA_RADIO_PAUSED: return "paused";
+    case OMNIA_RADIO_ERROR: return "error";
+    case OMNIA_RADIO_STOPPED:
+    default: return "stopped";
+    }
+}
+
 /* Общий сборщик JSON состояния: его используют и GET /api/state, и WebSocket. */
 esp_err_t omnia_web_build_state(char *out, size_t cap)
 {
@@ -580,7 +593,9 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
                 sizeof(radio_requested_json));
 
     /* Этап 2.1: битность/битрейт активного эфира для «Сейчас играет»
-     * и бейджа в полном статусе (малый срез light их не несёт). Буфер вынесен
+     * и бейджа в полном статусе (малый срез light их не несёт), а также
+     * состояние эфира: суффикс под названием станции меняется с каждым
+     * WS-кадром, не дожидаясь опроса /api/radio. Буфер вынесен
      * в статик PSRAM (omnia_web_build_state вызывается только из задачи httpd
      * — напрямую в h_state и через httpd_queue_work в WS), чтобы не класть
      * ~2.5 КБ omnia_radio_status_t на 8-КБ стек httpd. */
@@ -602,7 +617,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
-            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u},"
+            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u,\"state\":\"%s\"},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
@@ -637,6 +652,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             radio_station_id, radio_requested_json,
             (unsigned)radio_status.bits_per_sample,
             (unsigned)radio_status.bitrate_kbps,
+            radio_state_name(radio_status.state),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
             (unsigned)wifi.last_disconnect_reason, reason_json);
@@ -1311,19 +1327,6 @@ static esp_err_t h_wifi_set(httpd_req_t *req)
     return send_json(req, 200, "{\"ok\":true}");
 }
 
-static const char *radio_state_name(omnia_radio_state_t state)
-{
-    switch (state) {
-    case OMNIA_RADIO_CONNECTING: return "connecting";
-    case OMNIA_RADIO_BUFFERING: return "buffering";
-    case OMNIA_RADIO_PLAYING: return "playing";
-    case OMNIA_RADIO_PAUSED: return "paused";
-    case OMNIA_RADIO_ERROR: return "error";
-    case OMNIA_RADIO_STOPPED:
-    default: return "stopped";
-    }
-}
-
 static esp_err_t h_radio_get(httpd_req_t *req)
 {
     radio_get_workspace_t *w = &s_radio_get_workspace;
@@ -1536,6 +1539,16 @@ static esp_err_t h_radio_favorites_get(httpd_req_t *req)
     return radio_favorites_send_json(req, favorites);
 }
 
+static esp_err_t radio_favorites_send_count(httpd_req_t *req, size_t count)
+{
+    char response[72];
+    const int len = snprintf(response, sizeof(response),
+                             "{\"ok\":true,\"count\":%u}", (unsigned)count);
+    return len > 0 && (size_t)len < sizeof(response)
+        ? send_json(req, 200, response)
+        : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
+}
+
 static esp_err_t h_radio_favorites_post(httpd_req_t *req)
 {
     if (!check_csrf(req)) return send_err(req, OMNIA_WEB_ERR_SYNTAX);
@@ -1585,12 +1598,13 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
         }
     } else if (strcmp(request.action, "move") == 0) {
-        /* Drag-and-drop: компактный сдвиг элементов внутри единственной
-         * копии (memmove в модели), новый порядок уходит одной записью. */
-        if (!omnia_radio_favorites_move(favorites, request.url, request.before)) {
-            omnia_radio_favorites_store_unlock();
+        /* Drag-and-drop: сдвиг внутри единственной RAM-копии, а на Flash —
+         * только индекс порядка (~2 КиБ), без перезаписи плейлиста. Дебаунс
+         * 5000 мс store взводит сам, mark_dirty() здесь не нужен. */
+        omnia_radio_favorites_store_unlock();
+        if (omnia_radio_favorites_store_move(request.url, request.before) != ESP_OK)
             return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
-        }
+        return radio_favorites_send_count(req, current->count);
     } else if (strcmp(request.action, "lufs") == 0) {
         /* LUFS-trim: пишется компактным sidecar-файлом (≤9 КиБ), полный
          * перезапись плейлиста не нужен — и эфир не подвисает. */
@@ -1604,14 +1618,7 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
         }
         omnia_radio_lufs_refresh(); /* новый trim — сразу на тракт */
-        char response[72];
-        const omnia_radio_favorites_t *saved = omnia_radio_favorites_store_get();
-        const int response_len = snprintf(response, sizeof(response),
-                                          "{\"ok\":true,\"count\":%u}",
-                                          saved ? (unsigned)saved->count : 0U);
-        return response_len > 0 && (size_t)response_len < sizeof(response)
-            ? send_json(req, 200, response)
-            : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
+        return radio_favorites_send_count(req, current->count);
     } else if (strcmp(request.action, "clear") == 0) {
         memset(favorites, 0, sizeof(*favorites));
     } else if (strcmp(request.action, "replace") != 0) {
@@ -1623,16 +1630,10 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
     omnia_radio_favorites_store_unlock();
 
     /* Дебаунс 5000 мс (пакет «стабилизация живого эфира»): серия
-     * перестановок ↑/↓ и звёздочек — одна фоновая запись слота из задачи
-     * fav_flash; браузер получает ответ мгновенно. */
+     * звёздочек/правок — одна фоновая запись слота из задачи fav_flash;
+     * браузер получает ответ мгновенно. */
     omnia_radio_favorites_store_mark_dirty();
-    char response[72];
-    const int response_len = snprintf(response, sizeof(response),
-                                      "{\"ok\":true,\"count\":%u}",
-                                      (unsigned)current->count);
-    return response_len > 0 && (size_t)response_len < sizeof(response)
-        ? send_json(req, 200, response)
-        : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
+    return radio_favorites_send_count(req, current->count);
 }
 
 static esp_err_t h_radio_favorites_import(httpd_req_t *req)
