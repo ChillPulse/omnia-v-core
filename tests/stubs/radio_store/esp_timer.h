@@ -22,6 +22,11 @@ typedef struct {
     const char *name;
 } esp_timer_create_args_t;
 
+static inline int64_t esp_timer_get_time(void)
+{
+    return 0;
+}
+
 static inline esp_err_t esp_timer_create(const esp_timer_create_args_t *args,
                                          esp_timer_handle_t *out_handle)
 {

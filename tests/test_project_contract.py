@@ -2707,7 +2707,11 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_LOW_MS', pb_h)
         self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS', pb_h)
         self.assertIn('800U', pb_h)
-        self.assertIn('2400U', pb_h)
+        self.assertRegex(pb_h, r'OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS\s+4000U')
+        # Авто-цель выше ручного потолка: гейт зажимает своим пределом.
+        self.assertRegex(pb_h, r'OMNIA_PCM_PREBUFFER_GATE_MAX_MS\s+'
+                               r'OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS')
+        self.assertIn('omnia_pcm_prebuffer_clamp_gate_ms(ms);', audio)
         self.assertIn('radio_auto_prebuffer_sync();', radio)
         self.assertIn('static void radio_auto_prebuffer_sync(void)', radio)
         self.assertIn('void omnia_audio_set_prebuffer_auto_ms(uint32_t ms)',
@@ -2800,7 +2804,7 @@ class ProjectContract(unittest.TestCase):
         settings = ui[ui.index('id="screen-settings"'):
                       ui.index('id="screen-service"')]
 
-        # --- 1) Дальние Hi-Res FLAC: кап 16 с + открытие сразу на 2400 мс. ---
+        # --- 1) Дальние Hi-Res FLAC: кап 16 с + открытие сразу на 4000 мс. ---
         self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', wd)
         self.assertRegex(pb_h,
                          r'#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS\s+1400U')
@@ -3090,7 +3094,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('основной буфер готового аудио', buf)
         self.assertIn('800 мс для лёгких станций', buf)
         self.assertIn('1500 мс для 256–320 кбит/с', buf)
-        self.assertIn('1400 → 2400 мс для Lossless FLAC', buf)
+        self.assertIn('4000 мс для Lossless FLAC', buf)
+        self.assertNotIn('2400 мс', ui)
         self.assertIn('~150 мс', buf)
         self.assertIn('локальных накопителей', buf)
         self.assertIn('мгновенной перемотки', buf)
@@ -3105,7 +3110,7 @@ class ProjectContract(unittest.TestCase):
     def test_live_efir_stabilization_batch(self):
         """Пакет «стабилизация живого эфира» (7 пунктов приёмки):
         дебаунс Flash-записи плейлиста 5000 мс, guard null.items,
-        жёсткий приоритет I2S/FLAC-старт 2400 мс, омнивородный HLS
+        жёсткий приоритет I2S/FLAC-старт 4000 мс, омнивородный HLS
         (fMP4 FLAC / 5.1 / MPEG-TS), логотип в квадрате обложки,
         видимые подписи генераторов без имён чипов, возврат внутренней
         SRAM (EXT_RAM для буферов HLS)."""
@@ -3154,14 +3159,14 @@ class ProjectContract(unittest.TestCase):
 
         # --- 3) Жёсткий приоритет I2S: фидер Core 1 = configMAX_PRIORITIES - 2,
         # декодер ≤ tskIDLE_PRIORITY + 4, частичные чтения кольца без нулей,
-        # FLAC-старт сразу на полной цели 2400 мс. ---
+        # FLAC-старт сразу на полной цели 4000 мс. ---
         self.assertIn('configMAX_PRIORITIES - 2, NULL, 1)', audio)
         self.assertIn('tskIDLE_PRIORITY + 4', radio)
         self.assertIn('feed_frames = got;', audio)
         self.assertIn('const size_t to_read = (avail_frames < max_frames) ? '
                       'avail_frames', audio)
         self.assertIn('want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      '
-                      '/* 2400 мс — сразу цель */', radio)
+                      '/* 4000 мс — сразу цель */', radio)
 
         # --- 4) Омнивородный HLS: fMP4 FLAC STREAMINFO →42-байтовый
         # префикс; channelConfiguration в ADTS; MPEG-TS демуксер;
@@ -3214,6 +3219,63 @@ class ProjectContract(unittest.TestCase):
                       'OMNIA_RADIO_URL_CAP];', radio)
         self.assertIn('EXT_RAM_BSS_ATTR static bool s_hls_logged_init;', radio)
         self.assertIn('EXT_RAM_BSS_ATTR static uint32_t s_hls_gen;', radio)
+
+    def test_bench_followup_order_index_status_and_logos(self):
+        """Стенд, второй проход: move пишет только индекс порядка, HLS FLAC
+        логирует префикс, статус эфира едет в каждом кадре состояния,
+        логотипы ищутся по вариантам адреса и точному имени."""
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+        check_map = (ROOT / 'scripts/check_esp32_map.py').read_text()
+
+        # --- 1) Индекс порядка: свои слоты, буферы только в Octal PSRAM. ---
+        self.assertIn('"/radio-order-0.bin"', store)
+        self.assertIn('"/radio-order-1.bin"', store)
+        for decl in ('uint16_t s_order[OMNIA_RADIO_FAVORITES_MAX];',
+                     'uint8_t s_order_file[RADIO_ORDER_FILE_SIZE];',
+                     'uint8_t s_chunk[RADIO_FAVORITES_CHUNK_BYTES];',
+                     'omnia_radio_favorite_t s_order_swap;'):
+            self.assertIn('EXT_RAM_BSS_ATTR static ' + decl, store)
+        for symbol in ('"s_order"', '"s_order_file"', '"s_chunk"'):
+            self.assertIn(symbol, check_map)
+        # Веб отдаёт move в store и НЕ помечает весь список грязным.
+        handler = web[web.index('static esp_err_t h_radio_favorites_post('):
+                      web.index('static esp_err_t h_radio_favorites_import')]
+        move = handler[handler.index('strcmp(request.action, "move")'):
+                       handler.index('strcmp(request.action, "lufs")')]
+        self.assertIn('omnia_radio_favorites_store_move(', move)
+        self.assertNotIn('mark_dirty();', move)
+        # Состав: куски 2 КиБ, пауза 20 мс.
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+2048U')
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+20U')
+        self.assertIn('vTaskDelay(pdMS_TO_TICKS(RADIO_FAVORITES_CHUNK_PAUSE_MS))',
+                      store)
+
+        # --- 3) HLS FLAC: один лог префикса; CONNECTING → BUFFERING есть и
+        # на HLS-пути записи (раньше только в feed_audio_data). ---
+        init = radio[radio.index('static void hls_parse_init('):
+                     radio.index('static bool hls_seg_sink_write(')]
+        self.assertIn('hls_log_flac_prefix();', init)
+        sink = radio[radio.index('static bool hls_seg_sink_write('):
+                     radio.index('static bool hls_seg_sink(')]
+        self.assertIn('set_state(OMNIA_RADIO_BUFFERING, "");', sink)
+
+        # --- 4) Состояние эфира — в JSON состояния (WebSocket и /api/state). ---
+        build = web[web.index('esp_err_t omnia_web_build_state('):
+                    web.index('static esp_err_t h_index(')]
+        self.assertIn('\\"bitrate_kbps\\":%u,\\"state\\":\\"%s\\"},"', build)
+        self.assertIn('radio_state_name(radio_status.state)', build)
+        apply = ui[ui.index('function applyState(s){'):ui.index('function wsConnect(){')]
+        self.assertIn('radioApplyFrame(s);', apply)
+        onopen = ui[ui.index('sock.onopen = () => {'):ui.index('sock.onmessage')]
+        self.assertIn('void radioRefresh();', onopen)
+        # Логотипы — только браузер; адреса локальной сети не подставляются.
+        self.assertIn('"/json/stations/byname/"', ui)
+        self.assertIn('function stationUrlVariants(', ui)
+        self.assertIn('function stationIconUsable(', ui)
+        self.assertNotIn('radio-browser', web + radio)
 
 if __name__ == '__main__':
     unittest.main()

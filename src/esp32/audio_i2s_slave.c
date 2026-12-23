@@ -284,13 +284,14 @@ void omnia_audio_set_prebuffer_ms(uint32_t ms)
 void omnia_audio_set_prebuffer_auto_ms(uint32_t ms)
 {
     if (!g_prebuffer_auto) return; /* выбран ручной пресет — авто молчит */
-    const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(ms);
+    /* Потолок гейта, а не ручного пресета: авто-FLAC глубже MAX_MS. */
+    const uint32_t clamped = omnia_pcm_prebuffer_clamp_gate_ms(ms);
     if (clamped == g_prebuffer_base_ms) return; /* уже применено */
     prebuffer_apply_ms(clamped);
 }
 
 /* Подсказка Lossless FLAC >700 kbps (авто-режим): первый underrun сразу
- * поднимает target_ms до полной цели 2400 мс вместо шага +50 мс. Кэш
+ * поднимает target_ms до полной цели 4000 мс вместо шага +50 мс. Кэш
  * g_prebuffer_flac_ms отсекает захват семафора на каждом кадре. */
 void omnia_audio_set_prebuffer_flac_ms(uint32_t ms)
 {

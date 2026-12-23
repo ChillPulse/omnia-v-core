@@ -1075,8 +1075,8 @@
       и простоя соединения; основной буфер готового аудио хранит
       многосекундный запас и сам подстраивает глубину старта под характер
       потока (800 мс для лёгких станций, 1500 мс для 256–320 кбит/с и
-      1400 → 2400 мс для Lossless FLAC с мягким расширением при провалах
-      сети); изолированный выходной контур (~150 мс) защищает поток от
+      4000 мс для Lossless FLAC: этого запаса хватает на переподключение к
+      серверу без паузы); изолированный выходной контур (~150 мс) защищает поток от
       любых фоновых задач. Для локальных накопителей порог автоматически
       сокращается ради мгновенной перемотки, а для входов реального
       времени остаётся минимальным, чтобы не добавлять задержку.</div>
@@ -1088,7 +1088,7 @@
       <option value="2500">Усиленный (2.5 с для FLAC и дальних серверов)</option>
     </select>
     <div class="note">«Авто» подбирает глубину по потоку: 800 мс при ≤192 kbps,
-      1500 мс при 256–320 kbps, 2400 мс для Lossless FLAC &gt;700 kbps.
+      1500 мс при 256–320 kbps, 4000 мс для Lossless FLAC &gt;700 kbps.
       Ручные пресеты 600/1500/2500 мс фиксируют глубину. Сохраняется в NVS,
       кольцо PSRAM вмещает ~7 с.</div>
   </section>
@@ -1727,16 +1727,40 @@ function mediaSessionUpdate(){
 
 /* ---------- §Часть4: логотип станции в «Сейчас играет» ----------
  * 100% браузерная сторона: url → favicon живёт в localStorage
- * `omnia.stationLogos` (кэш capped, отрицательные ответы тоже кэшируются),
- * недостающие станции догоняются ОДИН раз через radio-browser byurl с
- * ротацией зеркал. На ESP32/в бинарь станции ничего не добавляется. */
+ * `omnia.stationLogos` (кэш capped), недостающие станции догоняются через
+ * radio-browser: byurl по вариантам адреса, затем точное имя (byname).
+ * «Не нашли» помним только до перезагрузки страницы, в localStorage оно не
+ * пишется: иначе один сбой сети навсегда оставлял бы станцию без обложки.
+ * На ESP32/в бинарь станции ничего не добавляется. */
 const STATION_LOGOS_KEY = "omnia.stationLogos";
 const STATION_LOGOS_CAP = 300;
+/* Каталог наполняют пользователи, и favicon там бывает любым, вплоть до
+ * http://127.0.0.1:… Адреса локальной сети в <img> не подставляем: страница
+ * дёргала бы ими чужие устройства и саму OMNIA. */
+function stationIconUsable(icon){
+  let u;
+  try { u = new URL(String(icon || "")); } catch(e){ return false; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || host.startsWith("[") || /\.(local|lan|home|internal)$/.test(host))
+    return false;                          /* localhost, IPv6-литералы, mDNS */
+  return !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01]))\.[\d.]+$/.test(host);
+}
+/* Только пригодные иконки: заодно выпадают пустые записи прежних версий,
+ * которые не давали повторить поиск для давно сохранённых станций. */
+function stationLogosFound(cache){
+  const out = {};
+  for (const url of Object.keys(cache)){
+    if (stationIconUsable(cache[url])) out[url] = cache[url];
+  }
+  return out;
+}
 let stationLogoCache = (() => {
   try {
     const raw = localStorage.getItem(STATION_LOGOS_KEY);
     const val = raw ? JSON.parse(raw) : {};
-    return (val && typeof val === "object" && !Array.isArray(val)) ? val : {};
+    return (val && typeof val === "object" && !Array.isArray(val))
+      ? stationLogosFound(val) : {};
   } catch(e){ return {}; }
 })();
 function stationLogoHas(url){
@@ -1744,7 +1768,7 @@ function stationLogoHas(url){
 }
 function stationLogoSet(url, icon){
   if (!url) return;
-  const val = String(icon || "");
+  const val = stationIconUsable(icon) ? String(icon) : "";
   if (stationLogoHas(url) && stationLogoCache[url] === val) return;
   delete stationLogoCache[url];           /* свежая запись — в конец порядка */
   stationLogoCache[url] = val;
@@ -1754,20 +1778,79 @@ function stationLogoSet(url, icon){
       delete stationLogoCache[keys[i]];
     }
   }
-  try { localStorage.setItem(STATION_LOGOS_KEY, JSON.stringify(stationLogoCache)); }
+  try {
+    localStorage.setItem(STATION_LOGOS_KEY,
+                         JSON.stringify(stationLogosFound(stationLogoCache)));
+  }
   catch(e){ /* приватный режим / переполнение — кэш остаётся в памяти */ }
 }
 let pLogoUrl = "";      /* url, для которого настроен логотип */
-let pLogoPending = "";  /* url, по которому уже идёт byurl-запрос */
+let pLogoPending = "";  /* url, по которому уже идёт поиск логотипа */
+/* byurl сравнивает адрес буквально, поэтому пробуем все написания: как
+ * сохранено, со слэшем на конце и без, http и https. */
+function stationUrlVariants(url){
+  const raw = String(url || "").trim();
+  const out = [raw];
+  let u;
+  try { u = new URL(raw); } catch(e){ return out; }
+  const path = u.pathname.replace(/\/+$/, "");
+  const slashes = u.pathname.endsWith("/") ? ["/", ""] : ["", "/"];
+  const schemes = u.protocol === "https:" ? ["https://", "http://"]
+                                          : ["http://", "https://"];
+  for (const scheme of schemes){
+    for (const slash of slashes){
+      const v = scheme + u.host + path + slash + u.search;
+      if (!out.includes(v)) out.push(v);
+    }
+  }
+  return out;
+}
+function stationNameKey(name){
+  return String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+/* Имена для поиска: из плейлиста и из эфира. Наши заглушки — не имена. */
+function stationNamesFor(url){
+  const data = radioData || {};
+  const own = radioFavorites.find(item => item.url === url);
+  const names = [own ? own.name : "",
+                 (data.requested_url || data.url) === url ? data.station : ""];
+  const seen = ["", "интернет-радио", "internet radio", "моя станция", "my radio"];
+  return names.map(radioHumanName).filter(name => {
+    const key = stationNameKey(name);
+    if (seen.includes(key)) return false;
+    seen.push(key);
+    return true;
+  });
+}
+async function stationLogoLookup(url){
+  const pick = list => {
+    const hit = (Array.isArray(list) ? list : [])
+      .find(station => stationIconUsable(station.favicon));
+    return hit ? hit.favicon : "";
+  };
+  for (const variant of stationUrlVariants(url)){
+    const icon = pick(await radioFetchJson(
+      "/json/stations/byurl?url=" + encodeURIComponent(variant)));
+    if (icon) return icon;
+  }
+  /* Каталог отдаёт в плейлист url_resolved, а byurl ищет только по url —
+   * такие станции находятся лишь по имени. byname ищет подстроку, поэтому
+   * оставляем точные совпадения; первой идёт самая слушаемая. */
+  for (const name of stationNamesFor(url)){
+    const list = await radioFetchJson("/json/stations/byname/" +
+      encodeURIComponent(name) + "?limit=100&order=clickcount&reverse=true");
+    const icon = pick((Array.isArray(list) ? list : [])
+      .filter(station => stationNameKey(station.name) === stationNameKey(name)));
+    if (icon) return icon;
+  }
+  return "";
+}
 function stationLogoFetch(url){
   if (pLogoPending === url || typeof fetch !== "function") return;
   pLogoPending = url;
-  radioFetchJson("/json/stations/byurl?url=" + encodeURIComponent(url))
-    .then(list => {
-      const hit = Array.isArray(list) && list.length ? list[0] : null;
-      stationLogoSet(url, hit && hit.favicon ? hit.favicon : "");
-    })
-    .catch(() => stationLogoSet(url, ""))
+  stationLogoLookup(url)
+    .then(icon => stationLogoSet(url, icon))
+    .catch(() => stationLogoSet(url, ""))   /* нет интернета — до перезагрузки */
     .then(() => {
       if (pLogoPending === url) pLogoPending = "";
       stationLogoApply(true);
@@ -1793,14 +1876,14 @@ function stationLogoApply(force){
   if (!force && url === pLogoUrl) return;
   pLogoUrl = url;
   if (!stationLogoHas(url)){
-    /* Нет записи — чистая карточка + ОДИН byurl-запрос (кэш и пустой). */
+    /* Нет записи — чистая карточка + ОДИН поиск за загрузку страницы. */
     showCard();
     stationLogoFetch(url);
     return;
   }
   const icon = stationLogoCache[url];
   if (!icon){
-    showCard();                /* в кэше: favicon отсутствует */
+    showCard();                /* уже искали: favicon отсутствует */
     return;
   }
   /* Иконка есть: карточка, пока картинка не загрузится; ошибка → карточка. */
@@ -2143,6 +2226,21 @@ async function radioRefresh(){
     }
     render();
   } catch(e){ /* отдельный запрос статуса не влияет на управление DSP */ }
+}
+/* Состояние эфира приходит в КАЖДОМ кадре состояния (WebSocket и /api/state):
+ * суффикс «· в эфире / буферизация… / подключение… / остановлено» обновляется
+ * сразу, а не со следующим удачным опросом /api/radio. Кадр относится к
+ * станции на устройстве: пока её station_id не совпал с показанной (Play
+ * только что нажат, команда ещё в пути), чужой статус не подставляем. */
+function radioApplyFrame(frame){
+  const live = frame && frame.radio;
+  if (!live || !live.state || !radioData) return;   /* light-срез, нет связи с DSP */
+  const url = radioData.requested_url || radioData.url || "";
+  const shown = radioData.station_id || (url ? stationIdFor(url) : "");
+  if ((live.station_id || "") !== shown || live.state === radioData.state) return;
+  radioData = Object.assign({}, radioData, {state: live.state,
+    error: live.state === "error" ? radioData.error : ""});
+  void radioRefresh();   /* смена состояния: дотянуть трек, формат, текст ошибки */
 }
 /* Последний УДАЧНО загруженный объект плейлиста: transient-сбой сети
  * (null/пустой ответ) НЕ перезаписывает его — список не «исчезает» и не
@@ -3517,8 +3615,7 @@ async function tick(){
    * из локального значения. Лёгкий срез даёт телефону и ESP32 передышку. */
   const path = volDragging ? "/api/state?light=1" : "/api/state";
   try {
-    state = await api(path);
-    render();
+    applyState(await api(path));
   } catch(e){
     if (scanQuiet()) return;    // сканирование Wi-Fi временно глушит ответы радио
     $("link").textContent = "нет сети";
@@ -3529,6 +3626,7 @@ async function tick(){
 function applyState(s){
   if (!s || typeof s !== "object") return;
   state = s;
+  radioApplyFrame(s);
   render();
 }
 
@@ -3545,8 +3643,10 @@ function wsConnect(){
     wsConnected = true;
     render();
     /* Реконнект WS = связь вернулась: автоматически повторяем загрузку
-     * плейлиста, если предыдущий запрос упал (см. radioFavoritesRefresh). */
+     * плейлиста, если предыдущий запрос упал (см. radioFavoritesRefresh), и
+     * сразу перечитываем статус эфира: за время обрыва он мог устареть. */
     void radioFavoritesRefresh();
+    void radioRefresh();
   };
   sock.onmessage = ev => {
     if (scanQuiet()) return;    /* во время скана радио занято — не трогаем DOM */

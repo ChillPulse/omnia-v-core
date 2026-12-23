@@ -74,6 +74,57 @@ void omnia_hls_mp4_session_init(omnia_hls_mp4_session_t *session)
     session->adts_ch = 2U;        /* stereo */
 }
 
+/* Разбор 34-байтового STREAMINFO (RFC 9639 §8.2) с проверкой полей: блоки
+ * ≥ 16 и min ≤ max, частота > 0, 4..32 бит. false — это не STREAMINFO. */
+static bool hls_streaminfo_parse(const uint8_t *si, uint32_t *rate_hz,
+                                 uint8_t *bits, uint8_t *channels)
+{
+    const uint32_t block_min = ((uint32_t)si[0] << 8) | si[1];
+    const uint32_t block_max = ((uint32_t)si[2] << 8) | si[3];
+    const uint32_t hz = ((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) |
+                        ((uint32_t)si[12] >> 4);
+    const uint8_t bps =
+        (uint8_t)((((si[12] & 0x01U) << 4) | (si[13] >> 4)) + 1U);
+    if (block_min < 16U || block_max < block_min || hz == 0U || bps < 4U) {
+        return false;
+    }
+    if (rate_hz) *rate_hz = hz;
+    if (bits) *bits = bps;
+    if (channels) *channels = (uint8_t)(((si[12] >> 1) & 0x07U) + 1U);
+    return true;
+}
+
+/* STREAMINFO внутри полезной нагрузки dfLa (без 8 байт size+type).
+ * По спецификации «FLAC in ISOBMFF» dfLa — FullBox:
+ *   version(1) + flags(3) + { заголовок метаблока(4) + тело } × N,
+ * первым всегда идёт STREAMINFO: 0x80 (последний блок) либо 0x00 (дальше
+ * есть VORBIS_COMMENT и т.п.) + 24-битная длина 0x000022. То есть сами
+ * 34 байта начинаются с +8, а не с +1 (дефект SomaFM Groove Salad: сдвиг на
+ * version давал мусорный STREAMINFO, и декодер вставал на первом кадре).
+ * Нестандартные упаковки (без version/flags, version(1) + STREAMINFO,
+ * «голые» 34 байта) остаются запасными вариантами — каждый кандидат обязан
+ * пройти проверку полей, иначе dfLa считается неразобранным. */
+static const uint8_t *hls_dfla_streaminfo(const uint8_t *d, size_t n)
+{
+    /* С заголовком метаблока: FullBox (+4) и упаковка без version/flags (0). */
+    static const uint8_t block_at[] = { 4U, 0U };
+    for (size_t i = 0U; i < sizeof(block_at); ++i) {
+        if (n < block_at[i] + 4U + OMNIA_HLS_STREAMINFO_BYTES) continue;
+        const uint8_t *b = d + block_at[i];
+        if ((b[0] & 0x7FU) == 0U && b[1] == 0U && b[2] == 0U &&
+            b[3] == OMNIA_HLS_STREAMINFO_BYTES &&
+            hls_streaminfo_parse(b + 4U, NULL, NULL, NULL)) return b + 4U;
+    }
+    /* Без заголовка метаблока: version(1) + STREAMINFO и «голые» 34 байта. */
+    static const uint8_t bare_at[] = { 1U, 0U };
+    for (size_t i = 0U; i < sizeof(bare_at); ++i) {
+        if (n >= bare_at[i] + OMNIA_HLS_STREAMINFO_BYTES &&
+            hls_streaminfo_parse(d + bare_at[i], NULL, NULL, NULL))
+            return d + bare_at[i];
+    }
+    return NULL;
+}
+
 /* Рекурсивный обход mp4-боксов (глубина ≤8: moov→trak→mdia→minf→stbl). */
 static void hls_mp4_walk(const uint8_t *p, size_t start, size_t end,
                          int depth, omnia_hls_mp4_session_t *session)
@@ -163,10 +214,8 @@ static void hls_mp4_walk(const uint8_t *p, size_t start, size_t end,
                     }
                 } else if (memcmp(fmt, "fLaC", 4) == 0) {
                     session->codec = OMNIA_HLS_MP4_FLAC;
-                    /* moov→trak→mdia→minf→stbl→stsd→fLaC→dfLa:
-                     * FLACDecoderConfigurationRecord = version(8) + STREAMINFO
-                     * (34 Б). Варианты упаковки: version-префикс, готовый
-                     * метадата-block (0x80, длина 0x000022) или «голые»34 Б. */
+                    /* moov→trak→mdia→minf→stbl→stsd→fLaC→dfLa: разбор
+                     * полезной нагрузки dfLa — hls_dfla_streaminfo(). */
                     if (esz >= 36U) {
                         size_t co = eo + 36U;   /* AudioSampleEntry = 36 Б */
                         if (co > eo + esz) co = eo + esz;
@@ -175,19 +224,11 @@ static void hls_mp4_walk(const uint8_t *p, size_t start, size_t end,
                             if (csz < 8U || co + csz > eo + esz) break;
                             if (memcmp(p + co + 4U, "dfLa", 4) == 0 &&
                                 csz > 8U) {
-                                const uint8_t *d = p + co + 8U;
-                                const size_t dn = csz - 8U;
-                                const uint8_t *si = NULL;
-                                if (dn >= 35U && (d[0] == 0U || d[0] == 1U)) {
-                                    si = d + 1U;            /* version + SI */
-                                } else if (dn >= 38U && d[0] == 0x80U &&
-                                           d[3] == 0x22U) {
-                                    si = d + 4U;            /* block hdr + SI */
-                                } else if (dn >= 34U) {
-                                    si = d;                 /* голые 34 Б */
-                                }
+                                const uint8_t *si = hls_dfla_streaminfo(
+                                    p + co + 8U, (size_t)csz - 8U);
                                 if (si) {
-                                    memcpy(session->streaminfo, si, 34U);
+                                    memcpy(session->streaminfo, si,
+                                           OMNIA_HLS_STREAMINFO_BYTES);
                                     session->has_streaminfo = true;
                                 }
                             }
@@ -229,6 +270,32 @@ void omnia_hls_mp4_parse_init(omnia_hls_mp4_session_t *session,
     if (!session || !p || n < 8U) return;
     omnia_hls_mp4_session_init(session);
     hls_mp4_walk(p, 0U, n, 0, session);
+}
+
+bool omnia_hls_flac_prefix(const omnia_hls_mp4_session_t *session,
+                           uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES])
+{
+    if (!session || !hdr || session->codec != OMNIA_HLS_MP4_FLAC ||
+        !session->has_streaminfo) {
+        return false;
+    }
+    memcpy(hdr, "fLaC", 4U);
+    hdr[4] = 0x80U;                 /* last-metadata-block | STREAMINFO */
+    hdr[5] = 0x00U;                 /* длина метадата-block: 0x000022 */
+    hdr[6] = 0x00U;
+    hdr[7] = 0x22U;                 /* = 34 Б */
+    memcpy(hdr + 8U, session->streaminfo, OMNIA_HLS_STREAMINFO_BYTES);
+    return true;
+}
+
+bool omnia_hls_flac_format(const omnia_hls_mp4_session_t *session,
+                           uint32_t *rate_hz, uint8_t *bits, uint8_t *channels)
+{
+    if (!session || session->codec != OMNIA_HLS_MP4_FLAC ||
+        !session->has_streaminfo) {
+        return false;
+    }
+    return hls_streaminfo_parse(session->streaminfo, rate_hz, bits, channels);
 }
 
 void omnia_hls_seg_begin(omnia_hls_seg_ctx_t *ctx, bool mp4, bool is_init)
@@ -438,22 +505,16 @@ static bool hls_ring_write(omnia_hls_seg_write_fn write, void *user,
 /* Запись payload mdat (≤ mdat_left) с ADTS-wrapping по trun/stsz:
  * границы сэмплов известны — перед КАЖДЫМ сэмплом 7-байтовый ADTS.
  * Для fMP4 FLAC ПЕРЕД первым медиасегментом (один раз на сессию, после
- * DISCONTINUITY сессия переинициализируется) уходит42-байтовый заголовок
+ * DISCONTINUITY сессия переинициализируется) уходит 42-байтовый заголовок
  * "fLaC" + метадата-block (0x80, длина 0x000022) + STREAMINFO. */
 static bool hls_write_payload(omnia_hls_seg_ctx_t *ctx,
                               omnia_hls_mp4_session_t *session,
                               omnia_hls_seg_write_fn write, void *user,
                               const uint8_t *bytes, size_t len)
 {
-    if (session && session->codec == OMNIA_HLS_MP4_FLAC &&
-        session->has_streaminfo && !session->flac_header_sent) {
-        uint8_t hdr[4U + 4U + 34U];
-        memcpy(hdr, "fLaC", 4U);
-        hdr[4] = 0x80U;                 /* last-metadata-block | STREAMINFO */
-        hdr[5] = 0x00U;                 /* длина метадата-block: 0x000022 */
-        hdr[6] = 0x00U;
-        hdr[7] = 0x22U;                 /* = 34 Б */
-        memcpy(hdr + 8U, session->streaminfo, 34U);
+    uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES];
+    if (session && !session->flac_header_sent &&
+        omnia_hls_flac_prefix(session, hdr)) {
         if (!hls_ring_write(write, user, ctx, hdr, sizeof(hdr))) {
             return false;
         }

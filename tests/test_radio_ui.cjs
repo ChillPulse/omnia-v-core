@@ -117,6 +117,17 @@ vm.runInContext(html.slice(start, end), context);
 const rpStart = html.indexOf('function renderPlayerOffline(){');
 const rpEnd = html.indexOf('/* ---------- Web-радио:', rpStart);
 vm.runInContext(html.slice(rpStart, rpEnd), context);
+/* Канал состояния: applyState()/wsConnect() с поддельным WebSocket. */
+const wsStart = html.indexOf('function applyState(s){');
+const wsEnd = html.indexOf('/* Страница ушла в фон', wsStart);
+assert(wsStart > 0 && wsEnd > wsStart, 'state channel block found');
+context.window = {WebSocket: class { constructor() { context.lastSocket = this; } close() {} }};
+context.WebSocket = context.window.WebSocket;
+context.location = {protocol:'http:', host:'omnia.local'};
+context.settle = () => new Promise(resolve => setImmediate(resolve));
+vm.runInContext('let ws = null, wsWanted = true, wsRetryTimer = null, wsConnected = false;' +
+  'const WS_RETRY_MS = 2500; function scanQuiet(){ return false; }' +
+  html.slice(wsStart, wsEnd), context);
 /* Этап 2.1: разметка CSV (экспорт + импорт .csv) — проверяем по исходнику,
  * mock-элементы HTML не парсят. */
 assert(html.includes('id="radioExportCsv"'), 'CSV export button exists');
@@ -505,6 +516,153 @@ vm.runInContext(`(async () => {
   assert.equal(stationLogoCache['https://logo.example/c'],
     'https://icon.example/y.png', 'logo cache stores favicon');
 
+  /* Хвост фонового автоскана из проверок выше: он сам меняет станцию. */
+  for (let i = 0; i < 50; ++i) await settle();
+
+  /* --- Живой суффикс статуса: каждый кадр WebSocket, без опроса радио. --- */
+  {
+    const realApi = api, realRender = render, realRefresh = radioRefresh;
+    const liveUrl = 'https://hls.example/groovesalad/FLAC/program.m3u8';
+    const sid = stationIdFor(liveUrl);
+    const frame = (st, id) => ({ok:true, online:true, muted:false,
+      radio:{state:st, station_id:id === undefined ? sid : id, url:liveUrl}});
+    const suffix = () => $('pArtist').textContent;
+    let refreshes = 0;
+    render = () => renderPlayer();
+    radioRefresh = async () => { ++refreshes; };   /* /api/radio «молчит» */
+    try {
+      wsConnect();
+      const sock = lastSocket;
+      sock.onopen();
+      assert.equal(refreshes, 1, 'WS (re)connect re-reads the radio status at once');
+      radioData = {state:'connecting', station:'Groove Salad', title:'',
+        url:liveUrl, requested_url:liveUrl, station_id:sid};
+      renderPlayer();
+      assert.equal(suffix(), 'Groove Salad · подключение…');
+      const seen = [];
+      for (const st of ['buffering', 'playing', 'buffering', 'playing', 'connecting',
+                        'playing', 'stopped', 'playing']){
+        sock.onmessage({data: JSON.stringify(frame(st))});
+        seen.push(suffix().split(' · ')[1]);
+      }
+      assert.deepEqual(seen, ['буферизация…', 'в эфире', 'буферизация…', 'в эфире',
+        'подключение…', 'в эфире', 'остановлено', 'в эфире'],
+        'suffix follows every status frame');
+      assert.equal(refreshes, 9, 'each transition pulls the full radio status');
+      sock.onmessage({data: JSON.stringify(frame('playing'))});
+      assert.equal(refreshes, 9, 'an unchanged state costs no request');
+
+      /* Обрыв WS во время «подключение…»: первый же кадр нового сокета. */
+      radioData = Object.assign({}, radioData, {state:'connecting'});
+      renderPlayer();
+      sock.onclose();
+      wsConnect();
+      assert.notEqual(lastSocket, sock, 'a new socket is opened after a drop');
+      lastSocket.onopen();
+      lastSocket.onmessage({data: JSON.stringify(frame('playing'))});
+      assert.equal(suffix(), 'Groove Salad · в эфире',
+        'connecting never sticks after a WebSocket reconnect');
+
+      /* Play только что нажат: кадр ещё про прежнюю станцию. */
+      radioData = {state:'connecting', station:'Next', title:'', url:'https://next.example/a'};
+      lastSocket.onmessage({data: JSON.stringify(frame('playing'))});
+      assert.equal(suffix(), 'Next · подключение…', 'foreign station state is ignored');
+      lastSocket.onmessage({data: JSON.stringify(
+        frame('playing', stationIdFor('https://next.example/a')))});
+      assert.equal(suffix(), 'Next · в эфире');
+      /* Срез без поля radio (light / старая прошивка) ничего не ломает. */
+      lastSocket.onmessage({data: '{"ok":true,"online":true}'});
+      assert.equal(suffix(), 'Next · в эфире');
+    } finally { api = realApi; render = realRender; radioRefresh = realRefresh; }
+  }
+
+  /* --- Логотип: варианты адреса в byurl, затем точное имя в byname. --- */
+  {
+    const saved = 'http://Radio.example:80/live';
+    assert.deepEqual([...stationUrlVariants('http://radio.example/live/')],
+      ['http://radio.example/live/', 'http://radio.example/live',
+       'https://radio.example/live/', 'https://radio.example/live']);
+    assert.deepEqual([...stationUrlVariants('https://radio.example:8443/a?b=1')],
+      ['https://radio.example:8443/a?b=1', 'https://radio.example:8443/a/?b=1',
+       'http://radio.example:8443/a?b=1', 'http://radio.example:8443/a/?b=1']);
+    assert.equal(stationUrlVariants(saved)[0], saved, 'the saved spelling goes first');
+
+    const calls = [];
+    let catalog = {};
+    fetch = async full => {
+      const path = decodeURIComponent(full.slice(full.indexOf('/json/')));
+      calls.push(path);
+      const key = Object.keys(catalog).find(k => path.startsWith(k));
+      return {ok:true, json: async () => key ? catalog[key] : []};
+    };
+    const show = async (url, name) => {
+      radioFavorites = [{name:name, url:url, starred:false}];
+      radioData = {state:'playing', station:name, title:'', url:url, requested_url:url};
+      calls.length = 0;
+      pLogoUrl = '';
+      stationLogoApply();
+      for (let i = 0; i < 40; ++i) await settle();
+      return stationLogoCache[url];
+    };
+    /* В каталоге станция записана по https и со слэшем. */
+    catalog = {'/json/stations/byurl?url=https://radio.example/live/':
+      [{name:'Live', favicon:'https://icon.example/live.png'}]};
+    assert.equal(await show('http://radio.example/live', 'Live'),
+      'https://icon.example/live.png', 'byurl finds the https/slash variant');
+    assert.equal(calls.length, 4);
+    assert.equal($('pLogoImg').src, 'https://icon.example/live.png');
+    $('pLogoImg').onload();
+    assert.equal($('pLogoImg').hidden, false, 'cover is shown in the big square');
+    assert.equal($('pArtFallback').hidden, true);
+
+    /* byurl пуст (в плейлисте url_resolved) → точное имя, без учёта регистра. */
+    const byName = [
+      {name:'SomaFM Groove Salad Classic', favicon:'https://icon.example/classic.png'},
+      {name:'SomaFM Groove Salad', favicon:''},
+      {name:'somafm  groove salad', favicon:'https://icon.example/gs.png'}];
+    catalog = {'/json/stations/byname/SomaFM Groove Salad?': byName};
+    const resolved = 'https://ice4.example/groovesalad-128-mp3';
+    assert.equal(await show(resolved, 'SomaFM Groove Salad'), 'https://icon.example/gs.png',
+      'exact name fallback after empty byurl');
+    assert.equal(calls.length, 5, 'four byurl variants, then one byname');
+    calls.length = 0;
+    stationLogoApply(true);
+    await settle();
+    assert.equal(calls.length, 0, 'a found logo is served from the cache');
+
+    /* Похожее имя — не совпадение; заглушка «Интернет-радио» не ищется. */
+    catalog = {'/json/stations/byname/': byName};
+    assert.equal(await show('https://x.example/1', 'Groove'), '', 'substring is not a match');
+    assert.equal(await show('https://x.example/2', 'Интернет-радио'), '');
+    assert(!calls.some(path => path.includes('/byname/')), 'placeholder name is not searched');
+
+    /* Отравленная запись каталога: адрес локальной сети в <img> не попадает. */
+    for (const bad of ['HTTP://127.0.0.1:11434/api/tags', 'http://192.168.4.1/api/state',
+                       'http://10.0.0.1/x.png', 'http://172.20.1.1/x.png', 'http://omnia.local/',
+                       'http://localhost/x', 'http://[::1]/x', 'javascript:alert(1)', 'null'])
+      assert.equal(stationIconUsable(bad), false, bad + ' must be rejected');
+    assert.equal(stationIconUsable('http://172.15.1.1/x.png'), true);
+    catalog = {
+      '/json/stations/byurl': [{name:'p', favicon:'HTTP://127.0.0.1:11434/api/tags'}],
+      '/json/stations/byname/Good FM?': [{name:'Good FM', favicon:'https://icon.example/ok.png'}]};
+    assert.equal(await show('https://x.example/3', 'Good FM'), 'https://icon.example/ok.png',
+      'a poisoned byurl hit falls through to the name search');
+
+    /* «Не нашли» живёт до перезагрузки, в localStorage не пишется. */
+    const kept = stationLogosFound({'https://a.example/':'', 'https://b.example/':
+      'https://icon.example/b.png'});
+    assert.deepEqual(Object.keys(kept), ['https://b.example/'],
+      'legacy empty entries are dropped so saved stations are looked up again');
+    /* Нет интернета: одна попытка, без цикла запросов. */
+    fetch = async full => { calls.push(full); throw new Error('offline'); };
+    assert.equal(await show('https://x.example/4', 'Offline FM'), '');
+    const offline = calls.length;
+    stationLogoApply(true);
+    await settle();
+    assert.equal(calls.length, offline, 'offline lookup is not retried in a loop');
+    fetch = undefined;
+  }
+
   /* §Часть2.1: setMarquee кладёт текст во внутренний span; повтор с тем же
    * текстом не перестраивает разметку (syncMarquee в стабе — ранний выход). */
   setMarquee($('pTrack'), 'Длинное имя станции · live');
@@ -514,5 +672,5 @@ vm.runInContext(`(async () => {
   setMarquee($('pTrack'), 'Длинное имя станции · live');
   assert.equal($('pTrack').children.length, 1, 'same text does not rewrap');
 
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

@@ -414,42 +414,78 @@ static void test_two_mdats_one_chunk(void)
 /* ---- Омнивородный HLS (пакет стабилизации эфира) ---- */
 
 /* Инициатник fMP4 FLAC: ftyp + moov{... stsd[fLaC + dfLa(STREAMINFO)],
- * stsz}. STREAMINFO — ровно34 байта с узнаваемым паттерном. */
+ * stsz}. STREAMINFO — валидные 34 байта: блок 4096, 44100 Гц, 16 бит,
+ * 2 канала, дальше узнаваемый паттерн MD5. */
 static const uint8_t g_si[34] = {
-    0x10, 0x00, 0x00, 0x2E, 0x0A, 0xC4, 0x44, 0x00, 0x00, 0x00,
-    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA,
+    0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x20, 0x00,
+    0x0A, 0xC4, 0x42, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x99, 0xAA,
     0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05,
     0x06, 0x07, 0x08, 0x09
 };
 
-static size_t make_flac_init(uint8_t *o)
+/* Полезная нагрузка dfLa в разных упаковках (возвращает её длину). */
+typedef enum {
+    DFLA_FULLBOX_LAST,      /* version/flags(4) + 80 00 00 22 + SI (SomaFM) */
+    DFLA_FULLBOX_MORE,      /* то же, но 00 00 00 22 + SI + VORBIS_COMMENT */
+    DFLA_NO_VERSION,        /* нестандарт: 80 00 00 22 + SI */
+    DFLA_VERSION_ONLY,      /* нестандарт: version(1) + SI */
+    DFLA_GARBAGE,           /* 42 байта, не похожие на STREAMINFO */
+} dfla_kind_t;
+
+static size_t make_dfla(uint8_t *o, dfla_kind_t kind)
+{
+    size_t n = 0U;
+    switch (kind) {
+    case DFLA_FULLBOX_LAST:
+    case DFLA_FULLBOX_MORE:
+        memset(o, 0, 4U);
+        n = 4U;
+        /* fallthrough */
+    case DFLA_NO_VERSION:
+        o[n++] = (kind == DFLA_FULLBOX_MORE) ? 0x00U : 0x80U;
+        o[n++] = 0x00U; o[n++] = 0x00U; o[n++] = 0x22U;
+        break;
+    case DFLA_VERSION_ONLY:
+        o[n++] = 0x00U;
+        break;
+    case DFLA_GARBAGE:
+        memset(o, 0, 42U);
+        return 42U;
+    }
+    memcpy(o + n, g_si, sizeof(g_si));
+    n += sizeof(g_si);
+    if (kind == DFLA_FULLBOX_MORE) {
+        static const uint8_t vc[12] = { 0x84, 0x00, 0x00, 0x08 };
+        memcpy(o + n, vc, sizeof(vc));
+        n += sizeof(vc);
+    }
+    return n;
+}
+
+static size_t make_flac_init(uint8_t *o, dfla_kind_t kind)
 {
     uint8_t ftyp_pl[12] = { 'i','s','o','m', 0,0,0,1, 'i','s','o','m' };
     size_t n = put_box(o, "ftyp", ftyp_pl, sizeof(ftyp_pl));
 
-    /* Запись fLaC: SampleEntry-36 Б + dfLa(46) c метадата-block 0x80. */
-    uint8_t entry[96];
+    /* Запись fLaC: SampleEntry-36 Б + dfLa (упаковка — по kind). */
+    uint8_t entry[128];
     memset(entry, 0, sizeof(entry));
     memcpy(entry + 4, "fLaC", 4);
     entry[14] = 0; entry[15] = 1;            /* data_reference_index = 1 */
     entry[24] = 0; entry[25] = 2;            /* channelcount = 2 */
     entry[26] = 0; entry[27] = 16;           /* samplesize = 16 */
     entry[32] = 0xAC; entry[33] = 0x44;      /* samplerate = 44100 */
-    uint8_t *dfla = entry + 36;
-    dfla[0] = 0; dfla[1] = 0; dfla[2] = 0; dfla[3] = 46;   /* size */
-    memcpy(dfla + 4, "dfLa", 4);
-    dfla[8] = 0x80;                          /* last-metadata-block | STREAMINFO */
-    dfla[9] = 0x00; dfla[10] = 0x00; dfla[11] = 0x22;      /* длина 34 */
-    memcpy(dfla + 12, g_si, sizeof(g_si));
-    const size_t entry_n = 36U + 46U;
+    uint8_t dfla_pl[64];
+    const size_t dfla_n = make_dfla(dfla_pl, kind);
+    const size_t entry_n = 36U + put_box(entry + 36, "dfLa", dfla_pl, dfla_n);
     entry[0] = (uint8_t)(entry_n >> 24); entry[1] = (uint8_t)(entry_n >> 16);
     entry[2] = (uint8_t)(entry_n >> 8);  entry[3] = (uint8_t)entry_n;
 
-    uint8_t stsd_pl[8 + 96];
+    uint8_t stsd_pl[8 + 128];
     memset(stsd_pl, 0, 8);
     stsd_pl[7] = 1;
     memcpy(stsd_pl + 8, entry, entry_n);
-    uint8_t stsd_box[8 + 8 + 96];
+    uint8_t stsd_box[8 + 8 + 128];
     const size_t stsd_n = put_box(stsd_box, "stsd", stsd_pl, 8U + entry_n);
 
     uint8_t stsz_pl[24] = { 0 };
@@ -458,7 +494,7 @@ static size_t make_flac_init(uint8_t *o)
     uint8_t stsz_box[8 + 24];
     const size_t stsz_n = put_box(stsz_box, "stsz", stsz_pl, sizeof(stsz_pl));
 
-    uint8_t stbl_pl[8 + 8 + 96 + 8 + 24];
+    uint8_t stbl_pl[8 + 8 + 128 + 8 + 24];
     memcpy(stbl_pl, stsd_box, stsd_n);
     memcpy(stbl_pl + stsd_n, stsz_box, stsz_n);
     uint8_t stbl_box[8 + sizeof(stbl_pl)];
@@ -513,7 +549,7 @@ static void expect_flac_header(size_t at)
 static void test_flac_streaminfo_header(void)
 {
     uint8_t init[512], seg[512];
-    const size_t init_n = make_flac_init(init);
+    const size_t init_n = make_flac_init(init, DFLA_FULLBOX_LAST);
     const size_t seg_n = make_flac_media(seg);
 
     omnia_hls_mp4_session_t ss;
@@ -554,6 +590,64 @@ static void test_flac_streaminfo_header(void)
     feed_all(&ctx, seg, seg_n, &ss);
     assert(g_out_len == 42U + 50U);
     expect_flac_header(0);
+}
+
+/* Дефект SomaFM Groove Salad: dfLa — FullBox, STREAMINFO лежит с +8. Прежний
+ * разбор брал его с +1 (сразу за version), и в кольцо уходил префикс с
+ * мусорным форматом — декодер FLAC вставал сразу после первых байт. */
+static void test_dfla_fullbox_offset(void)
+{
+    static const dfla_kind_t good[] = {
+        DFLA_FULLBOX_LAST, DFLA_FULLBOX_MORE, DFLA_NO_VERSION, DFLA_VERSION_ONLY,
+    };
+    static const uint8_t magic[8] = { 'f','L','a','C', 0x80, 0x00, 0x00, 0x22 };
+    uint8_t init[512], seg[512];
+    const size_t seg_n = make_flac_media(seg);
+    omnia_hls_mp4_session_t ss;
+    omnia_hls_seg_ctx_t ctx;
+
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); ++i) {
+        const size_t init_n = make_flac_init(init, good[i]);
+        omnia_hls_mp4_session_init(&ss);
+        omnia_hls_mp4_parse_init(&ss, init, init_n);
+        assert(ss.codec == OMNIA_HLS_MP4_FLAC && ss.has_streaminfo);
+        assert(memcmp(ss.streaminfo, g_si, sizeof(g_si)) == 0);
+
+        /* Формат для лога владельца — из того же STREAMINFO. */
+        uint32_t hz = 0U;
+        uint8_t bits = 0U, ch = 0U;
+        assert(omnia_hls_flac_format(&ss, &hz, &bits, &ch));
+        assert(hz == 44100U && bits == 16U && ch == 2U);
+
+        /* Префикс — ровно 42 байта; неважно, был ли блок последним в dfLa:
+         * в кольцо уходит один STREAMINFO, поэтому флаг last всегда 0x80. */
+        uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES];
+        assert(sizeof(hdr) == 42U);
+        assert(omnia_hls_flac_prefix(&ss, hdr));
+        assert(memcmp(hdr, magic, sizeof(magic)) == 0);
+        assert(memcmp(hdr + 8, g_si, sizeof(g_si)) == 0);
+
+        /* В кольце он стоит строго перед первым байтом mdat. */
+        ring_reset();
+        omnia_hls_seg_begin(&ctx, true, false);
+        feed_all(&ctx, seg, seg_n, &ss);
+        assert(g_out_len == 42U + 50U);
+        assert(memcmp(g_out, hdr, sizeof(hdr)) == 0);
+        assert(memcmp(g_out + 42U, seg + seg_n - 50U, 50) == 0);
+    }
+
+    /* Мусор вместо STREAMINFO: кодек известен, но ложный префикс не уходит. */
+    const size_t bad_n = make_flac_init(init, DFLA_GARBAGE);
+    omnia_hls_mp4_session_init(&ss);
+    omnia_hls_mp4_parse_init(&ss, init, bad_n);
+    assert(ss.codec == OMNIA_HLS_MP4_FLAC && !ss.has_streaminfo);
+    uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES];
+    assert(!omnia_hls_flac_prefix(&ss, hdr));
+    assert(!omnia_hls_flac_format(&ss, NULL, NULL, NULL));
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, false);
+    feed_all(&ctx, seg, seg_n, &ss);
+    assert(g_out_len == 50U);
 }
 
 /* ---- MPEG-TS: патч + PMT + PES → кольцо ---- */
@@ -717,6 +811,7 @@ int main(void)
     test_moof_overflow_passthrough();
     test_two_mdats_one_chunk();
     test_flac_streaminfo_header();
+    test_dfla_fullbox_offset();
     test_mpeg_ts_demux();
     test_adts_channel_51();
     printf("test_hls_seg: OK\n");

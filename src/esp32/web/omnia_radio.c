@@ -961,16 +961,17 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
 
 /* §Часть2 (сетевой буфер): авто-глубина по потоку, когда в Web-UI выбран
  * «Авто (по потоку)» (NVS 0): ≤192 kbps → 800 мс, 256–320 kbps → 1500 мс,
- * Lossless FLAC >700 kbps → 2400 мс; прочее (в т.ч. битрейт ещё неизвестен)
+ * Lossless FLAC >700 kbps → 4000 мс; прочее (в т.ч. битрейт ещё неизвестен)
  * → 1500 мс. Audio-слой принимает разрешение только в авто-режиме — ручной
  * пресет 600/1500/2500 из NVS/Web никуда не сдвигается. Вызывается из
  * write_pcm_s32 на каждом кадре: критическая секция + сравнение с прошлым
  * разрешением дёшевы, реальный apply — только при смене кодека/битрейта.
  * §Часть1-финал (дальний Hi-Res, пакет «стабилизация живого эфира»):
  * в авто-режиме для FLAC >700 kbps воспроизведение ОТКРЫВАЕТСЯ сразу на
- * полной цели AUTO_FLAC_MS (2400 мс) — стартовый кап поднят до 16 с
+ * полной цели AUTO_FLAC_MS (4000 мс) — стартовый кап поднят до 16 с
  * (OMNIA_START_TIMEOUT_US), поэтому волны скорости на24-битных потоках
- * (SECTOR) больше не роняют подушку до u=1. */
+ * (SECTOR) больше не роняют подушку до u=1, а переподключение после TCP EOF
+ * (Auto-Heal 0.9–3.0 с) проходит без опустошения PCM-кольца. */
 static void radio_auto_prebuffer_sync(void)
 {
     if (!omnia_audio_prebuffer_is_auto()) return;
@@ -984,13 +985,13 @@ static void radio_auto_prebuffer_sync(void)
     uint32_t want = OMNIA_PCM_PREBUFFER_BALANCED_MS; /* 1500 мс по умолчанию */
     const bool flac = strstr(codec, "FLAC") != NULL || strstr(codec, "flac") != NULL;
     if (flac && kbps > 700U) {
-        want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      /* 2400 мс — сразу цель */
+        want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      /* 4000 мс — сразу цель */
     } else if (kbps > 0U && kbps <= 192U) {
         want = OMNIA_PCM_PREBUFFER_AUTO_LOW_MS;       /* 800 мс */
     }
     omnia_audio_set_prebuffer_auto_ms(want);
     /* Lossless >700 kbps: первый underrun PCM сразу поднимает порог до
-     * 2400 мс (OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS), минуя шаг +50 мс. */
+     * 4000 мс (OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS), минуя шаг +50 мс. */
     omnia_audio_set_prebuffer_flac_ms(
         (flac && kbps > 700U) ? OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS : 0U);
 }
@@ -2573,6 +2574,26 @@ static void hls_log_boxes(uint32_t boxes, const char *phase)
              phase, hls_codec_name(s_hls_mp4.codec), list);
 }
 
+/* fMP4 FLAC: первые 8 байт префикса и формат из dfLa — один раз на сессию.
+ * Эталон: 66 4C 61 43 80 00 00 22 и осмысленные Гц/бит/ch; мусорный формат
+ * означает сдвиг внутри dfLa. */
+static void hls_log_flac_prefix(void)
+{
+    uint8_t hdr[OMNIA_HLS_FLAC_PREFIX_BYTES];
+    uint32_t hz = 0U;
+    uint8_t bits = 0U, channels = 0U;
+    if (!omnia_hls_flac_prefix(&s_hls_mp4, hdr) ||
+        !omnia_hls_flac_format(&s_hls_mp4, &hz, &bits, &channels)) {
+        ESP_LOGW("radio", "HLS FLAC: STREAMINFO в dfLa не найден — "
+                 "префикс не сформирован");
+        return;
+    }
+    ESP_LOGI("radio", "HLS FLAC: префикс %02X %02X %02X %02X %02X %02X %02X %02X, "
+             "%lu Гц, %u бит, %u ch",
+             hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+             (unsigned long)hz, (unsigned)bits, (unsigned)channels);
+}
+
 /* init-сегмент: кодек/ADTS-параметры + один лог на сессию. */
 static void hls_parse_init(const uint8_t *p, size_t n)
 {
@@ -2586,6 +2607,7 @@ static void hls_parse_init(const uint8_t *p, size_t n)
     if (!s_hls_logged_init) {
         s_hls_logged_init = true;
         hls_log_boxes(OMNIA_HLS_BOX_FTYP | OMNIA_HLS_BOX_MOOV, "init");
+        if (s_hls_mp4.codec == OMNIA_HLS_MP4_FLAC) hls_log_flac_prefix();
     }
 }
 
@@ -2593,7 +2615,16 @@ static void hls_parse_init(const uint8_t *p, size_t n)
 static bool hls_seg_sink_write(void *user, const uint8_t *data, size_t len)
 {
     (void)user;
-    return compressed_ring_write(data, len, s_hls_gen);
+    if (!compressed_ring_write(data, len, s_hls_gen)) return false;
+    /* Прямой поток переводит CONNECTING → BUFFERING в feed_audio_data(); у
+     * HLS свой путь записи, и без этого перехода статус всю сессию оставался
+     * «connecting» (PLAYING/BUFFERING уточняет omnia_radio_get_status()). */
+    if (!s_worker.audio_started) {
+        s_worker.audio_started = true;
+        if (!s_paused && stream_active(s_hls_gen))
+            set_state(OMNIA_RADIO_BUFFERING, "");
+    }
+    return true;
 }
 
 /* Приёмник hls_http_get: байты сегмента → omnia_hls_seg_feed. */
@@ -3383,7 +3414,7 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
              (unsigned)(pools->compressed_size / 1024U),
              (unsigned)(pools->pcm_size / 1024U),
              (unsigned)OMNIA_PCM_PREBUFFER_MIN_MS,
-             (unsigned)OMNIA_PCM_PREBUFFER_MAX_MS,
+             (unsigned)OMNIA_PCM_PREBUFFER_GATE_MAX_MS,
              (unsigned)configTICK_RATE_HZ);
     return ESP_OK;
 

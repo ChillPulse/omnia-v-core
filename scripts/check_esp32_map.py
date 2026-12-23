@@ -46,6 +46,9 @@ EXT_RAM_BSS_MAX = 2_200_000
 # Символы, которые ОБЯЗАНЫ жить в .ext_ram.bss (проверка по .symtab ELF).
 REQUIRED_IN_EXT_RAM = (
     "s_favorites",                    # omnia_radio_favorites_store.c
+    "s_order",                        # индекс порядка показа, 2 КиБ
+    "s_order_file",                   # образ radio-order-N.bin
+    "s_chunk",                        # кусок 2 КиБ записи основного слота
     "s_radio_favorites_post_body",    # 128 КиБ: тело POST /favorites/import
     "s_radio_get_workspace",          # workspace обработчиков радио
     "s_worker",                       # radio_worker_buffers_t

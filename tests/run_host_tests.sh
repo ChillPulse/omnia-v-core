@@ -135,6 +135,11 @@ gcc -O2 -Wall -Wextra -Werror -std=c11 -Itests/stubs/radio_store -Isrc/esp32/web
   tests/test_radio_favorites_store.c src/esp32/web/omnia_radio_favorites.c \
   src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-store
 /tmp/omnia-test-radio-store
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 \
+  -Itests/stubs/radio_store -Isrc/esp32/web \
+  tests/test_radio_favorites_store.c src/esp32/web/omnia_radio_favorites.c \
+  src/esp32/web/omnia_radio_parser.c -o /tmp/omnia-test-radio-store-san
+/tmp/omnia-test-radio-store-san
 
 echo "== Host: LUFS auto-level meter, median trim and ReplayGain =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
@@ -246,13 +251,15 @@ gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
   -Isrc/esp32/web tests/test_bitrate.c -o /tmp/omnia-test-bitrate-san
 /tmp/omnia-test-bitrate-san
 
-echo "== Host: FLAC плагин (native 16/24-bit + Ogg-FLAC, ASan/UBSan, PSRAM) =="
+echo "== Host: FLAC плагин (native 16/24-bit + Ogg-FLAC + HLS fMP4, ASan/UBSan, PSRAM) =="
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 -Wall -Wextra -Werror \
+  -Isrc/esp32/web -c src/esp32/web/omnia_hls_seg.c -o /tmp/omnia-hls-seg-san.o
 g++ -std=gnu++17 -O2 -g -fno-exceptions -fno-rtti -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Wall -Wextra -Werror -Isrc/esp32/web -Isrc/esp32/include -Isrc/esp32/third_party \
   tests/test_flac_decoder.cpp src/esp32/web/omnia_flac_decoder.cpp \
   src/esp32/third_party/flac_decoder/flac_decoder.cpp \
   src/esp32/third_party/micro_flac/micro_ogg/ogg_demuxer.cpp \
-  -o /tmp/omnia-test-flac
+  /tmp/omnia-hls-seg-san.o -o /tmp/omnia-test-flac
 /tmp/omnia-test-flac
 
 echo "== Host: Ogg-FLAC EOS / cross-codec BOS / PSRAM-hook (0 утечек, 192/24 LPC) =="
