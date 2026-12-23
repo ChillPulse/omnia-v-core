@@ -139,7 +139,7 @@ static void expect_adts(size_t at, uint32_t frame_len)
 }
 
 static void feed_all(omnia_hls_seg_ctx_t *ctx, const uint8_t *buf, size_t n,
-                     const omnia_hls_mp4_session_t *ss)
+                     omnia_hls_mp4_session_t *ss)
 {
     assert(omnia_hls_seg_feed(ctx, buf, n, ss, ring_write, NULL));
 }
@@ -411,6 +411,302 @@ static void test_two_mdats_one_chunk(void)
     assert(memcmp(g_out + sizeof(p1), p2, sizeof(p2)) == 0);
 }
 
+/* ---- Омнивородный HLS (пакет стабилизации эфира) ---- */
+
+/* Инициатник fMP4 FLAC: ftyp + moov{... stsd[fLaC + dfLa(STREAMINFO)],
+ * stsz}. STREAMINFO — ровно34 байта с узнаваемым паттерном. */
+static const uint8_t g_si[34] = {
+    0x10, 0x00, 0x00, 0x2E, 0x0A, 0xC4, 0x44, 0x00, 0x00, 0x00,
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA,
+    0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05,
+    0x06, 0x07, 0x08, 0x09
+};
+
+static size_t make_flac_init(uint8_t *o)
+{
+    uint8_t ftyp_pl[12] = { 'i','s','o','m', 0,0,0,1, 'i','s','o','m' };
+    size_t n = put_box(o, "ftyp", ftyp_pl, sizeof(ftyp_pl));
+
+    /* Запись fLaC: SampleEntry-36 Б + dfLa(46) c метадата-block 0x80. */
+    uint8_t entry[96];
+    memset(entry, 0, sizeof(entry));
+    memcpy(entry + 4, "fLaC", 4);
+    entry[14] = 0; entry[15] = 1;            /* data_reference_index = 1 */
+    entry[24] = 0; entry[25] = 2;            /* channelcount = 2 */
+    entry[26] = 0; entry[27] = 16;           /* samplesize = 16 */
+    entry[32] = 0xAC; entry[33] = 0x44;      /* samplerate = 44100 */
+    uint8_t *dfla = entry + 36;
+    dfla[0] = 0; dfla[1] = 0; dfla[2] = 0; dfla[3] = 46;   /* size */
+    memcpy(dfla + 4, "dfLa", 4);
+    dfla[8] = 0x80;                          /* last-metadata-block | STREAMINFO */
+    dfla[9] = 0x00; dfla[10] = 0x00; dfla[11] = 0x22;      /* длина 34 */
+    memcpy(dfla + 12, g_si, sizeof(g_si));
+    const size_t entry_n = 36U + 46U;
+    entry[0] = (uint8_t)(entry_n >> 24); entry[1] = (uint8_t)(entry_n >> 16);
+    entry[2] = (uint8_t)(entry_n >> 8);  entry[3] = (uint8_t)entry_n;
+
+    uint8_t stsd_pl[8 + 96];
+    memset(stsd_pl, 0, 8);
+    stsd_pl[7] = 1;
+    memcpy(stsd_pl + 8, entry, entry_n);
+    uint8_t stsd_box[8 + 8 + 96];
+    const size_t stsd_n = put_box(stsd_box, "stsd", stsd_pl, 8U + entry_n);
+
+    uint8_t stsz_pl[24] = { 0 };
+    stsz_pl[11] = 1;                         /* sample_count = 1 */
+    stsz_pl[15] = 50;                        /* size = 50 */
+    uint8_t stsz_box[8 + 24];
+    const size_t stsz_n = put_box(stsz_box, "stsz", stsz_pl, sizeof(stsz_pl));
+
+    uint8_t stbl_pl[8 + 8 + 96 + 8 + 24];
+    memcpy(stbl_pl, stsd_box, stsd_n);
+    memcpy(stbl_pl + stsd_n, stsz_box, stsz_n);
+    uint8_t stbl_box[8 + sizeof(stbl_pl)];
+    const size_t stbl_n = put_box(stbl_box, "stbl", stbl_pl,
+                                  stsd_n + stsz_n);
+    uint8_t moov_box[8 + 8 + sizeof(stbl_pl)];
+    const size_t moov_n = put_box(moov_box, "moov", stbl_box, stbl_n);
+    memcpy(o + n, moov_box, moov_n);
+    return n + moov_n;
+}
+
+/* Медиа fMP4 FLAC: ftyp + moof{traf{trun[1 сэмпл50 Б]}} + mdat(pattern) */
+static size_t make_flac_media(uint8_t *o)
+{
+    uint8_t ftyp_pl[12] = { 'i','s','o','m', 0,0,0,1, 'i','s','o','m' };
+    size_t n = put_box(o, "ftyp", ftyp_pl, sizeof(ftyp_pl));
+
+    uint8_t trun_pl[16] = { 0 };
+    trun_pl[2] = 0x02;                      /* flags = sizes */
+    trun_pl[7] = 1;                         /* sample_count = 1 */
+    trun_pl[11] = 50;                       /* size = 50 */
+    uint8_t trun_box[8 + 16];
+    const size_t trun_n = put_box(trun_box, "trun", trun_pl, sizeof(trun_pl));
+    uint8_t traf_pl[8 + 16];
+    memcpy(traf_pl, trun_box, trun_n);
+    uint8_t traf_box[8 + 8 + 16];
+    const size_t traf_n = put_box(traf_box, "traf", traf_pl, trun_n);
+    uint8_t moof_pl[8 + 8 + 16];
+    memcpy(moof_pl, traf_box, traf_n);
+    uint8_t moof_box[8 + sizeof(moof_pl)];
+    const size_t moof_n = put_box(moof_box, "moof", moof_pl, traf_n);
+    memcpy(o + n, moof_box, moof_n);
+    n += moof_n;
+
+    uint8_t payload[50];
+    for (size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = (uint8_t)(0x60U + (i % 16U));
+    }
+    n += put_box(o + n, "mdat", payload, sizeof(payload));
+    return n;
+}
+
+static void expect_flac_header(size_t at)
+{
+    assert(g_out_len >= at + 42U);
+    const uint8_t *h = g_out + at;
+    assert(memcmp(h, "fLaC", 4) == 0);
+    assert(h[4] == 0x80U && h[5] == 0x00U && h[6] == 0x00U && h[7] == 0x22U);
+    assert(memcmp(h + 8U, g_si, sizeof(g_si)) == 0);
+}
+
+static void test_flac_streaminfo_header(void)
+{
+    uint8_t init[512], seg[512];
+    const size_t init_n = make_flac_init(init);
+    const size_t seg_n = make_flac_media(seg);
+
+    omnia_hls_mp4_session_t ss;
+    omnia_hls_mp4_session_init(&ss);
+    omnia_hls_seg_ctx_t ctx;
+
+    /* init: STREAMINFO извлекается, в кольцо ничего не уходит. */
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, true);
+    feed_all(&ctx, init, init_n, &ss);
+    assert(g_out_len == 0U);
+    omnia_hls_mp4_parse_init(&ss, ctx.pre, ctx.pre_len);
+    assert(ss.codec == OMNIA_HLS_MP4_FLAC);
+    assert(ss.has_streaminfo);
+    assert(memcmp(ss.streaminfo, g_si, sizeof(g_si)) == 0);
+
+    /* Первый медиа-сегмент: РОВНО42-байтовый префикс перед payload. */
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, false);
+    feed_all(&ctx, seg, seg_n, &ss);
+    assert(g_out_len == 42U + 50U);
+    expect_flac_header(0);
+    assert(memcmp(g_out + 42U, seg + seg_n - 50U, 50) == 0);
+
+    /* Второй медиа-сегмент той же сессии: заголовок НЕ повторяется. */
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, false);
+    feed_all(&ctx, seg, seg_n, &ss);
+    assert(g_out_len == 50U);
+    assert(memcmp(g_out, seg + seg_n - 50U, 50) == 0);
+
+    /* DISCONTINUITY: сессия пересобрана (parse_init заново) → префикс
+     * уходит перед первой мукой нового потока. */
+    omnia_hls_mp4_parse_init(&ss, init, init_n);
+    assert(ss.has_streaminfo && !ss.flac_header_sent);
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, false);
+    feed_all(&ctx, seg, seg_n, &ss);
+    assert(g_out_len == 42U + 50U);
+    expect_flac_header(0);
+}
+
+/* ---- MPEG-TS: патч + PMT + PES → кольцо ---- */
+
+static size_t ts_packet(uint8_t *o, uint16_t pid, bool pusi,
+                        const uint8_t *pl, size_t pl_n)
+{
+    assert(pl_n <= 184U);
+    memset(o, 0xFF, 188);
+    o[0] = 0x47U;
+    o[1] = (uint8_t)((pusi ? 0x40U : 0U) | ((pid >> 8) & 0x1FU));
+    o[2] = (uint8_t)(pid & 0xFFU);
+    o[3] = 0x10U;                            /* payload only, cc=0 */
+    memcpy(o + 4U, pl, pl_n);
+    return 188U;
+}
+
+static void test_mpeg_ts_demux(void)
+{
+    uint8_t buf[188 * 6];
+    size_t n = 0;
+
+    /* PAT (PID 0): один программ → PMT PID 0x100. */
+    uint8_t pat[64];
+    memset(pat, 0xFF, sizeof(pat));
+    pat[0] = 0x00;                           /* pointer_field */
+    pat[1] = 0x00;                           /* table_id = PAT */
+    pat[2] = 0xB0; pat[3] = 0x0D;            /* section_length = 13 */
+    pat[4] = 0x00; pat[5] = 0x01;            /* transport_stream_id */
+    pat[6] = 0xC1;                           /* version 0, current */
+    pat[7] = 0x00; pat[8] = 0x00;            /* section/last numbers */
+    pat[9] = 0x00; pat[10] = 0x01;           /* program_number = 1 */
+    pat[11] = 0xE1; pat[12] = 0x00;          /* PMT PID = 0x100 */
+    n += ts_packet(buf + n, 0x0000, true, pat, 17);
+
+    /* PMT (PID 0x100): один аудио-элемент AAC ADTS (0x0F) → PID 0x101. */
+    uint8_t pmt[64];
+    memset(pmt, 0xFF, sizeof(pmt));
+    pmt[0] = 0x00;                           /* pointer_field */
+    pmt[1] = 0x02;                           /* table_id = PMT */
+    pmt[2] = 0xB0; pmt[3] = 0x12;            /* section_length = 18 */
+    pmt[4] = 0x00; pmt[5] = 0x01;            /* program_number */
+    pmt[6] = 0xC1;
+    pmt[7] = 0x00; pmt[8] = 0x00;
+    pmt[9] = 0xE1; pmt[10] = 0x00;           /* PCR PID (не важен) */
+    pmt[11] = 0xF0; pmt[12] = 0x00;          /* program_info_length = 0 */
+    pmt[13] = 0x0F;                          /* stream_type = AAC ADTS */
+    pmt[14] = 0xE1; pmt[15] = 0x01;          /* elementary PID = 0x101 */
+    pmt[16] = 0xF0; pmt[17] = 0x00;          /* ES_info_length = 0 */
+    n += ts_packet(buf + n, 0x0100, true, pmt, 22);
+
+    /* Чужой PID (PCR/видео) — демуксер обязан пропустить. */
+    uint8_t junk[32];
+    memset(junk, 0xAB, sizeof(junk));
+    n += ts_packet(buf + n, 0x1000, false, junk, sizeof(junk));
+
+    /* Аудио-PES (PID 0x101): ADTS-кадр57 Б (7+50).
+     * packet_length = flags(2)+hdrlen(1)+PTS(5)+payload(57) = 65. */
+    uint8_t pes[128];
+    memset(pes, 0, sizeof(pes));
+    pes[0] = 0x00; pes[1] = 0x00; pes[2] = 0x01;   /* start code */
+    pes[3] = 0xC0;                                  /* PES audio */
+    pes[4] = 0x00; pes[5] = 65;                     /* PES_packet_length */
+    pes[6] = 0x80;                                  /* '10' + scramble0 */
+    pes[7] = 0x80;                                  /* PTS_DTS_flags = 10 */
+    pes[8] = 0x05;                                  /* PES_header_data_length */
+    /* pes[9..13] — PTS (фиктивный, нули); payload с индекса 14. */
+    const size_t adts_at = 9U + 5U;
+    pes[adts_at + 0] = 0xFF; pes[adts_at + 1] = 0xF1;   /* AAC LC, 44100 */
+    pes[adts_at + 2] = 0x50;                            /* profile/freq/ch */
+    pes[adts_at + 3] = 0x40;                            /* ch=2, len hi */
+    pes[adts_at + 4] = 0x00;
+    pes[adts_at + 5] = 0x3C;                            /* len = 57 */
+    pes[adts_at + 6] = 0xFC;
+    memset(pes + adts_at + 7, 0x5A, 50);
+    n += ts_packet(buf + n, 0x0101, true, pes, adts_at + 7U + 50U);
+    assert(n == 188U * 4U);   /* PAT + PMT + чужой PID + аудио-PES */
+
+    omnia_hls_mp4_session_t ss;
+    omnia_hls_mp4_session_init(&ss);
+    omnia_hls_seg_ctx_t ctx;
+    ring_reset();
+    omnia_hls_seg_begin_ts(&ctx);
+    /* Чанками по100 Б — сборка пакетов не должна рваться. */
+    for (size_t off = 0; off < n; off += 100U) {
+        const size_t step = (n - off < 100U) ? (n - off) : 100U;
+        assert(omnia_hls_seg_feed(&ctx, buf + off, step, &ss,
+                                  ring_write, NULL));
+    }
+    assert(ctx.ts);
+    assert(ctx.ts_pmt_pid == 0x0100U);
+    assert(ctx.ts_audio_pid == 0x0101U);
+    /* В кольцо ушли ТОЛЬКО PES-payload: ADTS-хвост +50 Б данных. */
+    assert(g_out_len == 7U + 50U);
+    assert(g_out[0] == 0xFF && (g_out[1] & 0xF6) == 0xF0);
+    assert(memcmp(g_out + 7, pes + adts_at + 7, 50) == 0);
+
+    /* MP3-ветка: stream_type 0x03 → свой audio PID, payload без ADTS. */
+    pmt[13] = 0x03;                          /* stream_type = MP3 */
+    n = 0;
+    n += ts_packet(buf + n, 0x0000, true, pat, 17);
+    n += ts_packet(buf + n, 0x0100, true, pmt, 22);
+    uint8_t mp3pes[128];
+    memset(mp3pes, 0, sizeof(mp3pes));
+    mp3pes[0] = 0x00; mp3pes[1] = 0x00; mp3pes[2] = 0x01;
+    mp3pes[3] = 0xC0;
+    /* packet_length = flags(2)+hdrlen(1)+payload(32) = 35; без
+     * необязательного заголовка payload начинается с индекса 9. */
+    mp3pes[4] = 0x00; mp3pes[5] = 35;
+    mp3pes[6] = 0x80; mp3pes[7] = 0x00; mp3pes[8] = 0x00;
+    const size_t mp3_at = 9U;
+    mp3pes[mp3_at + 0] = 0xFF; mp3pes[mp3_at + 1] = 0xFB;  /* MP3 sync */
+    memset(mp3pes + mp3_at + 2, 0x33, 30);
+    n += ts_packet(buf + n, 0x0101, true, mp3pes, mp3_at + 2U + 30U);
+
+    ring_reset();
+    omnia_hls_seg_begin_ts(&ctx);
+    feed_all(&ctx, buf, n, &ss);
+    assert(ctx.ts_audio_pid == 0x0101U);
+    assert(g_out_len == 32U);
+    assert(g_out[0] == 0xFF && g_out[1] == 0xFB);
+}
+
+/* ADTS: channelConfiguration 6 (5.1) упаковывается в 13 бит кадра. */
+static void test_adts_channel_51(void)
+{
+    uint8_t init[512];
+    const size_t init_n = make_init(init);
+    uint8_t seg[512];
+    const size_t seg_n = make_media(seg);
+
+    omnia_hls_mp4_session_t ss;
+    omnia_hls_mp4_session_init(&ss);
+    omnia_hls_seg_ctx_t ctx;
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, true);
+    feed_all(&ctx, init, init_n, &ss);
+    omnia_hls_mp4_parse_init(&ss, ctx.pre, ctx.pre_len);
+    assert(ss.codec == OMNIA_HLS_MP4_AAC);
+
+    /* Станция объявила 5.1 (channelConfiguration 6). */
+    ss.adts_ch = 6U;
+    ring_reset();
+    omnia_hls_seg_begin(&ctx, true, false);
+    feed_all(&ctx, seg, seg_n, &ss);
+    assert(g_out_len == 201U);
+    const uint8_t *h = g_out;
+    assert(h[0] == 0xFF && (h[1] & 0xF6) == 0xF0);
+    const uint32_t ch =
+        (uint32_t)((((h[2] & 0x01U) << 2) | ((h[3] >> 6) & 0x03U)));
+    assert(ch == 6U);   /* channelConfiguration 6 (5.1) в ADTS */
+}
+
 int main(void)
 {
     test_box_payload_forms();
@@ -420,6 +716,9 @@ int main(void)
     test_adts_wrapping_and_chunking();
     test_moof_overflow_passthrough();
     test_two_mdats_one_chunk();
+    test_flac_streaminfo_header();
+    test_mpeg_ts_demux();
+    test_adts_channel_51();
     printf("test_hls_seg: OK\n");
     return 0;
 }

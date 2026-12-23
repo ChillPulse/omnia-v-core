@@ -121,22 +121,12 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     }
     const uint32_t gate_target_ms = g_pcm_prebuffer.target_ms;
 
-    if (avail_frames < max_frames) {
-        /* Never splice a short PCM tail into a DMA block of silence: that
-         * produces an audible tempo/phase hiccup. Preserve every queued frame,
-         * send a complete silent block, and resume only at the raised threshold. */
-        /* Стабилизация 24/7 («пулемёт» 23 мс убран): короткое чтение —
-         * микро-задержка шины MSPI (Flash/PSRAM), пока в PSRAM-кольце ХОТЬ
-         * ЧТО-ТО есть. Гейт закрывается только при РЕАЛЬНОМ опустошении
-         * (avail_frames == 0): тогда note_underrun включает полную
+    if (avail_frames == 0U) {
+        /* РЕАЛЬНОМ опустошении (avail == 0): note_underrun включает полную
          * перебуферизацию (плавная восстановительная цель 600–700 мс
          * полноценной подушки) — и до неё гейт молчит, без чередования
-         * «зырь-зырь» по 23 мс. used_frames > 0 при закрытом гейте
-         * сюда не попадает: try_start его не пустит. */
-        if (avail_frames > 0U) {
-            xSemaphoreGive(g_ring_lock);
-            return 0U;
-        }
+         * «зырь-зырь». used_frames > 0 при закрытом гейте сюда не попадает:
+         * try_start его не пустит. */
         omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);
         const uint32_t underrun_target_ms = g_pcm_prebuffer.target_ms;
         xSemaphoreGive(g_ring_lock);
@@ -146,7 +136,15 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
         if (gate_closed) *gate_closed = true;
         return 0U;
     }
-    const size_t to_read = max_frames;
+    /* Гейт открыт и в кольце ЕСТЬ кадры: читаем всё доступное (частичное
+     * чтение ≤ max). Никаких нулей в тот же блок (Never splice — фидер
+     * пишет чистый кусок ровно на got кадров): раньше короткое чтение
+     * сохраняло кадры в кольце и отдавало фидеру тишину — выходной пул
+     * I2S заполнялся нулями вместо реальных кадров, и на волнах скорости
+     * (SECTOR) подушка проваливалась. Теперь фидер добивает DMA
+     * неразрывными кусками, пока кольцо не опустеет до закрытия гейта. */
+    const size_t to_read = (avail_frames < max_frames) ? avail_frames
+                                                       : max_frames;
     omnia_pcm_prebuffer_note_success(&g_pcm_prebuffer, to_read);
     /* Вся обёрточная математика чтения — в omnia_pcm_ring_read: единый
      * источник used/free для записи и чтения (живой тест дефекта «счётчик
@@ -350,6 +348,10 @@ static void core1_i2s_feeder_task(void *arg)
         xSemaphoreGive(g_ring_lock);
         /* Шаг фейда всегда соответствует текущей Fs (44100/48000). */
         omnia_fade_set_rate(&g_fade, fs_hz);
+        /* Сколько стереофреймов реально уходит в DMA этим куском: полный
+         * блок для тишины/тона, ровно `got` для частичного чтения кольца
+         * (кадры не подмешиваются с нулями — чистый неразрывный кусок). */
+        size_t feed_frames = I2S_FEED_CHUNK_FRAMES;
         if (!tone_en) {
             if (silence > 0U) {
                 /* Keep the entire feeder block silent during Fs settling; do
@@ -366,11 +368,12 @@ static void core1_i2s_feeder_task(void *arg)
                 const size_t got = pcm_ring_pop(block, I2S_FEED_CHUNK_FRAMES,
                                                 &block_generation,
                                                 &gate_opened, &gate_closed);
-                if (got < I2S_FEED_CHUNK_FRAMES) {
-                    memset(&block[got * 2U], 0,
-                           (I2S_FEED_CHUNK_FRAMES - got) * 2U * sizeof(int32_t));
-                }
                 if (got > 0U) {
+                    /* Частичное чтение (кольцо неполное): пишем ТОЛЬКО
+                     * реальные кадры — выходной пул I2S добивается
+                     * неразрывными кусками, пока в PCM-кольце есть frames
+                     * (нули в этот блок не подкладываются). */
+                    feed_frames = got;
                     /* Открытие гейта и каждый реальный кадр — fade-in 0 -> 1.0
                      * (на старте/после очистки кольца gain и так 0). */
                     if (gate_opened) omnia_fade_gate_open(&g_fade);
@@ -382,9 +385,9 @@ static void core1_i2s_feeder_task(void *arg)
                      * MUTE); settle-пауза PLL стартует только после него. */
                     omnia_fade_silence(&g_fade, block, I2S_FEED_CHUNK_FRAMES);
                 }
-                /* got == 0 и гейт открыт: короткое чтение (микро-задержка
-                 * MSPI) — прежние чистые нули без фейда, чтобы амплитуда
-                 * не «дышала» на каждой задержке шины. */
+                /* got == 0 без флагов гейта больше не бывает: поп отдаёт
+                 * частичные кадры при открытом гейте и0 + gate_closed при
+                 * реальном опустошении (см. pcm_ring_pop). */
             }
         } else {
             /* Тестовый тон обходит фейд; сбрасываем состояние, чтобы после
@@ -427,9 +430,11 @@ static void core1_i2s_feeder_task(void *arg)
         portEXIT_CRITICAL(&g_tone_lock);
 
         /* A timeout may accept only part of a block. Retry that suffix before
-         * popping more PCM; dropping it would advance the stream's tempo. */
+         * popping more PCM; dropping it would advance the stream's tempo.
+         * Размер куска — feed_frames (частичное чтение кольца пишется
+         * целиком, без хвоста нулей). */
         size_t offset = 0U;
-        const size_t block_bytes = I2S_FEED_CHUNK_FRAMES * 2U * sizeof(int32_t);
+        const size_t block_bytes = feed_frames * 2U * sizeof(int32_t);
         while (offset < block_bytes) {
             portENTER_CRITICAL(&g_tone_lock);
             const bool rate_changed = fs_hz != g_fs_hz;
@@ -531,8 +536,11 @@ esp_err_t omnia_audio_i2s_init(omnia_static_pools_t *pools, uint32_t initial_fs_
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(g_tx_chan, &std_cfg));
     ESP_ERROR_CHECK(i2s_channel_enable(g_tx_chan));
 
-    /* Жёстко закрепляем задачу отдачи аудио за Core 1 с высоким приоритетом 22 */
-    if (xTaskCreatePinnedToCore(core1_i2s_feeder_task, "omnia_i2s_tx", 4096, NULL, 22, NULL, 1) != pdPASS) {
+    /* Жёсткое правило живого эфира: фидер I2S на Core 1 с приоритетом
+     * строго выше omnia_decode и httpd (configMAX_PRIORITIES - 2) — выходной
+     * пул DMA добивается непрерывно, декодер не перехватывает у него Core 1. */
+    if (xTaskCreatePinnedToCore(core1_i2s_feeder_task, "omnia_i2s_tx", 4096,
+                                NULL, configMAX_PRIORITIES - 2, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "Не удалось создать задачу I2S TX");
         return ESP_ERR_NO_MEM;
     }

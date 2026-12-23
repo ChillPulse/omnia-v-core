@@ -265,15 +265,17 @@
     color:#0d1114; -webkit-text-stroke:0.35px currentColor}
   .track-row{display:flex;align-items:center;justify-content:center;gap:10px;
     margin-bottom:2px}
-  /* §Часть4: логотип станции «Сейчас играет» — строго 56×56, скруглённые
-     углы, подложка из палитры темы; изображение целиком в рамке (cover). */
-  .now-logo{flex:0 0 56px;width:56px;height:56px;min-width:56px;
-    border-radius:12px;overflow:hidden;background:var(--card2);
-    border:1px solid var(--line);display:flex;align-items:center;justify-content:center}
-  .now-logo img{width:100%;height:100%;object-fit:cover;display:block}
-  .now-logo img[hidden]{display:none}
-  .now-logo .logo-mono{width:100%;height:100%;display:block}
-  .now-logo .logo-mono[hidden]{display:none}
+  /* §Часть4/ревизия: логотип станции — внутри большого квадрата обложки.
+     object-fit:contain + мягкие поля; нежное фоновое свечение в цвет
+     логотипа (--logo-accent). Скрыт → чистая карточка art-fb. */
+  .art{position:relative}
+  .art .art-fb{display:block}
+  .art #pLogoImg{position:absolute;inset:0;width:100%;height:100%;
+    box-sizing:border-box;padding:14%;object-fit:contain;border-radius:14px;
+    background:rgba(56,189,248,.14);
+    background:radial-gradient(circle at 50% 48%,
+      color-mix(in srgb, var(--logo-accent) 20%, transparent), transparent 70%)}
+  .art #pLogoImg[hidden]{display:none}
   .track-row .track{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
     white-space:nowrap;margin-bottom:0}
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
@@ -654,20 +656,17 @@
     </div>
   </section>
   <div class="player">
-    <div class="art">OMNIA · NOW PLAYING</div>
+    <!-- §Часть4/ревизия: логотип станции живёт ВНУТРИ большого квадрата
+         обложки (object-fit:contain, мягкие поля, нежное свечение); у строки
+         заголовка никаких иконок — только чистая бегущая строка. Fallback
+         при отсутствии/ошибке — исходная карточка «OMNIA · NOW PLAYING»
+         без плейсхолдер-глифов. Логотип чисто браузерный (localStorage +
+         radio-browser), через MCU не ходит. -->
+    <div class="art" id="pArt">
+      <span class="art-fb" id="pArtFallback">OMNIA · NOW PLAYING</span>
+      <img id="pLogoImg" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
+    </div>
     <div class="track-row">
-      <!-- §Часть4: логотип станции 56×56 — чисто браузерный (localStorage
-           + radio-browser), через MCU не ходит; fallback — вектор-монограмма
-           OMNIA (inline-SVG, цвета темы --logo-fg/--logo-accent). -->
-      <div class="now-logo" id="pLogo">
-        <img id="pLogoImg" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
-        <svg id="pLogoMono" class="logo-mono" viewBox="0 0 48 48" role="img" aria-label="OMNIA">
-          <circle cx="24" cy="24" r="15" fill="none" stroke="var(--logo-fg)" stroke-width="3.5"/>
-          <circle cx="24" cy="24" r="5.5" fill="var(--logo-accent)"/>
-          <path d="M24 5.5v5M24 37.5v5M5.5 24h5M37.5 24h5" stroke="var(--logo-fg)"
-                stroke-width="2.5" stroke-linecap="round"/>
-        </svg>
-      </div>
       <div class="track" id="pTrack">—</div>
       <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
     </div>
@@ -922,20 +921,20 @@
               aria-expanded="false" aria-controls="lufsHelp"
               aria-label="Справка: авто-уровень громкости (LUFS)">i</button>
     </div>
-    <div class="help-body" id="lufsHelp" hidden>Целевой уровень −18.0 LUFS
-      по рекомендации ITU-R BS.1770: замер берёт три окна по 1.5 с и
-      использует медиану — случайная тишина или всплеск в одном окне итог
-      не портят. Готовая поправка применяется прямо в вычислительном цикле
-      выделенного ядра DSP, а не ползунком: пользовательская регулировка
-      громкости и динамический диапазон записи сохраняются полностью.
-      Уже откалиброванные станции (включая точные 0.0 дБ) повторно не
-      измеряются и сразу играют с сохранённой поправкой. «Автоскан LUFS» —
-      по очереди проигрывает некалиброванные станции плейлиста и сохраняет
-      их поправки; «Быстрый скан доступности + LUFS» — одним проходом
-      проверяет доступность станций и меряет LUFS только там, где эфир
-      реально идёт; «Пересканировать текущую» — если в начале замера
-      попалась тихая речь или пауза. Сбросить замер — кнопка × рядом с
-      бейджем громкости.</div>
+    <div class="help-body" id="lufsHelp" hidden>Забудьте о резких скачках
+      громкости при переключении между тихими джазовыми потоками и
+      пережатым клубным эфиром. OMNIA измеряет реальную воспринимаемую
+      громкость по вещательному стандарту ITU-R BS.1770 (целевой уровень
+      −18,0 LUFS): анализирует три отрезка по 1,5 секунды и берёт
+      устойчивую медиану, отсеивая паузы и случайные всплески. Поправка
+      рассчитывается напрямую внутри выделенного ядра DSP — ваш регулятор
+      громкости остаётся на месте, а динамика записи не сжимается. Станция
+      измеряется один раз (включая точный уровень 0,0 дБ) и при следующих
+      запусках сразу звучит ровно. «Автоскан LUFS» выравнивает ещё не
+      проверенные станции, «Быстрый скан доступности + LUFS» дополнительно
+      отмечает неработающие ссылки, «Пересканировать текущую» выручает,
+      если при первом замере шла тихая речь или заставка, а кнопка ×
+      рядом с поправкой сбрасывает замер.</div>
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
@@ -1069,17 +1068,18 @@
               aria-expanded="false" aria-controls="bufHelp"
               aria-label="Справка: три буфера тракта">i</button>
     </div>
-    <div class="help-body" id="bufHelp" hidden>Три независимых контура
-      буферизации тракта: (1) входной контур потока — сжатое кольцо в
-      буферной памяти стримера держит данные сокета и переживает простоя
-      сервера; (2) главный контур PCM — глубина подбирается автоматически
-      по битрейту и формату потока (800 / 1500 / 1400→2400 мс) и
-      сглаживает неравномерность эфира; (3) изолированный аппаратный
-      выходной контур (~150 мс) питает сам аппаратный выходной контур и
-      не зависит ни от сети, ни от двух предыдущих контуров. Для локального
-      хранения порог делается коротким — перемотка стартует мгновенно, а
-      для источников реального времени выбирается минимально возможная
-      задержка.</div>
+    <div class="help-body" id="bufHelp" hidden>Создан для того, чтобы
+      музыка не спотыкалась на дальних серверах, мобильном интернете и
+      стыках HLS-сегментов. Аудиотракт опирается на три независимых
+      контура: входной потоковый буфер принимает данные из сети без пауз
+      и простоя соединения; основной буфер готового аудио хранит
+      многосекундный запас и сам подстраивает глубину старта под характер
+      потока (800 мс для лёгких станций, 1500 мс для 256–320 кбит/с и
+      1400 → 2400 мс для Lossless FLAC с мягким расширением при провалах
+      сети); изолированный выходной контур (~150 мс) защищает поток от
+      любых фоновых задач. Для локальных накопителей порог автоматически
+      сокращается ради мгновенной перемотки, а для входов реального
+      времени остаётся минимальным, чтобы не добавлять задержку.</div>
     <div>Глубина буфера при старте и восстановлении</div>
     <select id="radioBufferSel" class="setting-sel" aria-label="Сетевой буфер радио">
       <option value="auto" selected>Авто (по потоку, по умолчанию)</option>
@@ -1107,11 +1107,11 @@
     <div class="note" style="margin:0 0 10px">Только стенд без усилителя. Тон 1 кГц, −12 dBFS, автостоп по таймауту.</div>
 
     <div class="gen">
-      <div class="gen-head"><span>Внутренний тон AT32</span>
+      <div class="gen-head"><span>Внутренний тон · ядро DSP</span>
         <span class="badge" id="at32ToneBadge">—</span></div>
       <div class="note" style="margin:0 0 9px">Синус генерирует само аудиоядро
-        (<code>OMNIA_SRC_INTERNAL_TONE</code>) — проверка ЦАПа и тракта без ESP32
-        в сигнальном пути.</div>
+        (<code>OMNIA_SRC_INTERNAL_TONE</code>) — проверка ЦАПа и тракта без
+        аудиотракта в сигнальном пути.</div>
       <div class="btns">
         <button id="at32ToneBtn">Внутренний тон</button>
       </div>
@@ -1119,11 +1119,11 @@
     </div>
 
     <div class="gen" style="margin-top:12px">
-      <div class="gen-head"><span>Сквозной тестовый тон ESP32 → AT32</span>
+      <div class="gen-head"><span>Сквозной тестовый тон · аудиотракт → ядро DSP</span>
         <span class="badge" id="toneInfo">—</span></div>
-      <div class="note" style="margin:0 0 9px">Тон подаёт ESP32 по I2S и он звучит
-        ровно столько, сколько разрешил таймаут — проверка всей цепочки от
-        источника до усилителя.</div>
+      <div class="note" style="margin:0 0 9px">Тон подаёт аудиотракт по I2S и он
+        звучит ровно столько, сколько разрешил таймаут — проверка всей цепочки
+        от источника до усилителя.</div>
       <div class="btns">
         <button id="toneBtn">Сквозной тон (10 с)</button>
         <!-- §Часть2.3: MUTE переехал сюда из транспортного ряда — сосед
@@ -1601,12 +1601,12 @@ function render(){
   $("at32ToneBadge").textContent = on ? (at32 ? "звучит" : "выключен") : "—";
   $("at32ToneBadge").classList.toggle("warn", false);
   $("at32ToneBtn").textContent = at32 ? "Остановить (вернуть стример)"
-                                      : "Внутренний тон AT32";
+                                      : "Внутренний тон · ядро DSP";
   $("at32ToneBtn").disabled = !on;
   $("at32ToneBtn").classList.toggle("sel", at32);
   $("at32ToneNote").textContent = at32
     ? "Синус генерирует аудиоядро; возврат — кнопкой или выбором входа «Network» на главной."
-    : "Синус генерирует само аудиоядро — проверка ЦАПа без ESP32 в пути сигнала.";
+    : "Синус генерирует само аудиоядро — проверка ЦАПа без аудиотракта в пути сигнала.";
 
   renderPlayer();
   renderDsp();
@@ -1775,8 +1775,11 @@ function stationLogoFetch(url){
 }
 function stationLogoApply(force){
   const img = $("pLogoImg");
-  const mono = $("pLogoMono");
-  if (!img || !mono) return;
+  const fb = $("pArtFallback");
+  if (!img || !fb) return;
+  /* Чистая карточка «OMNIA · NOW PLAYING» — fallback при отсутствии
+   * логотипа, ошибке загрузки и вне эфира; никаких плейсхолдер-глифов. */
+  const showCard = () => { img.hidden = true; fb.hidden = false; };
   const data = radioData || {};
   const url = radioIsHttpUrl(data.requested_url || data.url || "")
     ? (data.requested_url || data.url)
@@ -1784,37 +1787,32 @@ function stationLogoApply(force){
         ? radioLastSelection.url : "");
   if (!url){
     pLogoUrl = "";
-    img.hidden = true;
-    mono.hidden = false;
+    showCard();
     return;
   }
   if (!force && url === pLogoUrl) return;
   pLogoUrl = url;
   if (!stationLogoHas(url)){
-    /* Нет записи — вектор-монограмма + ОДИН byurl-запрос (кэш и пустой). */
-    img.hidden = true;
-    mono.hidden = false;
+    /* Нет записи — чистая карточка + ОДИН byurl-запрос (кэш и пустой). */
+    showCard();
     stationLogoFetch(url);
     return;
   }
   const icon = stationLogoCache[url];
   if (!icon){
-    img.hidden = true;
-    mono.hidden = false;      /* в кэше: favicon отсутствует */
+    showCard();                /* в кэше: favicon отсутствует */
     return;
   }
-  /* Иконка есть: mono, пока картинка не загрузится; ошибка → mono + очистка. */
-  img.hidden = true;
-  mono.hidden = false;
+  /* Иконка есть: карточка, пока картинка не загрузится; ошибка → карточка. */
+  showCard();
   img.onload = () => {
     if (pLogoUrl !== url) return;
     img.hidden = false;
-    mono.hidden = true;
+    fb.hidden = true;
   };
   img.onerror = () => {
     if (pLogoUrl !== url) return;
-    img.hidden = true;
-    mono.hidden = false;
+    showCard();
     stationLogoSet(url, "");   /* битая ссылка не должен повторяться */
   };
   img.src = icon;
@@ -2146,15 +2144,31 @@ async function radioRefresh(){
     render();
   } catch(e){ /* отдельный запрос статуса не влияет на управление DSP */ }
 }
+/* Последний УДАЧНО загруженный объект плейлиста: transient-сбой сети
+ * (null/пустой ответ) НЕ перезаписывает его — список не «исчезает» и не
+ * падает на null.items. Повторная загрузка — автоматически при реконнекте
+ * WebSocket (см. sock.onopen). */
+let radioFavoritesLoaded = false;
 async function radioFavoritesRefresh(){
+  let data = null;
   try {
-    const result = await api("/api/radio/favorites");
-    radioFavorites = Array.isArray(result.items) ? result.items : [];
+    data = await api("/api/radio/favorites");
+  } catch(e){ data = null; }
+  if (data && Array.isArray(data.items)){
+    radioFavorites = data.items;
+    radioFavoritesLoaded = true;
     radioPlaylistSyncCats();          /* §Часть3.3: жанры списка в шапке */
     radioFavoritesRender();
     if (radioSearchResults.length) radioRenderSearchResults();
     radioUpdateSelection();
-  } catch(e){ $("radioFavorites").textContent = "Плейлист пока недоступен: " + e.message; }
+    return;
+  }
+  /* Сбой/пустой ответ: последний удачный список сохраняем как есть;
+   * ошибка показывается только если НИ РАЗУ не удалось загрузить. */
+  if (!radioFavoritesLoaded){
+    $("radioFavorites").textContent =
+      "Плейлист пока недоступен: сервер не ответил";
+  }
 }
 /* Drag-and-drop плейлиста: pointerdown/pointermove/pointerup ловят и мышь,
  * и палец (touch-action:none на ручке ⋮⋮). Порядок уходит на сервер одной
@@ -3530,6 +3544,9 @@ function wsConnect(){
     ws = sock;
     wsConnected = true;
     render();
+    /* Реконнект WS = связь вернулась: автоматически повторяем загрузку
+     * плейлиста, если предыдущий запрос упал (см. radioFavoritesRefresh). */
+    void radioFavoritesRefresh();
   };
   sock.onmessage = ev => {
     if (scanQuiet()) return;    /* во время скана радио занято — не трогаем DOM */

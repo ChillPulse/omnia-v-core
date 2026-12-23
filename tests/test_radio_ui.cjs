@@ -155,14 +155,25 @@ assert(html.includes('limit=60&offset='), 'search fetches pages of 60');
 assert(html.includes('radioSearchLoading'), 'load-more re-entry guard exists');
 assert(html.includes('new IntersectionObserver'), 'infinite scroll observer');
 
-/* §Часть4: логотип станции в «Сейчас играет» — статические маркеры. */
-assert(html.includes('id="pLogoImg"') && html.includes('id="pLogoMono"'),
-  'player logo img + vector monogram fallback exist');
+/* §Часть4/ревизия: логотип станции — внутри большого квадрата обложки;
+   у строки заголовка никаких иконок. Статические маркеры. */
+assert(html.includes('id="pLogoImg"') && html.includes('id="pArtFallback"'),
+  'player logo img + clean cover-card fallback exist');
+assert(html.includes('id="pArt"'), 'logo lives in the big cover square');
 assert(html.includes('loading="lazy"') && html.includes('referrerpolicy="no-referrer"'),
   'logo img is lazy and sends no referrer');
 assert(html.includes('omnia.stationLogos'), 'logo cache key is omnia.stationLogos');
 assert(html.includes('/json/stations/byurl?'), 'existing stations resolve favicon via byurl');
-assert(html.includes('width:56px;height:56px'), 'logo box is 56x56');
+assert(html.includes('object-fit:contain'), 'logo contained with soft padding');
+assert(!html.includes('id="pLogoMono"'), 'no monogram glyph in the player');
+assert(!html.includes('now-logo'), 'no now-logo box in the player');
+/* Строка заголовка: только бегущая строка и «+». */
+const trackRow = html.slice(html.indexOf('class="track-row"'),
+                             html.indexOf('class="artist"'));
+assert(!trackRow.toLowerCase().includes('logo') && !trackRow.includes('✕'),
+  'track title row has no logo or close icon');
+assert(html.includes('id="pArtFallback"') && html.includes('OMNIA · NOW PLAYING'),
+  'clean original card as fallback (no placeholder glyphs)');
 assert(html.includes('favicon: String(station.favicon || "")'),
   'favicon field is client-side only in radioMapStation');
 assert(html.includes('if (favicon) stationLogoSet(url, favicon);'),
@@ -484,11 +495,11 @@ vm.runInContext(`(async () => {
     requested_url:'https://logo.example/b'};
   stationLogoApply(true);
   assert.equal($('pLogoImg').hidden, true, 'img hidden when favicon is empty');
-  assert.equal($('pLogoMono').hidden, false, 'monogram fallback shown without favicon');
+  assert.equal($('pArtFallback').hidden, false, 'clean card shown without favicon');
   stationLogoApply(false);
   radioData = {state:'stopped'};
   stationLogoApply(true);
-  assert.equal($('pLogoMono').hidden, false, 'monogram shown when playback stopped');
+  assert.equal($('pArtFallback').hidden, false, 'clean card shown when playback stopped');
   /* byurl-путь не падает без fetch (стаб) и позитивно кэшируется. */
   stationLogoSet('https://logo.example/c', 'https://icon.example/y.png');
   assert.equal(stationLogoCache['https://logo.example/c'],
@@ -503,5 +514,5 @@ vm.runInContext(`(async () => {
   setMarquee($('pTrack'), 'Длинное имя станции · live');
   assert.equal($('pTrack').children.length, 1, 'same text does not rewrap');
 
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции 56×56 + кэш favicon, финальный UX: вектор-логотип, 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,12 +1,19 @@
 #ifndef OMNIA_HLS_SEG_H
 #define OMNIA_HLS_SEG_H
 
-/* Извлечение аудио из HLS-сегментов (init EXT-X-MAP и media .m4s/.mp4):
+/* Извлечение аудио из HLS-сегментов (init EXT-X-MAP и media .m4s/.mp4/.ts):
  *  - три формы размера ISO BMFF: обычный uint32_t size >= 8, 64-битный
  *    size == 1 (uint64_t largesize в следующих 8 байтах) и size == 0
  *    (mdat до конца HTTP-ответа сегмента);
  *  - ADTS-wrapping сэмплов mdat по размерам из trun/stsz (AAC-плагин
- *    принимает только ADTS-поток);
+ *    принимает только ADTS-поток); channelConfiguration 1..7 (включая
+ *    6 = 5.1) уходит в7-байтовый ADTS-заголовок как есть;
+ *  - fMP4 FLAC: STREAMINFO из stsd→fLaC→dfLa один раз перед первым
+ *    медиасегментом (и после DISCONTINUITY) пишется в кольцо42-байтовым
+ *    префиксом "fLaC" + метадата-block + STREAMINFO;
+ *  - MPEG-TS (.ts): лёгкий демуксер — синхробайт0x47 с шагом188,
+ *    PAT→PMT, аудио-PID AAC ADTS 0x0F / MP3 0x03,0x04 → PES payload
+ *    в сжатое кольцо;
  *  - сырой аудиопоток без moof/mdat (fLaC, OggS, ADTS 0xFFF) и сегменты
  *    с moof больше OMNIA_HLS_PRE_CAP переключаются в прямой pass-through
  *    в кольцо без потери уже прочитанных байт.
@@ -45,11 +52,17 @@ typedef struct {
     omnia_hls_mp4_codec_t codec;
     uint8_t adts_profile;   /* object_type - 1 */
     uint8_t adts_freq;      /* частотный индекс ADTS */
-    uint8_t adts_ch;        /* каналы */
+    uint8_t adts_ch;        /* каналы 1..7 (6 = 5.1) — в ADTS как есть */
     uint32_t stsz_fixed;    /* фиксированный размер сэмпла (fallback trun) */
     uint32_t stsz_count;
     uint32_t stsz_var[OMNIA_HLS_MAX_SAMPLES];
     size_t stsz_var_count;
+    /* fMP4 FLAC (RFC9639):34-байтовый STREAMINFO из stsd→fLaC→dfLa;
+     * flac_header_sent —42-байтовый префикс уже уходил в кольцо (сбрасывается
+     * переинициализацией сессии после DISCONTINUITY). */
+    uint8_t streaminfo[34];
+    bool has_streaminfo;
+    bool flac_header_sent;
 } omnia_hls_mp4_session_t;
 
 /* Контекст одного сегмента (memset на каждый fetch). */
@@ -73,6 +86,14 @@ typedef struct {
     size_t sample_pos;      /* байт сэмпла уже записано */
     uint32_t trun_sizes[OMNIA_HLS_MAX_SAMPLES];
     size_t trun_count;
+    /* MPEG-TS (.ts): лёгкий демуксер — синхро0x47/шаг188, PAT→PMT,
+     * аудио-PID (AAC ADTS0x0F / MP3 0x03,0x04), сборка пакета188 Б. */
+    bool ts;
+    bool ts_synced;
+    uint16_t ts_pmt_pid;    /* 0 — PAT ещё не разобран */
+    uint16_t ts_audio_pid;  /* 0 — PMT ещё не разобран */
+    uint8_t ts_pkt[188];
+    size_t ts_have;
     /* Телеметрия для однократного лога владельца. */
     uint32_t boxes_seen;
     uint32_t bytes_to_ring;
@@ -87,12 +108,16 @@ void omnia_hls_mp4_parse_init(omnia_hls_mp4_session_t *session,
                               const uint8_t *p, size_t n);
 /* Свежий контекст сегмента. */
 void omnia_hls_seg_begin(omnia_hls_seg_ctx_t *ctx, bool mp4, bool is_init);
+/* Свежий контекст MPEG-TS-сегмента (.ts): демуксер включён вместо BMFF. */
+void omnia_hls_seg_begin_ts(omnia_hls_seg_ctx_t *ctx);
 /* Три формы размера ISO BMFF. false — заголовок неполон (ждём байты). */
 bool omnia_hls_box_payload(const uint8_t *hdr, size_t hdr_len,
                            uint64_t *payload_left, size_t *consumed);
-/* Один чанк тела сегмента → кольцо (write). false — ошибка записи/стоп. */
+/* Один чанк тела сегмента → кольцо (write). false — ошибка записи/стоп.
+ * session не-const: fMP4 FLAC помечает flac_header_sent после первого
+ * выпуска42-байтового префикса. */
 bool omnia_hls_seg_feed(omnia_hls_seg_ctx_t *ctx, const uint8_t *data, size_t len,
-                        const omnia_hls_mp4_session_t *session,
+                        omnia_hls_mp4_session_t *session,
                         omnia_hls_seg_write_fn write, void *user);
 
 #endif /* OMNIA_HLS_SEG_H */

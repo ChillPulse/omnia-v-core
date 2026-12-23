@@ -9,8 +9,11 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_spiffs.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "omnia_station_id.h" /* FNV-1a 64: ключ LUFS-sidecar по URL станции */
 #include "omnia_lufs.h"       /* OMNIA_LUFS_TRIM_*: рамки trim-записей */
@@ -47,6 +50,19 @@ static unsigned s_active_slot = 1U;
  * весь разбор/правку, а store_save/store_set_trim вкладываются внутрь. */
 static SemaphoreHandle_t s_lock;
 static StaticSemaphore_t s_lock_buffer;
+/* Дебаунс полного перезаписа списка во Flash (5000 мс): RAM-правка
+ * (move/star/remove/импорт) публикуется мгновенно, а слот пишет РОВНО
+ * один раз фоновая задача (tskIDLE_PRIORITY + 2, Core 0) — серия
+ * перестановок ↑/↓ не гоняет ~3.5-секундный rewrite на каждое нажатие. */
+#define RADIO_FAVORITES_FLUSH_DELAY_US (5000 * 1000)
+static volatile bool s_dirty;
+static esp_timer_handle_t s_save_timer;
+static TaskHandle_t s_flush_task;
+static void favorites_flush_task(void *arg);
+static void favorites_save_timer_cb(void *arg);
+static void favorites_shutdown_handler(void);
+static esp_err_t store_save_to(const omnia_radio_favorites_t *favorites,
+                               bool publish_ram);
 /* Состояние LUFS-sidecar — тоже в Octal PSRAM: нулевой рост внутреннего SRAM. */
 EXT_RAM_BSS_ATTR static uint32_t s_lufs_generation;
 EXT_RAM_BSS_ATTR static unsigned s_lufs_active_slot = 1U;
@@ -468,6 +484,27 @@ esp_err_t omnia_radio_favorites_store_init(void)
     ESP_LOGI(TAG, "loaded %u radio favorites (slot %u, generation %lu)",
              (unsigned)s_favorites.count, s_active_slot,
              (unsigned long)s_generation);
+    /* Фоновый сброс dirty: задача fav_flash (tskIDLE_PRIORITY + 2, Core 0)
+     * + одноразовый таймер дебаунса 5000 мс + shutdown-хендлер перезагрузки. */
+    if (!s_flush_task) {
+        if (xTaskCreatePinnedToCore(favorites_flush_task, "fav_flash", 4096,
+                                    NULL, tskIDLE_PRIORITY + 2,
+                                    &s_flush_task, 0) != pdPASS) {
+            s_flush_task = NULL;
+            ESP_LOGW(TAG, "favorites flush task not created; saves stay synchronous");
+        }
+    }
+    if (!s_save_timer) {
+        const esp_timer_create_args_t targs = {
+            .callback = favorites_save_timer_cb,
+            .name = "fav_save",
+        };
+        if (esp_timer_create(&targs, &s_save_timer) != ESP_OK) {
+            s_save_timer = NULL;
+            ESP_LOGW(TAG, "favorites debounce timer not created; saves stay synchronous");
+        }
+    }
+    (void)esp_register_shutdown_handler(favorites_shutdown_handler);
     return ESP_OK;
 }
 
@@ -518,7 +555,11 @@ esp_err_t omnia_radio_favorites_store_reload(void)
     return ok ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favorites)
+/* Запись списка в слот Flash + публикация поколения/слота/sidecar.
+ * publish_ram=false — фоновая запись по СНИМКУ: RAM-копия (s_favorites)
+ * уже содержит самое свежее состояние, перетирать её снимком нельзя. */
+static esp_err_t store_save_to(const omnia_radio_favorites_t *favorites,
+                               bool publish_ram)
 {
     if (!s_storage_ready || !s_loaded || !favorites) return ESP_ERR_INVALID_STATE;
     /* Валидация без копии: список приходит уже нормализованным (upsert/replace),
@@ -563,13 +604,14 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
         return ESP_FAIL;
     }
 
-    /* Публикация под мьютексом: копия в RAM, поколение/слот и наложение
+    /* Публикация под мьютексом: копия в RAM (только синхронный вызов —
+     * у фонового снимка RAM уже свежее), поколение/слот и наложение
      * sidecar (lufs_load читает файлы SPIFFS — конкурирует с lufs_save
      * декодера) должны атомарно увидеть читатели. Сама flash-запись выше
      * идёт без лока: структуру она не меняет, а блокировка на секунды
      * (сотни КиБ) остановила бы декодер. */
     omnia_radio_favorites_store_lock();
-    if (favorites != &s_favorites) s_favorites = *favorites;
+    if (publish_ram && favorites != &s_favorites) s_favorites = *favorites;
     s_generation = next_generation;
     s_active_slot = target_slot;
     /* Список мог прийти с маркерами INT8_MAX (replace-импорт) — заново
@@ -579,6 +621,83 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
     ESP_LOGI(TAG, "saved %u radio favorites (generation %lu)",
              (unsigned)s_favorites.count, (unsigned long)s_generation);
     return ESP_OK;
+}
+
+esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favorites)
+{
+    return store_save_to(favorites, true);
+}
+
+/* ---- Дебаунс Flash-записи: dirty-флаг + одноразовый таймер 5000 мс ---- */
+
+/* Фоновая запись: снимок списка под локом (мс), сам rewrite — вне лока,
+ * чтобы httpd-задача не ждала ~3.5 с на каждую правку. Единственный
+ * писатель файлов списка — эта задача (веб больше не зовёт store_save). */
+static void favorites_flush_now(void)
+{
+    if (!s_storage_ready || !s_loaded || !s_dirty) return;
+    s_dirty = false;
+    omnia_radio_favorites_store_lock();
+    omnia_radio_favorites_t *snap =
+        heap_caps_malloc(sizeof(*snap), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (snap) *snap = s_favorites;
+    omnia_radio_favorites_store_unlock();
+    if (!snap) {
+        /* PSRAM недоступна — пишем напрямую под локом (правки подождут). */
+        omnia_radio_favorites_store_lock();
+        (void)store_save_to(&s_favorites, false);
+        omnia_radio_favorites_store_unlock();
+        return;
+    }
+    const esp_err_t err = store_save_to(snap, false);
+    heap_caps_free(snap);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "deferred favorites save failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void favorites_flush_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        favorites_flush_now();
+    }
+}
+
+static void favorites_save_timer_cb(void *arg)
+{
+    (void)arg;
+    /* Только нотификация: запись (секунды) идёт в fav_flash, а не в
+     * esp_timer-задаче с её высоким приоритетом. */
+    if (s_flush_task) xTaskNotifyGive(s_flush_task);
+}
+
+void omnia_radio_favorites_store_mark_dirty(void)
+{
+    if (!s_storage_ready || !s_loaded) return;
+    s_dirty = true;
+    if (!s_save_timer || !s_flush_task) {
+        /* Таймер/задача не подняты — немедленно, как раньше. */
+        favorites_flush_now();
+        return;
+    }
+    (void)esp_timer_stop(s_save_timer);            /* перезапуск окна */
+    (void)esp_timer_start_once(s_save_timer, RADIO_FAVORITES_FLUSH_DELAY_US);
+}
+
+void omnia_radio_favorites_store_flush_if_dirty(void)
+{
+    if (!s_dirty) return;
+    if (s_save_timer) (void)esp_timer_stop(s_save_timer);
+    favorites_flush_now();
+}
+
+/* Перезагрузка/выключение: shutdown-хендлер esp_restart() принудительно
+ * сбрасывает dirty до потери питания (см. store_init). */
+static void favorites_shutdown_handler(void)
+{
+    omnia_radio_favorites_store_flush_if_dirty();
 }
 
 esp_err_t omnia_radio_favorites_store_set_trim(const char *url, int8_t half_db)
