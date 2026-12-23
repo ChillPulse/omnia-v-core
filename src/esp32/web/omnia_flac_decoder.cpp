@@ -136,7 +136,9 @@ bool save_ogg_pkt_tail(const uint8_t *data, size_t len)
         g_ogg_pkt_len = 0U;
         return false;
     }
-    std::memcpy(g_ogg_pkt_tail.get(), data, len);
+    /* memmove: источник может лежать ВНУТРИ самого буфера хвоста (доклейка
+     * разрезанного кадра — копия хвоста сам в себя со сдвигом). */
+    std::memmove(g_ogg_pkt_tail.get(), data, len);
     g_ogg_pkt_off = 0U;
     g_ogg_pkt_len = len;
     return true;
@@ -296,6 +298,8 @@ omnia_decoder_result_t decode_ogg(const uint8_t *in, size_t in_len,
         if ((pkt.is_bos || !g_header_ready) && pkt.data &&
             is_other_ogg_codec_bos(pkt.data, pkt.length)) {
             ogg_ptr()->reset();
+            g_ogg_pkt_off = 0U;   /* хвост чужого потока не доклеиваем */
+            g_ogg_pkt_len = 0U;
             if (pos == 0U) {
                 *consumed = 0U;
                 return OMNIA_DECODER_EOF;
@@ -325,6 +329,10 @@ omnia_decoder_result_t decode_ogg(const uint8_t *in, size_t in_len,
                 g_pending_off = 0U;
                 g_pending_frames = 0U;
             }
+            /* Новый логический поток: хвост разрезанного кадра прежнего
+             * потока к его первому пакету не доклеивается. */
+            g_ogg_pkt_off = 0U;
+            g_ogg_pkt_len = 0U;
             bool changed = false;
             if (!apply_stream_info(si, out_frames, format, &changed)) {
                 return g_format_sent ? OMNIA_DECODER_NEED_INPUT : OMNIA_DECODER_ERROR;
@@ -339,8 +347,16 @@ omnia_decoder_result_t decode_ogg(const uint8_t *in, size_t in_len,
         }
 
         if (pkt.is_bos) {
-            /* Неизвестный BOS: ждём корректный заголовок Ogg-FLAC. */
-            g_header_ready = false;
+            /* Неизвестный BOS (нестандартный заголовок не распознан):
+             *  - на уже активной сессии (g_header_ready == true) прежний
+             *    STREAMINFO (g_stream_info) остаётся fallback'ом и
+             *    g_header_ready НЕ сбрасывается — иначе поток замирает
+             *    в ожидании «идеального» BOS (по логу [DIAG] — до 6.5 с
+             *    DEC n=0 на живом эфире);
+             *  - заголовка ещё нет — ждём корректный BOS Ogg-FLAC.
+             * Хвост разрезанного кадра чужого логического потока — в мусор. */
+            g_ogg_pkt_off = 0U;
+            g_ogg_pkt_len = 0U;
             g_last_metadata = false;
             continue;
         }
@@ -369,25 +385,73 @@ omnia_decoder_result_t decode_ogg(const uint8_t *in, size_t in_len,
         }
 
         /* Аудиопакет Ogg-FLAC: обычно 1 пакет = 1 FLAC-кадр, но при упаковке
-         * нескольких кадров в один пакет сохраняем хвост в PSRAM. */
+         * нескольких кадров в один пакет сохраняем хвост в PSRAM.
+         * Разрезанный на границе ПАКЕТА кадр (FLAC_NEED_MORE на валидном
+         * sync 0xFFF8..0xFFFF) сохраняется в g_ogg_pkt_tail и доклеивается
+         * к началу следующего Ogg-пакета перед FLACDecodeFrame — остаток
+         * кадра больше не выбрасывается молча. */
+        const uint8_t *buf = pkt.data;
+        size_t buf_len = pkt.length;
+        if (g_ogg_pkt_off < g_ogg_pkt_len) {
+            uint8_t *tb = g_ogg_pkt_tail.get();
+            const size_t tlen = g_ogg_pkt_len - g_ogg_pkt_off;
+            if (!tb) {
+                g_ogg_pkt_off = 0U;
+                g_ogg_pkt_len = 0U;
+            } else if (g_ogg_pkt_tail.size() >= tlen + pkt.length) {
+                /* Буфер вмещает хвост + пакет: сдвигаем хвост в начало.
+                 * ps_ptr::alloc() НЕ сохраняет содержимое — не перераспределяем. */
+                std::memmove(tb, tb + g_ogg_pkt_off, tlen);
+                std::memcpy(tb + tlen, pkt.data, pkt.length);
+                buf = tb;
+                buf_len = tlen + pkt.length;
+                g_ogg_pkt_off = 0U;
+                g_ogg_pkt_len = buf_len;
+            } else {
+                /* Мал буфер: склейку собираем во временном PSRAM-буфере. */
+                uint8_t *tmp = static_cast<uint8_t *>(ps_malloc(tlen + pkt.length));
+                if (!tmp) return OMNIA_DECODER_ERROR;
+                std::memcpy(tmp, tb + g_ogg_pkt_off, tlen);
+                std::memcpy(tmp + tlen, pkt.data, pkt.length);
+                const bool grown = g_ogg_pkt_tail.alloc(tlen + pkt.length);
+                if (grown) {
+                    std::memcpy(g_ogg_pkt_tail.get(), tmp, tlen + pkt.length);
+                }
+                ps_free(tmp);
+                if (!grown) {
+                    g_ogg_pkt_off = 0U;
+                    g_ogg_pkt_len = 0U;
+                    return OMNIA_DECODER_ERROR;
+                }
+                buf = g_ogg_pkt_tail.get();
+                buf_len = tlen + pkt.length;
+                g_ogg_pkt_off = 0U;
+                g_ogg_pkt_len = buf_len;
+            }
+        }
+
+        /* Причина выхода из цикла кадров: 0 — конец пакета (окно < 6 Б),
+         * 1 — FLAC_NEED_MORE на валидном sync (кадр разрезан),
+         * 2 — sync не найден (мусор), 3 — битый кадр без продолжения. */
+        int tail_exit = 0;
         size_t pkt_off = 0U;
-        while (pkt_off + 6U <= pkt.length) {
-            if (pkt.data[pkt_off] != 0xFFU || (pkt.data[pkt_off + 1U] & 0xFEU) != 0xF8U) {
-                const size_t next = flac_sync_scan(pkt.data, pkt.length, pkt_off + 1U);
-                if (next >= pkt.length) break;
+        while (pkt_off + 6U <= buf_len) {
+            if (buf[pkt_off] != 0xFFU || (buf[pkt_off + 1U] & 0xFEU) != 0xF8U) {
+                const size_t next = flac_sync_scan(buf, buf_len, pkt_off + 1U);
+                if (next >= buf_len) { tail_exit = 2; break; }
                 pkt_off = next;
                 continue;
             }
             size_t frame_used = 0U;
             uint32_t blocksize = 0U;
             FLACFrameHeader_t hdr{};
-            const int8_t r = FLACDecodeFrame(pkt.data + pkt_off, pkt.length - pkt_off,
+            const int8_t r = FLACDecodeFrame(buf + pkt_off, buf_len - pkt_off,
                                              &frame_used, &g_stream_info, &hdr, &blocksize);
             if (r == FLAC_STOP) return OMNIA_DECODER_ERROR;
             if (r == FLAC_NONE && blocksize > 0U) {
                 const size_t tail_off = pkt_off + frame_used;
-                if (tail_off < pkt.length &&
-                    !save_ogg_pkt_tail(pkt.data + tail_off, pkt.length - tail_off)) {
+                /* len == 0 корректно чистит хвост (склейка потреблена целиком). */
+                if (!save_ogg_pkt_tail(buf + tail_off, buf_len - tail_off)) {
                     return OMNIA_DECODER_ERROR;
                 }
                 g_pending_off = 0U;
@@ -401,16 +465,40 @@ omnia_decoder_result_t decode_ogg(const uint8_t *in, size_t in_len,
                 }
                 return OMNIA_DECODER_NEED_OUTPUT;
             }
-            if (r == FLAC_NEED_MORE) break;
-            const size_t next = flac_sync_scan(pkt.data, pkt.length, pkt_off + 1U);
-            if (next >= pkt.length) break;
+            if (r == FLAC_NEED_MORE) { tail_exit = 1; break; }
+            const size_t next = flac_sync_scan(buf, buf_len, pkt_off + 1U);
+            if (next >= buf_len) { tail_exit = 3; break; }
             pkt_off = next;
         }
 
         /* Повреждённый/пустой пакет: терпимо пропускаем (как в Opus/Vorbis). */
         if (pkt.is_eos) {
+            /* Недокрученный кадр на EOS не доживёт — хвост бесполезен. */
             soft_reset_logical_stream();
             return OMNIA_DECODER_NEED_INPUT;
+        }
+        if (tail_exit == 1) {
+            /* Валидный sync, кадр не влез в пакет: сохраняем остаток. */
+            if (!save_ogg_pkt_tail(buf + pkt_off, buf_len - pkt_off)) {
+                return OMNIA_DECODER_ERROR;
+            }
+        } else if (tail_exit == 0 && pkt_off < buf_len && buf[pkt_off] == 0xFFU &&
+                   (buf_len - pkt_off < 2U ||
+                    (buf[pkt_off + 1U] & 0xFEU) == 0xF8U)) {
+            /* sync-начало кадра короче 6 Б (граница пакета) — держим. */
+            if (!save_ogg_pkt_tail(buf + pkt_off, buf_len - pkt_off)) {
+                return OMNIA_DECODER_ERROR;
+            }
+        } else if (tail_exit == 2 && buf_len > 0U && buf[buf_len - 1U] == 0xFFU &&
+                   buf_len - 1U >= pkt_off) {
+            /* Возможный sync, разрезанный границей пакета: 1 байт. */
+            if (!save_ogg_pkt_tail(buf + buf_len - 1U, 1U)) {
+                return OMNIA_DECODER_ERROR;
+            }
+        } else if (g_ogg_pkt_len > 0U) {
+            /* Мусор/битый кадр без продолжения — хвоста нет. */
+            g_ogg_pkt_off = 0U;
+            g_ogg_pkt_len = 0U;
         }
     } while (pos < in_len);
 
@@ -681,18 +769,30 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
         return OMNIA_DECODER_NEED_OUTPUT;
     }
 
-    /* 2. Додекодируем оставшиеся FLAC-кадры из многокадрового Ogg-пакета. */
+    /* 2. Додекодируем оставшиеся FLAC-кадры из многокадрового Ogg-пакета.
+     * Кадр, разрезанный концом пакета (FLAC_NEED_MORE на валидном sync),
+     * НЕ выбрасывается: хвост остаётся в g_ogg_pkt_tail и доклеивается
+     * decode_ogg() к следующему Ogg-пакету. */
     while (g_ogg_pkt_off < g_ogg_pkt_len) {
         const uint8_t *base = g_ogg_pkt_tail.get();
         const size_t rem = g_ogg_pkt_len - g_ogg_pkt_off;
-        if (!base || rem < 6U) {
+        if (!base) {
             g_ogg_pkt_off = g_ogg_pkt_len = 0U;
             break;
+        }
+        if (rem < 6U) {
+            break;   /* хвост короче заголовка кадра — ждём продолжения пакета */
         }
         if (base[g_ogg_pkt_off] != 0xFFU || (base[g_ogg_pkt_off + 1U] & 0xFEU) != 0xF8U) {
             const size_t next = flac_sync_scan(base, g_ogg_pkt_len, g_ogg_pkt_off + 1U);
             if (next >= g_ogg_pkt_len) {
-                g_ogg_pkt_off = g_ogg_pkt_len = 0U;
+                /* sync не найден: potential split-0xFF в хвосте держим,
+                 * остальное — мусор. */
+                if (base[g_ogg_pkt_len - 1U] == 0xFFU) {
+                    g_ogg_pkt_off = g_ogg_pkt_len - 1U;
+                } else {
+                    g_ogg_pkt_off = g_ogg_pkt_len = 0U;
+                }
                 break;
             }
             g_ogg_pkt_off = next;
@@ -721,12 +821,16 @@ static omnia_decoder_result_t omnia_flac_decode_chunk(void *ctx,
             return OMNIA_DECODER_NEED_OUTPUT;
         }
         if (r == FLAC_NEED_MORE) {
-            g_ogg_pkt_off = g_ogg_pkt_len = 0U;
-            break;
+            break;   /* кадр разрезан — хвост сохраняем для доклейки */
         }
+        /* FLAC_ERR: CRC/повреждение — ищем следующий sync в хвосте. */
         const size_t next = flac_sync_scan(base, g_ogg_pkt_len, g_ogg_pkt_off + 1U);
         if (next >= g_ogg_pkt_len) {
-            g_ogg_pkt_off = g_ogg_pkt_len = 0U;
+            if (base[g_ogg_pkt_len - 1U] == 0xFFU) {
+                g_ogg_pkt_off = g_ogg_pkt_len - 1U;
+            } else {
+                g_ogg_pkt_off = g_ogg_pkt_len = 0U;
+            }
             break;
         }
         g_ogg_pkt_off = next;

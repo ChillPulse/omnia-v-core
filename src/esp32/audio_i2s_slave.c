@@ -35,6 +35,7 @@ static SemaphoreHandle_t     g_i2s_lock       = NULL;
 static omnia_pcm_prebuffer_t g_pcm_prebuffer;
 static uint32_t              g_prebuffer_base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
 static bool                  g_prebuffer_auto;      /* «Авто (по потоку)» из Web-UI */
+static uint32_t              g_prebuffer_flac_ms;   /* подсказка Lossless >700 kbps */
 static bool                  g_pcm_write_enabled;
 static uint32_t              g_pcm_generation; /* protected by g_ring_lock */
 /* Микро-фейд 45 мс S-кривой (см. omnia_fade.h): состояние фидера Core 1. */
@@ -268,6 +269,17 @@ void omnia_audio_set_prebuffer_ms(uint32_t ms)
         return;
     }
     g_prebuffer_auto = false;
+    if (g_prebuffer_flac_ms) {
+        /* Ручной пресет фиксирует глубину — lossless-подсказка неактуальна. */
+        g_prebuffer_flac_ms = 0U;
+        if (g_ring_lock) {
+            xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+            omnia_pcm_prebuffer_set_flac_target_ms(&g_pcm_prebuffer, 0U);
+            xSemaphoreGive(g_ring_lock);
+        } else {
+            omnia_pcm_prebuffer_set_flac_target_ms(&g_pcm_prebuffer, 0U);
+        }
+    }
     prebuffer_apply_ms(omnia_pcm_prebuffer_clamp_ms(ms));
 }
 
@@ -277,6 +289,23 @@ void omnia_audio_set_prebuffer_auto_ms(uint32_t ms)
     const uint32_t clamped = omnia_pcm_prebuffer_clamp_ms(ms);
     if (clamped == g_prebuffer_base_ms) return; /* уже применено */
     prebuffer_apply_ms(clamped);
+}
+
+/* Подсказка Lossless FLAC >700 kbps (авто-режим): первый underrun сразу
+ * поднимает target_ms до полной цели 2400 мс вместо шага +50 мс. Кэш
+ * g_prebuffer_flac_ms отсекает захват семафора на каждом кадре. */
+void omnia_audio_set_prebuffer_flac_ms(uint32_t ms)
+{
+    if (!g_prebuffer_auto) ms = 0U; /* ручной пресет фиксирует глубину */
+    if (ms == g_prebuffer_flac_ms) return;
+    g_prebuffer_flac_ms = ms;
+    if (!g_ring_lock) {
+        omnia_pcm_prebuffer_set_flac_target_ms(&g_pcm_prebuffer, ms);
+        return;
+    }
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    omnia_pcm_prebuffer_set_flac_target_ms(&g_pcm_prebuffer, ms);
+    xSemaphoreGive(g_ring_lock);
 }
 
 bool omnia_audio_prebuffer_is_auto(void)

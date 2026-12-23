@@ -324,6 +324,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('"/api/radio"', web)
         self.assertIn('esp32/web/omnia_radio.c', cmake)
         self.assertIn('esp_http_client', cmake)
+        # §HLS: mp4-боксы/ADTS вынесены в omnia_hls_seg.c и покрыты
+        # хост-тестом (три формы размера, raw pass-through, ADTS).
+        self.assertIn('esp32/web/omnia_hls_seg.c', cmake)
+        hls_run = (ROOT / 'tests/run_host_tests.sh').read_text()
+        self.assertIn('test_hls_seg.c', hls_run)
+        self.assertIn('src/esp32/web/omnia_hls_seg.c', hls_run)
         # §Часть3.1: каталог грузит браузер напрямую, порциями по 60 станций
         # с ротацией зеркал all/de1/…/es1 (лимит 250 больше не используется).
         self.assertIn('.api.radio-browser.info', ui)
@@ -3024,6 +3030,49 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="lufsRescanBtn"', ui)
         self.assertIn('lufsRescanTimer', ui)
         self.assertIn('trim:127', ui)
+
+    def test_flagship_help_texts(self):
+        """§Часть5: справки LUFS и сетевого буфера — содержание по ТЗ
+        (BS.1770, медиана трёх окон, три контура буфера) и БЕЗ имён
+        микроконтроллеров/чипов (только «выделенное ядро DSP» и т.п.)."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+
+        def help_block(anchor):
+            start = ui.index(anchor)
+            return ui[start:ui.index('</div>', start)]
+
+        lufs = help_block('id="lufsHelp"')
+        buf = help_block('id="bufHelp"')
+        # LUFS: цель, стандарт, окна+медиана, цикл DSP без сдвига ползунка,
+        # калиброванные (в т.ч. 0.0 дБ) не пересчитываются, кнопки скана.
+        self.assertIn('Целевой уровень −18.0 LUFS', lufs)
+        self.assertIn('ITU-R BS.1770', lufs)
+        self.assertIn('три окна по 1.5 с', lufs)
+        self.assertIn('медиану', lufs)
+        self.assertIn('выделенного ядра DSP', lufs)
+        self.assertIn('динамический диапазон', lufs)
+        self.assertIn('точные 0.0 дБ', lufs)
+        self.assertIn('«Автоскан LUFS»', lufs)
+        self.assertIn('«Быстрый скан доступности + LUFS»', lufs)
+        self.assertIn('«Пересканировать текущую»', lufs)
+        self.assertIn('кнопка ×', lufs)
+        # Буфер: три контура, авто-глубина PCM, изолированный выходной,
+        # адаптация для локального хранения и реального времени.
+        self.assertIn('входной контур потока', buf)
+        self.assertIn('буферной памяти стримера', buf)
+        self.assertIn('главный контур PCM', buf)
+        self.assertIn('800 / 1500 / 1400→2400 мс', buf)
+        self.assertIn('~150 мс', buf)
+        self.assertIn('аппаратный', buf)
+        self.assertIn('локального', buf)
+        self.assertIn('перемотка стартует мгновенно', buf)
+        self.assertIn('реального времени', buf)
+        self.assertIn('минимально возможная', buf)
+        # Ни в одной справке — имён чипов/микроконтроллеров/памяти.
+        for block in (lufs, buf):
+            for chip in ('ESP32', 'AT32', 'Octal', 'PSRAM', 'DMA-SRAM',
+                         'xtensa', 'LX7', 'ESP-IDF'):
+                self.assertNotIn(chip, block, f'{chip} не должен быть в справке')
 
 if __name__ == '__main__':
     unittest.main()

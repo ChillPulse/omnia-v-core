@@ -52,6 +52,11 @@ typedef struct {
     uint32_t sample_rate_hz;
     uint32_t base_ms;       /* выбранный пользователем пресет (600/1500/2500) */
     uint32_t target_ms;     /* текущий порог (== base_ms на старте, далее base_ms + адаптация) */
+    /* Подсказка авто-режима для Lossless FLAC >700 kbps (0 = выключена):
+     * ПЕРВЫЙ underrun потока сразу поднимает target_ms до полной цели
+     * OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS (2400 мс) вместо мелкого шага
+     * +50 мс; пока подсказка активна, порог не опускается ниже неё. */
+    uint32_t flac_target_ms;
     uint32_t stable_frames;
     uint32_t underruns;
     bool     buffering;
@@ -69,6 +74,9 @@ void   omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample
  * гейт не закрывается (без щелчка) — новый порог вступит на следующем reset
  * или опустошении; в состоянии buffering порог обновляется сразу. */
 void   omnia_pcm_prebuffer_set_base_ms(omnia_pcm_prebuffer_t *gate, uint32_t base_ms);
+/* Подсказка Lossless-потока (0 = выключить): первый underrun сразу
+ * поднимает target_ms до ms (2400 мс для FLAC >700 kbps в авто-режиме). */
+void   omnia_pcm_prebuffer_set_flac_target_ms(omnia_pcm_prebuffer_t *gate, uint32_t ms);
 size_t omnia_pcm_prebuffer_target_frames(const omnia_pcm_prebuffer_t *gate);
 bool   omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available_frames);
 void   omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate);

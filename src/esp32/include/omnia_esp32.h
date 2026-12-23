@@ -105,6 +105,10 @@ size_t    omnia_audio_pcm_filled_frames(void);
  * потока тогда задаёт радио через set_prebuffer_auto_ms(). */
 void      omnia_audio_set_prebuffer_ms(uint32_t ms);
 void      omnia_audio_set_prebuffer_auto_ms(uint32_t ms);
+/* Подсказка Lossless-потока (>700 kbps) для авто-режима: первый underrun
+ * PCM-кольца сразу поднимает порог до ms (0 — выключить). Задаёт радио
+ * из задачи декодера по кодеку/битрейту кадра. */
+void      omnia_audio_set_prebuffer_flac_ms(uint32_t ms);
 bool      omnia_audio_prebuffer_is_auto(void);
 uint32_t  omnia_audio_get_prebuffer_ms(void);
 
