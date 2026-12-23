@@ -59,6 +59,16 @@ typedef struct {
 bool omnia_radio_favorites_set_star(omnia_radio_favorites_t *favorites,
                                     const char *url, bool starred);
 
+/* Единый нормализованный ключ URL для защиты от дублей при добавлении:
+ * http/https = один поток, хост в нижнем регистре, без завершающего '/';
+ * query сохраняется. out[cap] получает NUL-строку, 0 — ок, -1 — отказ
+ * (переполнение/не URL). */
+int omnia_radio_favorites_url_key(const char *url, char *out, size_t cap);
+/* Индекс записи с тем же нормализованным ключом, -1 — не найдено
+ * (сравниваются ключи обеих сторон; чистая функция, лок у caller). */
+int omnia_radio_favorites_find_url(const omnia_radio_favorites_t *favorites,
+                                   const char *url);
+
 /* Add/update by URL. Returns false for invalid data or a full list. */
 bool omnia_radio_favorites_upsert(omnia_radio_favorites_t *favorites,
                                   const char *name, const char *url);

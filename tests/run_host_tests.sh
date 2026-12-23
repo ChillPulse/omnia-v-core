@@ -214,7 +214,7 @@ gcc -O1 -g -fsanitize=address,undefined -std=c11 -Isrc/esp32/web \
   tests/test_resample.c -o /tmp/omnia-test-resample-san
 /tmp/omnia-test-resample-san
 
-echo "== Host: стартовый watchdog эфира (Stage-2: кап 10 с / окно 6 с) =="
+echo "== Host: стартовый watchdog эфира (Stage-2: кап 12–20 с от цели / окно 6 с) =="
 gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
   tests/test_start_watchdog.c -o /tmp/omnia-test-start-wd
 /tmp/omnia-test-start-wd

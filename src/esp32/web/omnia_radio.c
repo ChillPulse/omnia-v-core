@@ -28,7 +28,7 @@
 #include "omnia_pcm_prebuffer.h"
 #include "omnia_radio_pacing.h"      /* плавный pacing сокета и сброс Auto-Heal */
 #include "omnia_resample.h"          /* Stage-2: выход44,1/48 из любой Fs */
-#include "omnia_start_watchdog.h"    /* Stage-2: кап10 с / окно 6 с */
+#include "omnia_start_watchdog.h"    /* Stage-2: кап 12–20 с от цели / окно 6 с */
 #include "omnia_diag.h"              /* телеметрия [DIAG]/[DIAG-EVT] в UART */
 #include "omnia_lufs.h"              /* LUFS-автоуровень: K-weighting + trim */
 #include "omnia_web.h"               /* omnia_web_volume_db(): пользовательский ползунок */
@@ -63,8 +63,9 @@ static const char *TAG = "omnia_radio";
 #define RADIO_HTTP_READ_TIMEOUT_MS     1000U
 #define RADIO_HTTP_BUFFER_BYTES        16384
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
-/* Stage-2 (§5.4): жёсткий потолок старта и окно прогресса живут в
- * omnia_start_watchdog.h (OMNIA_START_TIMEOUT_US / OMNIA_STALL_WINDOW_US). */
+/* Stage-2 (§5.4): жёсткий потолок старта (функция цели буфера —
+ * omnia_start_timeout_us) и окно прогресса живут в
+ * omnia_start_watchdog.h (OMNIA_STALL_WINDOW_US). */
 /* Единый текст отказа сетевой фазы старта: первые аудио-байты (Radio locked)
  * не пришли за OMNIA_START_NET_BUDGET_US (8 с от входа в run_station). */
 #define RADIO_START_NET_FAIL_MSG \
@@ -246,13 +247,15 @@ static const omnia_decoder_ops_t *s_plugin_ops;
 static omnia_decoder_format_t s_plugin_format;
 /* Адаптивное окно FLAC-сессии (см. RADIO_FLAC_WINDOW_BASE_BYTES). */
 static bool s_flac_wide_window;
-/* Стартовый watchdog живёт между HTTP-поколениями (overall-потолок 10 с
- * переживает быстрые переподключения); полный init — в omnia_radio_play(). */
+/* Стартовый watchdog живёт между HTTP-поколениями (overall-потолок
+ * 12–20 с по активной цели буфера переживает быстрые переподключения);
+ * полный init — в omnia_radio_play(). */
 static omnia_start_wd_t s_start_wd;
 /* Радио-локация и сетевая фаза старта (см. OMNIA_START_NET_BUDGET_US):
  * s_net_phase_t0_us — вход в run_station (DNS/редиректы/TLS), s_radio_locked —
  * первые аудио-байты уже в сжатом кольце (только там заканчивается сетевой
- * бюджет; кап 10 с по традиции arm() стартует от первых декодируемых байтов). */
+ * бюджет; стартовый кап по традиции arm() стартует от первых
+ * декодируемых байтов). */
 static bool    s_radio_locked;
 static int64_t s_radio_locked_us;
 static int64_t s_net_phase_t0_us;
@@ -968,10 +971,11 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
  * разрешением дёшевы, реальный apply — только при смене кодека/битрейта.
  * §Часть1-финал (дальний Hi-Res, пакет «стабилизация живого эфира»):
  * в авто-режиме для FLAC >700 kbps воспроизведение ОТКРЫВАЕТСЯ сразу на
- * полной цели AUTO_FLAC_MS (4000 мс) — стартовый кап поднят до 16 с
- * (OMNIA_START_TIMEOUT_US), поэтому волны скорости на24-битных потоках
- * (SECTOR) больше не роняют подушку до u=1, а переподключение после TCP EOF
- * (Auto-Heal 0.9–3.0 с) проходит без опустошения PCM-кольца. */
+ * полной цели AUTO_FLAC_MS (4000 мс) — стартовый кап считается от этой же
+ * цели (omnia_start_timeout_us: 4000 мс → 20 с), поэтому волны скорости
+ * на 24-битных потоках (SECTOR) больше не роняют подушку до u=1, а
+ * переподключение после TCP EOF (Auto-Heal 0.9–3.0 с) проходит без
+ * опустошения PCM-кольца. */
 static void radio_auto_prebuffer_sync(void)
 {
     if (!omnia_audio_prebuffer_is_auto()) return;
@@ -1067,7 +1071,7 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
      * здесь (первый PCM-кадр) звук ещё НЕ пошёл: adaptive prebuffer-гейт
      * не пропустил кольцо в I2S. Ранний снимок капа на первом кадре как раз
      * и позволял BUFFERING-watchdog'у перехватывать старт (35-секундные
-     * циклы Auto-Heal на стенде) вместо единых 10 с. */
+     * циклы Auto-Heal на стенде) вместо единого стартового капа. */
 
     if (native_hz == hz) {
         /* Частоты совпали — ресамплер не нужен, пишем как есть. */
@@ -1221,8 +1225,9 @@ static void radio_decoder_task(void *arg)
     uint32_t id3_skip_remaining = 0U;
     /* Дедлайн buffering-watchdog: 0 = не взведён (аудит §7.1). */
     int64_t buffer_fill_deadline_us = 0;
-    /* Stage-2 §5.3/§5.4: пауза пропуска ID3 (не ест потолок 10 с) и база
-     * «без роста» — окно 6 с сбрасывается только от растущих PCM/сжатого. */
+    /* Stage-2 §5.3/§5.4: пауза пропуска ID3 (не ест стартовый потолок)
+     * и база «без роста» — окно 6 с сбрасывается только от растущих
+     * PCM/сжатого. */
     int64_t id3_pause_from_us = 0;
     size_t pcm_frames_prev = 0;
     size_t compressed_prev_used = 0;
@@ -1257,7 +1262,8 @@ static void radio_decoder_task(void *arg)
             s_session_codec = SESSION_UNKNOWN;
             s_hls_codec_hint = SESSION_UNKNOWN;   /* HLS-назначение старой сессии */
             memset(&s_plugin_format, 0, sizeof(s_plugin_format));
-            /* Быстрое переподключение (Auto-Heal) не сбрасывает общий кап10 с. */
+            /* Быстрое переподключение (Auto-Heal) не сбрасывает общий
+             * стартовый кап. */
             omnia_start_wd_restart_after_success(&s_start_wd);
             omnia_bitrate_reset(&bitrate);
             published_kbps = 0U;
@@ -1302,13 +1308,14 @@ static void radio_decoder_task(void *arg)
         ring_prev = available;
         if (current_stream_generation() != generation) continue;
         omnia_bitrate_set_icy(&bitrate, s_icy_bitrate_kbps);
-        /* Stage-2 §5.4: общий стартовый потолок 10 с от первого байта
-         * (не зависит от количества переподключений: кап переживает быстрые
-         * reconnect'и). Пропуск ID3-тега окно паузирует (shift ниже). */
+        /* Stage-2 §5.4: общий стартовый потолок (12–20 с по активной цели)
+         * от первого байта (не зависит от количества переподключений: кап
+         * переживает быстрые reconnect'и). Пропуск ID3-тега окно паузирует
+         * (shift ниже). */
         const int64_t now_wd = esp_timer_get_time();
         /* Этап 2.1: «устойчивый PLAYING» = PCM-поток открыт и adaptive
          * prebuffer-гейт уже пропустил кольцо в I2S (не буферизация). Только
-         * теперь: 1) стартовый кап10 с/окно 6 с сняты (старт завершён);
+         * теперь: 1) стартовый кап/окно 6 с сняты (старт завершён);
          * 2) включается штатный 5-попыточный Auto-Heal на обрывы эфира.
          * До этого момента стартом управляет ЕДИНСТВЕННЫЙ стартовый watchdog
          * (никаких параллельных 6-секундных циклов Auto-Heal). */
@@ -1322,12 +1329,16 @@ static void radio_decoder_task(void *arg)
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024U),
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
         }
-        /* Кап 10 с стартует от Radio locked (первые аудио-байты в кольце,
-         * после ID3-пропуска — тег не ест потолок), а НЕ от начала DNS/TLS:
-         * сетевая фаза живёт отдельным бюджетом OMNIA_START_NET_BUDGET_US. */
+        /* Стартовый кап (12–20 с по активной цели) стартует от Radio locked
+         * (первые аудио-байты в кольце, после ID3-пропуска — тег не ест
+         * потолок), а НЕ от начала DNS/TLS: сетевая фаза живёт отдельным
+         * бюджетом OMNIA_START_NET_BUDGET_US. */
         if (available > 0U && id3_skip_remaining == 0U)
             omnia_start_wd_arm(&s_start_wd, now_wd);
         if (id3_skip_remaining == 0U) {
+            /* Активная цель набора подушки задаёт потолок (auto-режим может
+             * поднять её до 4000 мс уже в ходе старта → кап 12 → 20 с). */
+            omnia_start_wd_set_target(&s_start_wd, omnia_audio_get_prebuffer_ms());
             omnia_start_wd_progress(&s_start_wd, omnia_audio_pcm_filled_frames(),
                                     compressed_ring_used(), now_wd);
             switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
@@ -1337,15 +1348,17 @@ static void radio_decoder_task(void *arg)
                         "Неподдерживаемый кодек: радиопоток не распознан (MP3/AAC/FLAC/Opus/Vorbis)");
                 } else {
                     char fail_msg[160];
+                    const unsigned timeout_s = (unsigned)(
+                        omnia_start_timeout_us(s_start_wd.target_ms) / 1000000LL);
                     snprintf(fail_msg, sizeof(fail_msg),
-                             "Старт эфира не удался: звук не пошёл за 10 с (кодек %s не вышел на порог)",
-                             session_codec_name(s_session_codec));
+                             "Старт эфира не удался: звук не пошёл за %u с (кодек %s не вышел на порог)",
+                             timeout_s, session_codec_name(s_session_codec));
                     fail_stream(generation, fail_msg);
                 }
                 continue;
             case OMNIA_WD_STALL:
                 if (omnia_start_wd_take_fast_reconnect(&s_start_wd)) {
-                    /* Ровно одно быстрое переподключение на старт: кап10 с
+                    /* Ровно одно быстрое переподключение на старт: потолок
                      * НЕ сбрасывается (reconnect не двигает session_start_us),
                      * окно прогресса начинается заново — дальше либо звук,
                      * либо EXPIRED/повторный STALL -> ERROR. */
@@ -1368,8 +1381,9 @@ static void radio_decoder_task(void *arg)
          * вечного BUFFERING (залипание). Пауза и идущий ID3-пропуск — не
          * зависание: дедлайн заново взводится после них.
          * Этап 2.1: на этапе ЗАПУСКА этот watchdog выключен (гейт
-         * start_completed) — стартом ровно 16 с владеет единый стартовый
-         * watchdog, а Auto-Heal сюда приходит только из уже играющего эфира. */
+         * start_completed) — стартом владеет единый стартовый
+         * watchdog (кап 12–20 с по цели), а Auto-Heal сюда приходит только
+         * из уже играющего эфира. */
         const bool buffering_stuck = s_start_wd.start_completed &&
             pcm_stream_ready && !s_paused &&
             id3_skip_remaining == 0U && omnia_audio_pcm_is_buffering();
@@ -1660,7 +1674,7 @@ static void radio_decoder_task(void *arg)
         if (id3_skip_remaining == 0U && available >= RADIO_ID3V2_HEADER_BYTES) {
             const uint32_t tag_size = omnia_mp3_id3v2_size(s_decode_window, available);
             if (tag_size > 0U) {
-                id3_pause_from_us = now_wd;   /* пропуск тега паузирует кап10 с */
+                id3_pause_from_us = now_wd;   /* пропуск тега паузирует кап */
                 id3_skip_remaining = tag_size;
                 ESP_LOGI(TAG, "ID3v2: тег %u Б — пропускаем перед MP3 sync",
                          (unsigned)tag_size);
@@ -1674,8 +1688,9 @@ static void radio_decoder_task(void *arg)
             if (id3_skip_remaining == 0U) {
                 ESP_LOGI(TAG, "ID3v2: тег пропущен, ищем MP3 sync");
                 if (id3_pause_from_us > 0) {
-                    /* Окно 10 с двигается на длительность тега (раньше это
-                     * делал сброс first_audio_us) + свежие 6 с прогресса. */
+                    /* Стартовый потолок сдвигается на длительность тега
+                     * (раньше это делал сброс first_audio_us) + свежие 6 с
+                     * прогресса. */
                     s_start_wd.session_start_us += now_wd - id3_pause_from_us;
                     if (s_start_wd.stall_deadline_us > 0)
                         s_start_wd.stall_deadline_us =
@@ -2162,7 +2177,8 @@ static bool gapless_pcm_ready(void)
 }
 
 /* Причина — закрытие сокета сервером во время PLAYING (FIN/RST), а не старт
- * станции: стартовые правила (кап 10 с, 1 быстрый реконнект) не трогаем. */
+ * станции: стартовые правила (динамический кап, 1 быстрый реконнект)
+ * не трогаем. */
 static bool gapless_socket_reason(const char *reason)
 {
     return reason && (strcmp(reason, "поток завершился") == 0 ||
@@ -2256,7 +2272,7 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
 
     /* Этап 2.1: пока эфир не вышел в устойчивый PLAYING, 5-попыточный
      * Auto-Heal НЕ включается — стартом владеет только единый стартовый
-     * watchdog (общий кап 10 с + максимум 1 быстрый реконнект). Ошибки
+     * watchdog (динамический общий кап + максимум 1 быстрый реконнект). Ошибки
      * сети на старте не копят 5 × ~7 с: либо один быстрый реконнект, либо
      * понятный STOP/ERROR. Пять ретраев — только для обрыва уже играющего
      * (PLAYING) эфира. */
@@ -2271,7 +2287,7 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
             return false;
         }
         if (!decoder_fast_reconnect) {
-            /* Сетевая ошибка на старте: свежее окно 6 с, кап 10 с живёт. */
+            /* Сетевая ошибка на старте: свежее окно 6 с, кап живёт. */
             omnia_start_wd_reconnect(&s_start_wd);
             ESP_LOGW(TAG, "Старт: ошибка сети — быстрое переподключение (1 из 1): %s",
                      reason);
@@ -3098,7 +3114,7 @@ static void run_station(const radio_cmd_t *cmd)
                         /* Аудит §3.6 (P1): таймаут чтения 1000 мс (пауза
                          * сервера/TLS-фрагментация) — рабочее состояние чтения,
                          * НЕ сетевая ошибка. Фатально только молчание дольше
-                         * 8 с подряд (и 10 с start-watchdog до первого звука);
+                         * 8 с подряд (и стартовый кап до первого звука);
                          * в это окно считается здоровье, только если новое
                          * 2xx-соединение уже отдало байты. */
                         s_diag_sock_state = "WAIT";
@@ -3436,8 +3452,9 @@ task_create_failed:
 
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
-    /* Stage-2 §5.4: новый запуск — новый стартовый кап10 с и свежий
-     * токен единственного быстрого reconnect'а (Auto-Heal их не трогает). */
+    /* Stage-2 §5.4: новый запуск — новый стартовый кап (12–20 с по цели)
+     * и свежий токен единственного быстрого reconnect'а (Auto-Heal их
+     * не трогает). */
     omnia_start_wd_init(&s_start_wd);
 
     if (!s_queue || !s_compressed_lock || !s_decoder_task || !s_pcm_block)

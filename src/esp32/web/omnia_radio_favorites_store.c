@@ -1030,6 +1030,40 @@ esp_err_t omnia_radio_favorites_store_move(const char *url, const char *before)
     return ESP_OK;
 }
 
+/* Единая серверная защита от дублей (п.5): добавление станции (ручной
+ * ввод в «Своей станции», импорт через API) сравнивает URL по НОРМАЛИЗОВАННОМУ
+ * ключу (http/https = один поток, хост в нижнем регистре, без завершающего
+ * '/', см. omnia_radio_favorites_url_key). Повтор -> *duplicate = true и
+ * ESP_OK БЕЗ изменения списка и mark_dirty (обработчик отвечает
+ * duplicate:true, «Станция уже есть в плейлисте»); плейлист полон ->
+ * ESP_ERR_NO_MEM; запись не прошла валидацию (имя/URL) -> ESP_ERR_INVALID_ARG.
+ * Лок рекурсивный: можно вызывать и под уже взятым store-локом (web). */
+esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
+                                          bool *duplicate)
+{
+    if (duplicate) *duplicate = false;
+    if (!name || !url) return ESP_ERR_INVALID_ARG;
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+
+    omnia_radio_favorites_store_lock();
+    if (omnia_radio_favorites_find_url(&s_favorites, url) >= 0) {
+        if (duplicate) *duplicate = true;
+        omnia_radio_favorites_store_unlock();
+        return ESP_OK;
+    }
+    if (s_favorites.count >= OMNIA_RADIO_FAVORITES_MAX) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+    if (!omnia_radio_favorites_upsert(&s_favorites, name, url)) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+    omnia_radio_favorites_store_mark_dirty();   /* debounced fav_flash */
+    omnia_radio_favorites_store_unlock();
+    return ESP_OK;
+}
+
 void omnia_radio_favorites_store_flush_if_dirty(void)
 {
     if (!s_storage_ready || !s_loaded) return;

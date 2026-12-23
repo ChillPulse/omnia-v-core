@@ -1727,13 +1727,16 @@ function mediaSessionUpdate(){
 
 /* ---------- §Часть4: логотип станции в «Сейчас играет» ----------
  * 100% браузерная сторона: url → favicon живёт в localStorage
- * `omnia.stationLogos` (кэш capped), недостающие станции догоняются через
- * radio-browser: byurl по вариантам адреса, затем точное имя (byname).
- * «Не нашли» помним только до перезагрузки страницы, в localStorage оно не
- * пишется: иначе один сбой сети навсегда оставлял бы станцию без обложки.
- * На ESP32/в бинарь станции ничего не добавляется. */
-const STATION_LOGOS_KEY = "omnia.stationLogos";
+ * `omnia.stationLogos.v2` (кэш capped; запись `{i,t}`), недостающие
+ * станции догоняются через radio-browser: byurl по вариантам адреса,
+ * затем очищенное от служебных суффиксов имя (byname):
+ * «Soma FM Groove Salad 320K AAC HLS Surround» → «Soma FM Groove Salad».
+ * «Не нашли» (пустой `i`) помним 24 часа (TTL) — после срока запись
+ * выпадает и поиск повторяется; позитивы бессрочны. На ESP32/в бинарь
+ * станции ничего не добавляется. */
+const STATION_LOGOS_KEY = "omnia.stationLogos.v2";
 const STATION_LOGOS_CAP = 300;
+const STATION_LOGOS_TTL_MS = 24 * 60 * 60 * 1000;   /* пустой результат: 24 ч */
 /* Каталог наполняют пользователи, и favicon там бывает любым, вплоть до
  * http://127.0.0.1:… Адреса локальной сети в <img> не подставляем: страница
  * дёргала бы ими чужие устройства и саму OMNIA. */
@@ -1746,12 +1749,29 @@ function stationIconUsable(icon){
     return false;                          /* localhost, IPv6-литералы, mDNS */
   return !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01]))\.[\d.]+$/.test(host);
 }
-/* Только пригодные иконки: заодно выпадают пустые записи прежних версий,
+/* Свежесть записи `{i,t}`: позитив (непустой i) бессрочен; пустой
+ * («не нашли») живёт STATION_LOGOS_TTL_MS и потом выпадает — поиск
+ * повторяется. Строки-значения v1 и битые записи не кэшируем. */
+function stationLogoRecFresh(rec){
+  if (!rec || typeof rec !== "object") return false;
+  if (rec.i) return true;
+  const t = Number(rec.t) || 0;
+  return t > 0 && (Date.now() - t) < STATION_LOGOS_TTL_MS;
+}
+/* Только пригодные иконки: заодно выпадают отравленные адреса, пустые
+ * записи с истёкшим TTL и записи прежних версий (v1 со строкой-значением),
  * которые не давали повторить поиск для давно сохранённых станций. */
 function stationLogosFound(cache){
   const out = {};
   for (const url of Object.keys(cache)){
-    if (stationIconUsable(cache[url])) out[url] = cache[url];
+    const rec = cache[url];
+    if (!rec || typeof rec !== "object") continue;
+    const icon = String(rec.i || "");
+    if (icon){
+      if (stationIconUsable(icon)) out[url] = {i: icon, t: Number(rec.t) || 0};
+    } else if (stationLogoRecFresh(rec)){
+      out[url] = {i: "", t: Number(rec.t) || 0};
+    }
   }
   return out;
 }
@@ -1764,14 +1784,16 @@ let stationLogoCache = (() => {
   } catch(e){ return {}; }
 })();
 function stationLogoHas(url){
-  return !!url && Object.prototype.hasOwnProperty.call(stationLogoCache, url);
+  if (!url) return false;
+  return stationLogoRecFresh(stationLogoCache[url]);
 }
 function stationLogoSet(url, icon){
   if (!url) return;
   const val = stationIconUsable(icon) ? String(icon) : "";
-  if (stationLogoHas(url) && stationLogoCache[url] === val) return;
+  const prev = stationLogoCache[url];
+  if (prev && typeof prev === "object" && prev.i === val) return; /* тот же результат */
   delete stationLogoCache[url];           /* свежая запись — в конец порядка */
-  stationLogoCache[url] = val;
+  stationLogoCache[url] = {i: val, t: Date.now()};
   const keys = Object.keys(stationLogoCache);
   if (keys.length > STATION_LOGOS_CAP){
     for (let i = 0; i < keys.length - STATION_LOGOS_CAP; ++i){
@@ -1808,6 +1830,26 @@ function stationUrlVariants(url){
 function stationNameKey(name){
   return String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
 }
+/* Служебные суффиксы каталога/стрима: из полного имени станции они в
+ * byname-поиск не идут — точное имя ищется без них. */
+const STATION_SEARCH_DROP = new Set(["flac", "hls", "aac", "mp3", "opus",
+  "vorbis", "surround", "320k", "24-bit", "192khz", "96khz", "48khz",
+  "44.1khz"]);
+/* Очищенное имя для byname: скобки/фигурные хвосты «(…) […] {…}» срезаются,
+ * служебные токены (FLAC/HLS/AAC/MP3/Opus/Vorbis/Surround/320K/битрейт-частоты)
+ * и лишние пробелы/дефисы отбрасываются:
+ *   «Soma FM Groove Salad 320K AAC HLS Surround» → «Soma FM Groove Salad» */
+function stationSearchName(name){
+  let s = String(name || "").trim().replace(/\s*[([{][^)\]}]*[)\]}]\s*/g, " ");
+  const out = [];
+  for (const tok of s.split(/[\s\-–—]+/)){
+    if (!tok) continue;
+    const key = tok.toLowerCase().replace(/[.,;:]+$/, "");
+    if (STATION_SEARCH_DROP.has(key)) continue;
+    out.push(tok);
+  }
+  return out.join(" ").replace(/\s+/g, " ").trim();
+}
 /* Имена для поиска: из плейлиста и из эфира. Наши заглушки — не имена. */
 function stationNamesFor(url){
   const data = radioData || {};
@@ -1835,12 +1877,20 @@ async function stationLogoLookup(url){
   }
   /* Каталог отдаёт в плейлист url_resolved, а byurl ищет только по url —
    * такие станции находятся лишь по имени. byname ищет подстроку, поэтому
-   * оставляем точные совпадения; первой идёт самая слушаемая. */
+   * оставляем точные совпадения (по полному имени или по очищенному от
+   * «320K AAC HLS Surround»); первой идёт самая слушаемая. Ровно ОДИН
+   * byname-запрос на имя. */
   for (const name of stationNamesFor(url)){
+    const query = stationSearchName(name);
+    if (!query) continue;
     const list = await radioFetchJson("/json/stations/byname/" +
-      encodeURIComponent(name) + "?limit=100&order=clickcount&reverse=true");
+      encodeURIComponent(query) + "?limit=100&order=clickcount&reverse=true");
+    const own = stationNameKey(name), clean = stationNameKey(query);
     const icon = pick((Array.isArray(list) ? list : [])
-      .filter(station => stationNameKey(station.name) === stationNameKey(name)));
+      .filter(station => {
+        const key = stationNameKey(station.name);
+        return key === own || key === clean;
+      }));
     if (icon) return icon;
   }
   return "";
@@ -1881,7 +1931,8 @@ function stationLogoApply(force){
     stationLogoFetch(url);
     return;
   }
-  const icon = stationLogoCache[url];
+  const rec = stationLogoCache[url];
+  const icon = rec && typeof rec === "object" ? rec.i : "";
   if (!icon){
     showCard();                /* уже искали: favicon отсутствует */
     return;
@@ -2710,11 +2761,16 @@ function radioClip(text, cap){
 async function radioFavoriteAdd(name, url){
   if (!radioIsHttpUrl(url)){ toast("У станции нет рабочего HTTP(S) URL", "bad"); return; }
   try {
-    await api("/api/radio/favorites", {action:"add",
+    const r = await api("/api/radio/favorites", {action:"add",
       name: radioClip(name, 95) || "Интернет-радио", url: radioClip(url, 1023)});
     /* Немедленное обновление вкладки «Плейлист»: после добавления список
      * и строки Поиска (+/✓) перерисовываются из свежего GET. */
     await radioFavoritesRefresh();
+    if (r && r.duplicate){
+      /* Сервер не добавил дубль (единый нормализованный ключ URL). */
+      toast("Станция уже есть в плейлисте");
+      return true;             /* уже в плейлисте — «+» становится ✓ */
+    }
     toast("Станция добавлена в плейлист", "good");
     return true;
   } catch(e){ toast(e.message, "bad"); return false; }
