@@ -752,7 +752,11 @@ class ProjectContract(unittest.TestCase):
         self.assertRegex(pcm_header, r'OMNIA_PCM_PREBUFFER_MAX_MS\s+2500U')
         pop = audio[audio.index('static size_t pcm_ring_pop('):
                    audio.index('size_t omnia_audio_pcm_write(')]
-        self.assertIn('if (avail_frames < max_frames)', pop)
+        # Частичное чтение при открытом гейте (пакет стабилизации эфира):
+        # кольцо отдаёт всё есть, без сохранения кадров «до полного блока».
+        self.assertIn('const size_t to_read = (avail_frames < max_frames) ? '
+                      'avail_frames', pop)
+        self.assertIn('if (avail_frames == 0U)', pop)
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', pop)
         self.assertIn('return 0U;', pop)
         self.assertIn('OMNIA_PCM_PREBUFFER_STEP_MS', pcm_gate)
@@ -849,10 +853,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('const showPlay = radioLive ? radioPaused : true;', ui)
         self.assertIn('radioLastSelection ? "Играть последнюю станцию"', ui)
 
-        # Пакетный импорт сохраняет список одной записью на Flash.
+        # Пакетный импорт сохраняется одной записью во Flash — через
+        # debounced mark_dirty (фоновая задача fav_flash, окно 5000 мс).
         import_handler = web[web.index('static esp_err_t h_radio_favorites_import'):
                              web.index('static esp_err_t h_radio_post(')]
-        self.assertEqual(import_handler.count('omnia_radio_favorites_store_save('), 1)
+        self.assertEqual(
+            import_handler.count('omnia_radio_favorites_store_mark_dirty('), 1)
+        self.assertNotIn('omnia_radio_favorites_store_save(', import_handler)
         self.assertIn('omnia_radio_favorites_parse_playlist(', import_handler)
 
     def test_http_sockets_and_bssid_lock(self):
@@ -1568,11 +1575,16 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
         # Сервисное меню: тон, MCLK, диагностика, Live OSD.
         service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
-        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
+        # Два независимых генератора: внутренний тон ядра DSP и сквозной
+        # аудиотракт → ядро DSP (видимых имён чипов в блоке нет).
         self.assertIn('id="toneBtn"', service)
         self.assertIn('id="at32ToneBtn"', service)
-        self.assertIn('Внутренний тон AT32', service)
-        self.assertIn('Сквозной тестовый тон ESP32', service)
+        self.assertIn('Внутренний тон · ядро DSP', service)
+        self.assertIn('Сквозной тестовый тон · аудиотракт → ядро DSP', service)
+        gen = service[service.index('Тестовые генераторы'):
+                      service.index('Синхронизация')]
+        for chip in ('AT32', 'ESP32'):
+            self.assertNotIn(chip, gen, f'{chip} не должен быть в генераторах')
         self.assertIn('id="mclkSw"', service)
         self.assertIn('id="dCpu"', service)
         self.assertIn('id="osdSw"', service)
@@ -1867,11 +1879,16 @@ class ProjectContract(unittest.TestCase):
         self.assertLess(settings.index('id="bl"'), settings.index('id="toService"'))
         # Сервисное меню: тон, MCLK, диагностика, Live OSD.
         service = ui[ui.index('id="screen-service"'):ui.index('<div id="toast">')]
-        # Два независимых генератора: внутренний тон AT32 и сквозной ESP32→AT32.
+        # Два независимых генератора: внутренний тон ядра DSP и сквозной
+        # аудиотракт → ядро DSP (видимых имён чипов в блоке нет).
         self.assertIn('id="toneBtn"', service)
         self.assertIn('id="at32ToneBtn"', service)
-        self.assertIn('Внутренний тон AT32', service)
-        self.assertIn('Сквозной тестовый тон ESP32', service)
+        self.assertIn('Внутренний тон · ядро DSP', service)
+        self.assertIn('Сквозной тестовый тон · аудиотракт → ядро DSP', service)
+        gen = service[service.index('Тестовые генераторы'):
+                      service.index('Синхронизация')]
+        for chip in ('AT32', 'ESP32'):
+            self.assertNotIn(chip, gen, f'{chip} не должен быть в генераторах')
         self.assertIn('id="mclkSw"', service)
         self.assertIn('id="dCpu"', service)
         self.assertIn('id="osdSw"', service)
@@ -2149,7 +2166,10 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('OMNIA_PCM_PREBUFFER_KEEP_FRAMES', gate_h)
         self.assertNotIn('KEEP_FRAMES', gate_c)
         self.assertNotIn('KEEP_FRAMES', audio)
-        self.assertIn('if (avail_frames > 0U)', audio)      # used > 0: гейт не закрывать
+        # used > 0 при открытом гейте → кадры уходят в DMA (гейт закрывается
+        # только при РЕАЛЬНОМ опустошении avail == 0).
+        self.assertIn('if (avail_frames == 0U)', audio)
+        self.assertIn('feed_frames = got;', audio)
         self.assertIn('omnia_pcm_prebuffer_note_underrun(&g_pcm_prebuffer);', audio)
         self.assertRegex(gate_h, r'OMNIA_PCM_PREBUFFER_MIN_MS\s+600U')
         self.assertRegex(gate_h, r'OMNIA_PCM_PREBUFFER_MAX_MS\s+2500U')
@@ -2780,12 +2800,13 @@ class ProjectContract(unittest.TestCase):
         settings = ui[ui.index('id="screen-settings"'):
                       ui.index('id="screen-service"')]
 
-        # --- 1) Дальние Hi-Res FLAC: кап 16 с + раннее открытие 1400 мс. ---
+        # --- 1) Дальние Hi-Res FLAC: кап 16 с + открытие сразу на 2400 мс. ---
         self.assertIn('#define OMNIA_START_TIMEOUT_US   (16LL * 1000000LL)', wd)
         self.assertRegex(pb_h,
                          r'#define OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS\s+1400U')
         self.assertIn('s_start_wd.start_completed', radio)
-        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS;', radio)
+        self.assertIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;', radio)
+        self.assertNotIn('OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS;', radio)
 
         # --- 2) Маркер INT8_MAX = «ещё не откалибрована». ---
         self.assertIn('item->lufs_trim_half_db = INT8_MAX;', favorites)
@@ -3039,40 +3060,160 @@ class ProjectContract(unittest.TestCase):
 
         def help_block(anchor):
             start = ui.index(anchor)
-            return ui[start:ui.index('</div>', start)]
+            return re.sub(r'\s+', ' ',
+                          ui[start:ui.index('</div>', start)])
 
         lufs = help_block('id="lufsHelp"')
         buf = help_block('id="bufHelp"')
-        # LUFS: цель, стандарт, окна+медиана, цикл DSP без сдвига ползунка,
-        # калиброванные (в т.ч. 0.0 дБ) не пересчитываются, кнопки скана.
-        self.assertIn('Целевой уровень −18.0 LUFS', lufs)
+        # LUFS (дословно по ТЗ пакета стабилизации): цель −18,0 LUFS,
+        # стандарт, три отрезка по 1,5 с + медиана, цикл DSP без сдвига
+        # ползунка, точный 0,0 дБ, кнопки скана и сброса ×.
         self.assertIn('ITU-R BS.1770', lufs)
-        self.assertIn('три окна по 1.5 с', lufs)
-        self.assertIn('медиану', lufs)
+        self.assertIn('целевой уровень', lufs)
+        self.assertIn('−18,0 LUFS', lufs)
+        self.assertIn('три отрезка по 1,5 секунды', lufs)
+        self.assertIn('устойчивую медиану', lufs)
         self.assertIn('выделенного ядра DSP', lufs)
-        self.assertIn('динамический диапазон', lufs)
-        self.assertIn('точные 0.0 дБ', lufs)
+        self.assertIn('динамика записи не сжимается', lufs)
+        self.assertIn('точный уровень 0,0 дБ', lufs)
         self.assertIn('«Автоскан LUFS»', lufs)
         self.assertIn('«Быстрый скан доступности + LUFS»', lufs)
         self.assertIn('«Пересканировать текущую»', lufs)
         self.assertIn('кнопка ×', lufs)
-        # Буфер: три контура, авто-глубина PCM, изолированный выходной,
-        # адаптация для локального хранения и реального времени.
-        self.assertIn('входной контур потока', buf)
-        self.assertIn('буферной памяти стримера', buf)
-        self.assertIn('главный контур PCM', buf)
-        self.assertIn('800 / 1500 / 1400→2400 мс', buf)
+        # Буфер (дословно): три независимых контура, авто-глубина под
+        # характер потока, изолированный выходной ~150 мс, локальные
+        # накопители/входы реального времени.
+        self.assertIn('музыка не спотыкалась', buf)
+        self.assertIn('стыках HLS-сегментов', buf)
+        self.assertIn('Аудиотракт опирается на три независимых контура', buf)
+        self.assertIn('входной потоковый буфер', buf)
+        self.assertIn('основной буфер готового аудио', buf)
+        self.assertIn('800 мс для лёгких станций', buf)
+        self.assertIn('1500 мс для 256–320 кбит/с', buf)
+        self.assertIn('1400 → 2400 мс для Lossless FLAC', buf)
         self.assertIn('~150 мс', buf)
-        self.assertIn('аппаратный', buf)
-        self.assertIn('локального', buf)
-        self.assertIn('перемотка стартует мгновенно', buf)
+        self.assertIn('локальных накопителей', buf)
+        self.assertIn('мгновенной перемотки', buf)
         self.assertIn('реального времени', buf)
-        self.assertIn('минимально возможная', buf)
+        self.assertIn('остаётся минимальным', buf)
         # Ни в одной справке — имён чипов/микроконтроллеров/памяти.
         for block in (lufs, buf):
             for chip in ('ESP32', 'AT32', 'Octal', 'PSRAM', 'DMA-SRAM',
                          'xtensa', 'LX7', 'ESP-IDF'):
                 self.assertNotIn(chip, block, f'{chip} не должен быть в справке')
+
+    def test_live_efir_stabilization_batch(self):
+        """Пакет «стабилизация живого эфира» (7 пунктов приёмки):
+        дебаунс Flash-записи плейлиста 5000 мс, guard null.items,
+        жёсткий приоритет I2S/FLAC-старт 2400 мс, омнивородный HLS
+        (fMP4 FLAC / 5.1 / MPEG-TS), логотип в квадрате обложки,
+        видимые подписи генераторов без имён чипов, возврат внутренней
+        SRAM (EXT_RAM для буферов HLS)."""
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        store_h = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        hls = (ROOT / 'src/esp32/web/omnia_hls_seg.c').read_text()
+        hls_h = (ROOT / 'src/esp32/web/omnia_hls_seg.h').read_text()
+        aac = (ROOT / 'src/esp32/web/omnia_aac_decoder.cpp').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+
+        # --- 1) Дебаунс записи radio_fav_store: dirty + таймер 5000 мс +
+        # фоновая задача tskIDLE_PRIORITY + 2 на Core 0; веб отвечает без
+        # синхронного store_save; принудительный сброс перед выключением. ---
+        self.assertIn('void omnia_radio_favorites_store_mark_dirty(void);', store_h)
+        self.assertIn('void omnia_radio_favorites_store_flush_if_dirty(void);',
+                      store_h)
+        self.assertIn('#define RADIO_FAVORITES_FLUSH_DELAY_US (5000 * 1000)', store)
+        self.assertIn('esp_timer_start_once(s_save_timer, '
+                      'RADIO_FAVORITES_FLUSH_DELAY_US)', store)
+        self.assertIn('xTaskCreatePinnedToCore(favorites_flush_task, "fav_flash"',
+                      store)
+        self.assertIn('tskIDLE_PRIORITY + 2', store)
+        self.assertIn(', 0)', store)          # pin Core 0
+        self.assertIn('esp_register_shutdown_handler(favorites_shutdown_handler)',
+                      store)
+        self.assertIn('heap_caps_malloc(sizeof(*snap), MALLOC_CAP_SPIRAM',
+                      store)
+        fav_handler = web[web.index('static esp_err_t h_radio_favorites_post('):
+                          web.index('static esp_err_t h_radio_favorites_import')]
+        self.assertIn('omnia_radio_favorites_store_mark_dirty();', fav_handler)
+        self.assertNotIn('omnia_radio_favorites_store_save(', fav_handler)
+        self.assertIn('omnia_radio_favorites_store_flush_if_dirty();', web)
+
+        # --- 2) Guard «Cannot read properties of null (reading items)»:
+        # последний удачный плейлист + data && Array.isArray(data.items) +
+        # повтор при реконнекте WebSocket. ---
+        self.assertIn('let radioFavoritesLoaded = false;', ui)
+        self.assertIn('if (data && Array.isArray(data.items)){', ui)
+        self.assertNotIn('radioFavorites = Array.isArray(result.items)', ui)
+        onopen = ui[ui.index('sock.onopen = () => {'):
+                    ui.index('sock.onmessage')]
+        self.assertIn('void radioFavoritesRefresh();', onopen)
+
+        # --- 3) Жёсткий приоритет I2S: фидер Core 1 = configMAX_PRIORITIES - 2,
+        # декодер ≤ tskIDLE_PRIORITY + 4, частичные чтения кольца без нулей,
+        # FLAC-старт сразу на полной цели 2400 мс. ---
+        self.assertIn('configMAX_PRIORITIES - 2, NULL, 1)', audio)
+        self.assertIn('tskIDLE_PRIORITY + 4', radio)
+        self.assertIn('feed_frames = got;', audio)
+        self.assertIn('const size_t to_read = (avail_frames < max_frames) ? '
+                      'avail_frames', audio)
+        self.assertIn('want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      '
+                      '/* 2400 мс — сразу цель */', radio)
+
+        # --- 4) Омнивородный HLS: fMP4 FLAC STREAMINFO →42-байтовый
+        # префикс; channelConfiguration в ADTS; MPEG-TS демуксер;
+        # FAAD2 downmix5.1. ---
+        self.assertIn('uint8_t streaminfo[34];', hls_h)
+        self.assertIn('bool flac_header_sent;', hls_h)
+        self.assertIn('memcmp(p + co + 4U, "dfLa", 4) == 0', hls)
+        self.assertIn('memcpy(hdr, "fLaC", 4U);', hls)
+        self.assertIn('hdr[7] = 0x22U;', hls)
+        self.assertIn('void omnia_hls_seg_begin_ts(omnia_hls_seg_ctx_t *ctx);',
+                      hls_h)
+        self.assertIn('hls_ts_parse_pat', hls)
+        self.assertIn('hls_ts_parse_pmt', hls)
+        self.assertIn('stream_type == 0x0FU', hls)
+        self.assertIn('stream_type == 0x03U', hls)
+        self.assertIn('ctx->ts', hls)
+        self.assertIn('has_suffix_ci(url, ".ts")', radio)
+        self.assertIn('conf->downMatrix = 1;', aac)
+        self.assertIn('conf->defObjectType = 2;', aac)
+        # Каналы 1..7 (в т.ч. 6 = 5.1) в ADTS-заголовке.
+        self.assertIn('if (cfg >= 1U && cfg <= 7U)', hls)
+        self.assertIn('if (ch >= 1U && ch <= 7U)', hls)
+
+        # --- 5) Логотип станции — в большом квадрате обложки; иконки-
+        # перекрестия у строки заголовка нет; fallback — чистая карточка. ---
+        art = ui[ui.index('class="art"'):ui.index('class="track-row"')]
+        self.assertIn('id="pArtFallback"', art)
+        self.assertIn('OMNIA · NOW PLAYING', art)
+        self.assertIn('id="pLogoImg"', art)
+        self.assertNotIn('pLogoMono', ui)
+        self.assertNotIn('now-logo', ui)
+        self.assertIn('object-fit:contain', ui)
+        self.assertIn('id="pTrack"'.replace('pTrack', 'pTrack'),
+                      ui[ui.index('class="track-row"'):
+                         ui.index('class="artist"')])
+        # У строки заголовка — только бегущая строка и «+» (иконок нет).
+        track_row = ui[ui.index('class="track-row"'):
+                       ui.index('class="artist"')]
+        self.assertNotIn('logo', track_row.lower())
+
+        # --- 6) Подписи тестовых генераторов — «ядро DSP» / «аудиотракт»
+        # (проверено выше в test_flagship_*); здесь — JS-состояние кнопки. ---
+        self.assertIn('"Внутренний тон · ядро DSP";', ui)
+        self.assertNotIn('"Внутренний тон AT32";', ui)
+
+        # --- 7) Возврат внутренней SRAM: буферы HLS-сессии в Octal PSRAM. ---
+        self.assertIn('EXT_RAM_BSS_ATTR static char s_hls_location['
+                      'OMNIA_RADIO_URL_CAP];', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static char s_hls_origin['
+                      'OMNIA_RADIO_URL_CAP];', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static bool s_hls_logged_init;', radio)
+        self.assertIn('EXT_RAM_BSS_ATTR static uint32_t s_hls_gen;', radio)
 
 if __name__ == '__main__':
     unittest.main()

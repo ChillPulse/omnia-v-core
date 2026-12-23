@@ -966,11 +966,11 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
  * пресет 600/1500/2500 из NVS/Web никуда не сдвигается. Вызывается из
  * write_pcm_s32 на каждом кадре: критическая секция + сравнение с прошлым
  * разрешением дёшевы, реальный apply — только при смене кодека/битрейта.
- * §Часть1-финал (дальний Hi-Res): первичный набор FLAC-подушки идёт по
- * AUTO_FLAC_START_MS (1400 мс) — полные 2400 мс на медленном канале не
- * укладываются в стартовый кап. После start_completed база поднимается до
- * AUTO_FLAC_MS (2400 мс): PLAYING-гейт это не закрывает, а следующий underrun
- * восстанавливается уже по полной цели; кольцо meanwhile добирает 2400 мс. */
+ * §Часть1-финал (дальний Hi-Res, пакет «стабилизация живого эфира»):
+ * в авто-режиме для FLAC >700 kbps воспроизведение ОТКРЫВАЕТСЯ сразу на
+ * полной цели AUTO_FLAC_MS (2400 мс) — стартовый кап поднят до 16 с
+ * (OMNIA_START_TIMEOUT_US), поэтому волны скорости на24-битных потоках
+ * (SECTOR) больше не роняют подушку до u=1. */
 static void radio_auto_prebuffer_sync(void)
 {
     if (!omnia_audio_prebuffer_is_auto()) return;
@@ -984,9 +984,7 @@ static void radio_auto_prebuffer_sync(void)
     uint32_t want = OMNIA_PCM_PREBUFFER_BALANCED_MS; /* 1500 мс по умолчанию */
     const bool flac = strstr(codec, "FLAC") != NULL || strstr(codec, "flac") != NULL;
     if (flac && kbps > 700U) {
-        want = s_start_wd.start_completed
-            ? OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS        /* 2400 мс — цель */
-            : OMNIA_PCM_PREBUFFER_AUTO_FLAC_START_MS; /* 1400 мс — первый старт */
+        want = OMNIA_PCM_PREBUFFER_AUTO_FLAC_MS;      /* 2400 мс — сразу цель */
     } else if (kbps > 0U && kbps <= 192U) {
         want = OMNIA_PCM_PREBUFFER_AUTO_LOW_MS;       /* 800 мс */
     }
@@ -2338,8 +2336,10 @@ EXT_RAM_BSS_ATTR static omnia_hls_media_t s_hls_media;
 static uint32_t s_hls_next_seq;
 static bool s_hls_seq_valid;
 static bool s_hls_init_pending;
-/* Локация редиректа: перехватчик HTTP-событий HLS-сессии. */
-static char s_hls_location[OMNIA_RADIO_URL_CAP];
+/* Локация редиректа: перехватчик HTTP-событий HLS-сессии.
+ * Буферы1 КиБ — в Octal PSRAM: возврат ~2 КБ внутреннего SRAM
+ * (INTERNAL ≥ 75 КБ / DMA ≥ 68 КБ на старте, контракт памяти). */
+EXT_RAM_BSS_ATTR static char s_hls_location[OMNIA_RADIO_URL_CAP];
 static bool s_hls_location_seen;
 
 typedef bool (*hls_sink_t)(const uint8_t *data, size_t len, void *ctx);
@@ -2359,7 +2359,7 @@ static esp_err_t hls_http_event(esp_http_client_event_t *evt)
  * через esp_http_client_set_url (без полного cleanup + нового handshake);
  * закрытие — только при ошибке подключения, смене origin или выходе. */
 static esp_http_client_handle_t s_hls_client;
-static char s_hls_origin[OMNIA_RADIO_URL_CAP];
+EXT_RAM_BSS_ATTR static char s_hls_origin[OMNIA_RADIO_URL_CAP];
 
 /* origin = "scheme://authority" (URL без пути) для сравнения хостов. */
 static bool hls_url_origin(const char *url, char *out, size_t cap)
@@ -2528,9 +2528,11 @@ static bool hls_manifest_sink(const uint8_t *data, size_t len, void *ctxv)
  * s_hls_stsz_var/s_hls_trun_sizes: нет роста .dram0.bss. */
 EXT_RAM_BSS_ATTR static omnia_hls_mp4_session_t s_hls_mp4;
 EXT_RAM_BSS_ATTR static omnia_hls_seg_ctx_t s_hls_seg;
-static bool s_hls_logged_init;              /* one-shot: лог init-сегмента */
-static bool s_hls_logged_media;             /* one-shot: лог первого media */
-static uint32_t s_hls_gen;                  /* поколение сессии (в кольцо) */
+/* One-shot логи и поколение сессии — тоже Octal PSRAM (нулевой рост
+ * внутреннего SRAM после PR #66, см. контракт INTERNAL ≥ 75 КБ). */
+EXT_RAM_BSS_ATTR static bool s_hls_logged_init;   /* лог init-сегмента */
+EXT_RAM_BSS_ATTR static bool s_hls_logged_media;  /* лог первого media */
+EXT_RAM_BSS_ATTR static uint32_t s_hls_gen;       /* поколение (в кольцо) */
 
 static void hls_mp4_reset(void)
 {
@@ -2617,7 +2619,14 @@ static bool hls_fetch_segment(const char *url, uint32_t generation,
                               bool mp4, bool is_init)
 {
     omnia_hls_seg_ctx_t *ctx = &s_hls_seg;
-    omnia_hls_seg_begin(ctx, mp4, is_init);
+    /* Омнивородный HLS: .ts (в т.ч. с query-токеном) → свой демуксер
+     * в omnia_hls_seg.c; остальное — прежние BMFF/raw-ветки. */
+    const bool ts = has_suffix_ci(url, ".ts") || strstr(url, ".ts?") != NULL;
+    if (!is_init && ts) {
+        omnia_hls_seg_begin_ts(ctx);
+    } else {
+        omnia_hls_seg_begin(ctx, mp4, is_init);
+    }
     s_hls_gen = generation;
     const bool ok = hls_http_get(url, generation, hls_seg_sink, NULL);
     if (ok && mp4 && is_init && ctx->pre_len > 0U) {
@@ -3347,9 +3356,13 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t
         s_radio_stack[RADIO_NETWORK_TASK_STACK_BYTES];
     static StaticTask_t s_radio_tcb;
+    /* Приоритет декодера ≤ tskIDLE_PRIORITY + 4: строго ниже фидера I2S
+     * (configMAX_PRIORITIES - 2 на Core 1) и httpd — при быстрых
+     * переключениях станций Core 1 всегда выдаёт PCM в DMA. */
     s_decoder_task = xTaskCreateStaticPinnedToCore(
         radio_decoder_task, "omnia_decode",
-        sizeof(s_decoder_stack) / sizeof(StackType_t), NULL, 7U,
+        sizeof(s_decoder_stack) / sizeof(StackType_t), NULL,
+        tskIDLE_PRIORITY + 4,
         s_decoder_stack, &s_decoder_tcb, 1);
     if (!s_decoder_task) {
         goto task_create_failed;

@@ -56,6 +56,17 @@ size_t adts_frame_length(const uint8_t *p)
 void ensure_handle()
 {
     if (!g_h) g_h = NeAACDecOpen();
+    if (g_h) {
+        /* Омнивородный HLS:5.1/7.1 AAC (channelConfiguration 6/7) обязан
+         * звучать в стерео-тракте — FAAD2 даунмикс включается на конфиге
+         * ДО Init; defObjectType = AAC LC (2) — базовый профиль потока. */
+        NeAACDecConfigurationPtr conf = NeAACDecGetCurrentConfiguration(g_h);
+        if (conf) {
+            conf->downMatrix = 1;
+            conf->defObjectType = 2; /* LC */
+            (void)NeAACDecSetConfiguration(g_h, conf);
+        }
+    }
 }
 
 } // namespace

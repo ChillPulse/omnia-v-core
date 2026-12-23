@@ -163,6 +163,37 @@ static void hls_mp4_walk(const uint8_t *p, size_t start, size_t end,
                     }
                 } else if (memcmp(fmt, "fLaC", 4) == 0) {
                     session->codec = OMNIA_HLS_MP4_FLAC;
+                    /* moov→trak→mdia→minf→stbl→stsd→fLaC→dfLa:
+                     * FLACDecoderConfigurationRecord = version(8) + STREAMINFO
+                     * (34 Б). Варианты упаковки: version-префикс, готовый
+                     * метадата-block (0x80, длина 0x000022) или «голые»34 Б. */
+                    if (esz >= 36U) {
+                        size_t co = eo + 36U;   /* AudioSampleEntry = 36 Б */
+                        if (co > eo + esz) co = eo + esz;
+                        while (co + 8U <= eo + esz) {
+                            const uint32_t csz = hls_be32(p + co);
+                            if (csz < 8U || co + csz > eo + esz) break;
+                            if (memcmp(p + co + 4U, "dfLa", 4) == 0 &&
+                                csz > 8U) {
+                                const uint8_t *d = p + co + 8U;
+                                const size_t dn = csz - 8U;
+                                const uint8_t *si = NULL;
+                                if (dn >= 35U && (d[0] == 0U || d[0] == 1U)) {
+                                    si = d + 1U;            /* version + SI */
+                                } else if (dn >= 38U && d[0] == 0x80U &&
+                                           d[3] == 0x22U) {
+                                    si = d + 4U;            /* block hdr + SI */
+                                } else if (dn >= 34U) {
+                                    si = d;                 /* голые 34 Б */
+                                }
+                                if (si) {
+                                    memcpy(session->streaminfo, si, 34U);
+                                    session->has_streaminfo = true;
+                                }
+                            }
+                            co += csz;
+                        }
+                    }
                 } else if (memcmp(fmt, "Opus", 4) == 0) {
                     session->codec = OMNIA_HLS_MP4_OPUS;
                 }
@@ -207,6 +238,14 @@ void omnia_hls_seg_begin(omnia_hls_seg_ctx_t *ctx, bool mp4, bool is_init)
     ctx->mp4 = mp4;
     ctx->init_segment = is_init;
     ctx->mdat_left = UINT64_MAX;
+}
+
+void omnia_hls_seg_begin_ts(omnia_hls_seg_ctx_t *ctx)
+{
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->ts = true;
+    ctx->boxes_seen |= OMNIA_HLS_BOX_RAW;  /* лог владельца: «сырой» вход */
 }
 
 /* media-сегмент: moof→traf→trun → размеры сэмплов для ADTS-wrapping. */
@@ -397,12 +436,29 @@ static bool hls_ring_write(omnia_hls_seg_write_fn write, void *user,
 }
 
 /* Запись payload mdat (≤ mdat_left) с ADTS-wrapping по trun/stsz:
- * границы сэмплов известны — перед КАЖДЫМ сэмплом 7-байтовый ADTS. */
+ * границы сэмплов известны — перед КАЖДЫМ сэмплом 7-байтовый ADTS.
+ * Для fMP4 FLAC ПЕРЕД первым медиасегментом (один раз на сессию, после
+ * DISCONTINUITY сессия переинициализируется) уходит42-байтовый заголовок
+ * "fLaC" + метадата-block (0x80, длина 0x000022) + STREAMINFO. */
 static bool hls_write_payload(omnia_hls_seg_ctx_t *ctx,
-                              const omnia_hls_mp4_session_t *session,
+                              omnia_hls_mp4_session_t *session,
                               omnia_hls_seg_write_fn write, void *user,
                               const uint8_t *bytes, size_t len)
 {
+    if (session && session->codec == OMNIA_HLS_MP4_FLAC &&
+        session->has_streaminfo && !session->flac_header_sent) {
+        uint8_t hdr[4U + 4U + 34U];
+        memcpy(hdr, "fLaC", 4U);
+        hdr[4] = 0x80U;                 /* last-metadata-block | STREAMINFO */
+        hdr[5] = 0x00U;                 /* длина метадата-block: 0x000022 */
+        hdr[6] = 0x00U;
+        hdr[7] = 0x22U;                 /* = 34 Б */
+        memcpy(hdr + 8U, session->streaminfo, 34U);
+        if (!hls_ring_write(write, user, ctx, hdr, sizeof(hdr))) {
+            return false;
+        }
+        session->flac_header_sent = true;
+    }
     while (len > 0U) {
         size_t chunk = len;
         if (ctx->mdat_left != UINT64_MAX && (uint64_t)chunk > ctx->mdat_left) {
@@ -455,6 +511,158 @@ static bool hls_write_payload(omnia_hls_seg_ctx_t *ctx,
     return true;
 }
 
+/* ---------------- MPEG-TS (.ts): лёгкий демуксер ----------------
+ * Синхробайт 0x47 с шагом 188, PAT → PMT, поиск аудио-PID
+ * (AAC ADTS stream_type 0x0F / MP3 0x03, 0x04), вывод PES payload
+ * в сжатое кольцо. Патчи/дескрипторы не разбираем — достаточно
+ * однопрограммного манифеста (типичные Live-потоки). */
+
+/* PAT (только на payload_unit_start, таблица целиком в пакете). */
+static void hls_ts_parse_pat(omnia_hls_seg_ctx_t *ctx,
+                             const uint8_t *pl, size_t plen)
+{
+    if (plen < 9U) return;
+    const size_t off = 1U + pl[0];              /* pointer_field */
+    if (off + 8U > plen || pl[off] != 0x00U) return;
+    const uint16_t slen =
+        (uint16_t)(((pl[off + 1U] & 0x0FU) << 8) | pl[off + 2U]);
+    size_t end = off + 3U + (size_t)slen;
+    if (end > plen) end = plen;
+    size_t e = off + 8U;                        /* заголовок таблицы */
+    while (e + 4U <= end) {
+        const uint16_t program = (uint16_t)((pl[e] << 8) | pl[e + 1U]);
+        const uint16_t pid =
+            (uint16_t)(((pl[e + 2U] & 0x1FU) << 8) | pl[e + 3U]);
+        e += 4U;
+        if (program != 0U && pid != 0U) {       /* program 0 = network PID */
+            ctx->ts_pmt_pid = pid;
+            return;
+        }
+    }
+}
+
+/* PMT: первый аудио-элемент AAC ADTS / MP3 → audio PID. */
+static void hls_ts_parse_pmt(omnia_hls_seg_ctx_t *ctx,
+                             const uint8_t *pl, size_t plen)
+{
+    if (plen < 13U) return;
+    const size_t off = 1U + pl[0];              /* pointer_field */
+    if (off + 12U > plen || pl[off] != 0x02U) return;
+    const uint16_t slen =
+        (uint16_t)(((pl[off + 1U] & 0x0FU) << 8) | pl[off + 2U]);
+    size_t end = off + 3U + (size_t)slen;
+    if (end > plen) end = plen;
+    const uint16_t info_len =
+        (uint16_t)(((pl[off + 10U] & 0x0FU) << 8) | pl[off + 11U]);
+    size_t e = off + 12U + (size_t)info_len;    /* program_info descriptors */
+    while (e + 5U <= end) {
+        const uint8_t stream_type = pl[e];
+        const uint16_t pid =
+            (uint16_t)(((pl[e + 1U] & 0x1FU) << 8) | pl[e + 2U]);
+        const uint16_t es_len =
+            (uint16_t)(((pl[e + 3U] & 0x0FU) << 8) | pl[e + 4U]);
+        e += 5U + (size_t)es_len;
+        if (stream_type == 0x0FU || stream_type == 0x03U ||
+            stream_type == 0x04U) {             /* AAC ADTS / MP3 / MP2 */
+            ctx->ts_audio_pid = pid;
+            return;
+        }
+    }
+}
+
+/* Аудио-PES: payload_unit_start → срезаем PES-заголовок (start-code
+ * 00 00 01 + флаги + длина заголовка), дальше — чистые ADTS/MP3-кадры. */
+static bool hls_ts_audio_payload(omnia_hls_seg_ctx_t *ctx,
+                                 omnia_hls_seg_write_fn write, void *user,
+                                 const uint8_t *pl, size_t plen, bool pusi)
+{
+    if (!pusi) {
+        /* Продолжение PES — payload идёт как есть. */
+        return hls_ring_write(write, user, ctx, pl, plen);
+    }
+    if (plen >= 9U && pl[0] == 0U && pl[1] == 0U && pl[2] == 1U) {
+        const uint16_t pes_len = (uint16_t)((pl[4] << 8) | pl[5]);
+        size_t pay_off = 9U + (size_t)pl[8];    /* PES_header_data_length */
+        size_t pay_end = plen;
+        if (pes_len > 0U && (size_t)(6U + pes_len) < pay_end) {
+            pay_end = 6U + (size_t)pes_len;     /* конец PES до набивки */
+        }
+        if (pay_off >= pay_end) return true;
+        return hls_ring_write(write, user, ctx, pl + pay_off,
+                              pay_end - pay_off);
+    }
+    /* pusi без PES-синхры — отдаём как есть (сигнатуру поймает декодер). */
+    return hls_ring_write(write, user, ctx, pl, plen);
+}
+
+/* Один собранный TS-пакет (188 Б). */
+static bool hls_ts_packet(omnia_hls_seg_ctx_t *ctx,
+                          omnia_hls_seg_write_fn write, void *user)
+{
+    const uint8_t *p = ctx->ts_pkt;
+    if (p[0] != 0x47U) {
+        ctx->ts_synced = false;                 /* потеря синхры → resync */
+        return true;
+    }
+    const bool pusi = (p[1] & 0x40U) != 0U;
+    const uint16_t pid = (uint16_t)(((p[1] & 0x1FU) << 8) | p[2]);
+    const uint8_t afc = (uint8_t)((p[3] >> 4) & 0x03U);
+    size_t pay = 4U;
+    if (afc == 2U || afc == 3U) {               /* adaptation field */
+        pay = 5U + (size_t)p[4];
+        if (pay >= 188U) return true;
+    }
+    if (afc == 0U || pay >= 188U) return true;  /* payload отсутствует */
+    const uint8_t *pl = p + pay;
+    const size_t plen = 188U - pay;
+    if (pid == 0U) {
+        if (pusi) hls_ts_parse_pat(ctx, pl, plen);
+        return true;
+    }
+    if (ctx->ts_pmt_pid != 0U && pid == ctx->ts_pmt_pid) {
+        if (pusi) hls_ts_parse_pmt(ctx, pl, plen);
+        return true;
+    }
+    if (ctx->ts_audio_pid != 0U && pid == ctx->ts_audio_pid) {
+        return hls_ts_audio_payload(ctx, write, user, pl, plen, pusi);
+    }
+    return true;                                /* PCR/прочие PID — мимо */
+}
+
+/* Поток байтов сегмента → сборка пакетов по188 с инкрементальным resync. */
+static bool hls_ts_feed(omnia_hls_seg_ctx_t *ctx, const uint8_t *data,
+                        size_t len, omnia_hls_seg_write_fn write, void *user)
+{
+    size_t off = 0U;
+    while (off < len) {
+        if (!ctx->ts_synced) {
+            /* Поиск синхробайта: кандидат принимаем, если через188 байт
+             * (когда оба уже в буфере) тоже 0x47 — ложных срабатываний
+             * в аудио-payload почти не бывает. Байты до синхры — мусор
+             * (начало сегмента), отбрасываем. */
+            size_t i = off;
+            for (; i < len; ++i) {
+                if (data[i] != 0x47U) continue;
+                if (i + 188U < len && data[i + 188U] != 0x47U) continue;
+                break;
+            }
+            if (i >= len) return true;
+            off = i;
+            ctx->ts_synced = true;
+        }
+        const size_t need = 188U - ctx->ts_have;
+        const size_t take = (len - off < need) ? (len - off) : need;
+        memcpy(ctx->ts_pkt + ctx->ts_have, data + off, take);
+        ctx->ts_have += take;
+        off += take;
+        if (ctx->ts_have == 188U) {
+            ctx->ts_have = 0U;
+            if (!hls_ts_packet(ctx, write, user)) return false;
+        }
+    }
+    return true;
+}
+
 /* Приём байтов сегмента. Схема:
  *   init      — накопление moov в pre (≤8 КиБ), разбор снаружи;
  *   media     — фаза 0: полный префикс в pre (сырая сигнатура → raw
@@ -464,12 +672,16 @@ static bool hls_write_payload(omnia_hls_seg_ctx_t *ctx,
  *               (следующий mdat ищется так же); пре полон без mdat
  *               (moof > 8 КиБ) → pass-through без потери байт. */
 bool omnia_hls_seg_feed(omnia_hls_seg_ctx_t *ctx, const uint8_t *data, size_t len,
-                        const omnia_hls_mp4_session_t *session,
+                        omnia_hls_mp4_session_t *session,
                         omnia_hls_seg_write_fn write, void *user)
 {
     if (!ctx || !write) return false;
     if (len == 0U) return true;
     if (!data) return false;
+    if (ctx->ts) {
+        /* MPEG-TS (.ts): патч омнивородного HLS — свой демуксер. */
+        return hls_ts_feed(ctx, data, len, write, user);
+    }
     if (!ctx->mp4 || ctx->passthrough) {
         /* Сырой сегмент (URL без .mp4/.m4s) либо уже переключённый. */
         return hls_ring_write(write, user, ctx, data, len);

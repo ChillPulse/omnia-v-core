@@ -1622,11 +1622,10 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
      * консистентен, а запись сотен КиБ не должна блокировать декодер. */
     omnia_radio_favorites_store_unlock();
 
-    const esp_err_t err = omnia_radio_favorites_store_save(current);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "cannot persist radio favorites: %s", esp_err_to_name(err));
-        return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
-    }
+    /* Дебаунс 5000 мс (пакет «стабилизация живого эфира»): серия
+     * перестановок ↑/↓ и звёздочек — одна фоновая запись слота из задачи
+     * fav_flash; браузер получает ответ мгновенно. */
+    omnia_radio_favorites_store_mark_dirty();
     char response[72];
     const int response_len = snprintf(response, sizeof(response),
                                       "{\"ok\":true,\"count\":%u}",
@@ -1698,11 +1697,10 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
             ? send_json(req, 200, response)
             : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     }
-    const esp_err_t err = omnia_radio_favorites_store_save(current);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "cannot persist imported favorites: %s", esp_err_to_name(err));
-        return send_json(req, 500, "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
-    }
+    /* Дебаунс 5000 мс: пакетный импорт (сотни станций) тоже пишется одной
+     * фоновой записью после ответа — Flash не блокирует ни запрос, ни
+     * декодер (принудительный сброс dirty — перед выключением/перезагрузкой). */
+    omnia_radio_favorites_store_mark_dirty();
     char response[72];
     const int response_len = snprintf(response, sizeof(response),
                                       "{\"ok\":true,\"count\":%u,\"added\":%u}",
@@ -1751,6 +1749,10 @@ static esp_err_t h_wifi_forget(httpd_req_t *req)
     if (!check_csrf(req)) {
         return send_err(req, OMNIA_WEB_ERR_SYNTAX);
     }
+    /* Перед «выключением» домашнего доступа (перенастройка устройства):
+     * принудительный сброс dirty — неотложенный список не должен ждать
+     * 5-секундного дебаунса. */
+    omnia_radio_favorites_store_flush_if_dirty();
     omnia_wifi_forget();
     return send_json(req, 200, "{\"ok\":true}");
 }
