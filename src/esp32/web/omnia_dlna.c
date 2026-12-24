@@ -270,7 +270,7 @@ static void dlna_station_name(char *out, size_t cap)
  * предыдущий эфир останавливается тем же 45-мс S-fade, что и веб-станция). */
 static esp_err_t dlna_start_current(void)
 {
-    char station[DLNA_NAME_CAP];
+    char station[DLNA_NAME_CAP * 2U + 4U];
     dlna_station_name(station, sizeof(station));
     const esp_err_t err = omnia_radio_play(s_dlna_current_uri, station);
     if (err == ESP_OK) {
@@ -897,11 +897,11 @@ static void ssdp_respond_search(int sock, const struct sockaddr_in *from,
 {
     char ip[24];
     (void)dlna_current_ip(ip, sizeof(ip));
-    char usn[192];
+    char usn[224];
     ssdp_usn_for(st, usn, sizeof(usn));
     size_t len = 0U;
     s_ssdp_tx[0] = '\0';
-    char tmp[512];
+    char tmp[1024];
     (void)snprintf(tmp, sizeof(tmp),
                    "HTTP/1.1 200 OK\r\n"
                    "CACHE-CONTROL: max-age=%u\r\n"
@@ -924,11 +924,11 @@ static void ssdp_notify_alive(int sock, const char *nt)
 {
     char ip[24];
     (void)dlna_current_ip(ip, sizeof(ip));
-    char usn[192];
+    char usn[224];
     ssdp_usn_for(nt, usn, sizeof(usn));
     size_t len = 0U;
     s_ssdp_tx[0] = '\0';
-    char tmp[512];
+    char tmp[1024];
     (void)snprintf(tmp, sizeof(tmp),
                    "NOTIFY * HTTP/1.1\r\n"
                    "HOST: %s:%u\r\n"
