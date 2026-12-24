@@ -701,6 +701,9 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
     }
     if (strcmp(request->action, "clear") == 0) return !items_seen && !name_seen && !url_seen;
     if (strcmp(request->action, "replace") == 0) return items_seen && !name_seen && !url_seen;
+    /* Сброс всех LUFS-замеров: только action, никаких полей. */
+    if (strcmp(request->action, "lufs_reset_all") == 0)
+        return !items_seen && !name_seen && !url_seen && !trim_seen && !before_seen;
     return false;
 }
 

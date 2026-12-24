@@ -664,7 +664,7 @@
          radio-browser), через MCU не ходит. -->
     <div class="art" id="pArt">
       <span class="art-fb" id="pArtFallback">OMNIA · NOW PLAYING</span>
-      <img id="pLogoImg" alt="" hidden loading="lazy" referrerpolicy="no-referrer">
+      <img id="pLogoImg" alt="" hidden referrerpolicy="no-referrer">
     </div>
     <div class="track-row">
       <div class="track" id="pTrack">—</div>
@@ -715,10 +715,10 @@
 
   <section class="card" style="margin-top:12px">
     <div class="radio-tabs" role="tablist" aria-label="Радиостанции">
-      <button id="radioSearchTab" role="tab" aria-selected="true" aria-controls="radioSearchPanel">Поиск эфира</button>
-      <button id="radioPlaylistTab" role="tab" aria-selected="false" aria-controls="radioPlaylistPanel" tabindex="-1">Плейлист</button>
+      <button id="radioSearchTab" role="tab" aria-selected="false" aria-controls="radioSearchPanel" tabindex="-1">Поиск эфира</button>
+      <button id="radioPlaylistTab" role="tab" aria-selected="true" aria-controls="radioPlaylistPanel">Плейлист</button>
     </div>
-    <div id="radioSearchPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioSearchTab">
+    <div id="radioSearchPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioSearchTab" hidden>
     <div class="row" style="margin-top:10px">
       <input id="radioSearch" type="search" placeholder="Поиск станции по каталогу" autocomplete="off">
       <button id="radioSearchBtn">Найти</button>
@@ -764,7 +764,7 @@
     </div>
     <div id="radioResults" class="netlist radio-scroll" aria-live="polite"></div>
     </div>
-    <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab" hidden>
+    <div id="radioPlaylistPanel" class="radio-panel" role="tabpanel" aria-labelledby="radioPlaylistTab">
     <!-- §Часть3.3: шапка плейлиста — жанр/категория, случайная станция и
          таймер сна (затухание громкости в последние 60 секунд). -->
     <div class="playlist-head">
@@ -938,13 +938,16 @@
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
-      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (~5 с), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
+      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (лимит — от буфера: ~18.5–26.5 с на станцию), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
       <button id="radioAvailScan" title="Одним проходом проверяет доступность всех станций плейлиста и меряет LUFS там, где станция играет">Быстрый скан доступности + LUFS</button>
       <!-- §Ревизия: явная остановка любого работающего скана — видна рядом
            с обеими кнопками сканера только во время работы. -->
       <button id="scanStopBtn" class="hide">Стоп скан</button>
       <!-- §Ревизия: единичный свежий замер текущей играющей станции. -->
       <button id="lufsRescanBtn" title="Сбрасывает прежний trim и запускает свежие 3 окна по 1.5 с на текущей станции; бейдж громкости обновляется сразу">Пересканировать текущую</button>
+      <!-- П.5: массовый сброс калибровок; sidecar radio-lufs-N.bin уходит
+           в фон fav_flash (основной слот плейлиста не переписывается). -->
+      <button id="lufsResetAllBtn" class="danger hide" title="Сбрасывает поправку всех станций (маркер 127 «не откалибрована»); sidecar сохраняется фоном">Сбросить все замеры (0)</button>
     </div>
     <div class="note">Автоскан последовательно проигрывает некалиброванные станции
       плейлиста и сохраняет поправку каждой (включая точные 0.0 дБ). Станции,
@@ -1415,6 +1418,8 @@ $("srcToggle").onclick = () => {
   const open = !!body.hidden;
   body.hidden = !open;
   $("srcToggle").setAttribute("aria-expanded", String(open));
+  try { localStorage.setItem("omnia.srcOpen", open ? "1" : "0"); }
+  catch(e){ /* приватный режим */ }
 };
 
 function renderSrc(){
@@ -1430,7 +1435,12 @@ function renderSrc(){
       b.title = (SRC_DESC[s.id] || s.name) + " — скоро";
     } else {
       b.title = SRC_DESC[s.id] || s.name;
-      b.onclick = () => send("/api/source", {src:s.id});
+      b.onclick = () => {
+        /* Последний выбранный источник запоминаем (п.2): до первого кадра
+         * /api/state строка панели рисуется из localStorage. */
+        try { localStorage.setItem("omnia.src", s.id); } catch(e){}
+        send("/api/source", {src:s.id});
+      };
     }
     box.appendChild(b);
   });
@@ -1893,14 +1903,34 @@ async function stationLogoLookup(url){
       }));
     if (icon) return icon;
   }
+  /* Запасной шаг (п.4): stations/search по очищенному имени — первая запись
+   * с пригодным внешним favicon (127.0.0.1/localhost отбрасывает
+   * stationIconUsable). */
+  for (const name of stationNamesFor(url)){
+    const query = stationSearchName(name);
+    if (!query) continue;
+    const list = await radioFetchJson("/json/stations/search?name=" +
+      encodeURIComponent(query) + "&limit=5&order=clickcount&reverse=true");
+    const icon = pick(Array.isArray(list) ? list : []);
+    if (icon) return icon;
+  }
   return "";
 }
 function stationLogoFetch(url){
   if (pLogoPending === url || typeof fetch !== "function") return;
   pLogoPending = url;
   stationLogoLookup(url)
-    .then(icon => stationLogoSet(url, icon))
-    .catch(() => stationLogoSet(url, ""))   /* нет интернета — до перезагрузки */
+    .then(icon => {
+      /* Причина «без обложки» всегда видна в DevTools. */
+      if (!icon) console.debug("[logo] каталог не дал favicon:", url);
+      stationLogoSet(url, icon);
+    })
+    .catch(err => {
+      /* Все зеркала radio-browser недоступны/упали. */
+      console.debug("[logo] зеркала каталога недоступны:", url,
+                    err && err.message ? err.message : err);
+      stationLogoSet(url, "");
+    })
     .then(() => {
       if (pLogoPending === url) pLogoPending = "";
       stationLogoApply(true);
@@ -1941,8 +1971,10 @@ function stationLogoApply(force){
   showCard();
   img.onload = () => {
     if (pLogoUrl !== url) return;
-    img.hidden = false;
-    fb.hidden = true;
+    /* naturalWidth = 0 — «загрузка» без пикселей (битая/пустая картинка):
+     * возвращаем карточку и не кэшируем адрес. */
+    if (img.naturalWidth > 0){ img.hidden = false; fb.hidden = true; }
+    else { showCard(); stationLogoSet(url, ""); }
   };
   img.onerror = () => {
     if (pLogoUrl !== url) return;
@@ -2049,6 +2081,14 @@ function lufsCalibrated(v){
   return v !== null && v !== undefined && v !== LUFS_UNCAL;
 }
 const radioDeadUrls = new Set();
+/* Кнопка «Сбросить все замеры (N)»: N — станции с записанным trim (≠127). */
+function radioLufsResetBtnUpdate(){
+  const btn = $("lufsResetAllBtn");
+  if (!btn) return;
+  const n = radioFavorites.filter(s => lufsCalibrated(s.lufs)).length;
+  btn.classList.toggle("hide", n === 0);
+  btn.textContent = "Сбросить все замеры (" + n + ")";
+}
 function radioDeadBtnUpdate(){
   const btn = $("deadRemoveBtn");
   if (!btn) return;
@@ -2195,7 +2235,7 @@ function radioUpdateSelection(){
     if (reset) reset.classList.toggle("hide", !lufsCal);
   }
 }
-function radioMakeEntry(name, detail, url){
+function radioMakeEntry(name, detail, url, ctx){
   const row = document.createElement("div");
   row.className = "net radio-entry";
   row.dataset.url = url;
@@ -2206,6 +2246,9 @@ function radioMakeEntry(name, detail, url){
     /* Кнопки меню/звёзды не должны дёргать запуск станции. */
     if (e && e.target && e.target.closest && e.target.closest(".no-drag"))
       return Promise.resolve();
+    /* Контекст запуска (п.3): ⏮/⏭ и ←/→ листают список, из которого
+     * станцию запустили — результаты поиска или отфильтрованный плейлист. */
+    radioMoveCtx = ctx || "playlist";
     /* Промис возвращаем намеренно (как и раньше): системный click() ждёт
      * завершения, включая радио-обновление — на этом держатся тесты. */
     return radioPlay(url, name, false);
@@ -2298,6 +2341,31 @@ function radioApplyFrame(frame){
  * падает на null.items. Повторная загрузка — автоматически при реконнекте
  * WebSocket (см. sock.onopen). */
 let radioFavoritesLoaded = false;
+/* Одна мягкая прокрутка плейлиста к активной играющей строке: после первой
+ * загрузки списка и по клику на название в карточке «Сейчас играет».
+ * Регулярные кадры WebSocket-статуса прокрутку НЕ дёргают (п.2 стенда). */
+let radioPlaylistScrolled = false;
+function radioScrollToPlaying(force){
+  if (radioPlaylistScrolled && !force) return;
+  const box = $("radioFavorites");
+  let row = null;
+  if (box && box.children){
+    for (const r of box.children){
+      if (r.classList && (r.classList.contains("is-playing") ||
+          r.classList.contains("is-selected"))){ row = r; break; }
+    }
+  }
+  if (!row || !row.scrollIntoView) return;  /* играть нечего — попробуем позже */
+  radioPlaylistScrolled = true;
+  try { row.scrollIntoView({block: "center", behavior: "smooth"}); }
+  catch(e){ /* старые браузеры */ }
+}
+$("pTrack").onclick = () => {
+  /* Клик по названию в «Сейчас играет» — показать строку в плейлисте:
+   * вкладка (если скрыта) + одна прокрутка к играющей станции. */
+  if ($("radioPlaylistPanel") && $("radioPlaylistPanel").hidden) radioSelectTab(true);
+  radioScrollToPlaying(true);
+};
 async function radioFavoritesRefresh(){
   let data = null;
   try {
@@ -2310,6 +2378,7 @@ async function radioFavoritesRefresh(){
     radioFavoritesRender();
     if (radioSearchResults.length) radioRenderSearchResults();
     radioUpdateSelection();
+    radioScrollToPlaying();           /* первая загрузка — один раз */
     return;
   }
   /* Сбой/пустой ответ: последний удачный список сохраняем как есть;
@@ -2589,6 +2658,7 @@ function radioPlaylistSyncCats(){
   sel.value = values.includes(prev) ? prev : "all";
 }
 function radioFavoritesRender(){
+  radioLufsResetBtnUpdate();   /* счётчик сброса замеров всегда свежий */
   const box = $("radioFavorites");
   box.textContent = "";
   radioVisibleFavorites = [];
@@ -2603,7 +2673,7 @@ function radioFavoritesRender(){
     radioVisibleFavorites.push(station);
     /* Нумерация строк: моноширинный «1.» перед названием (опция в localStorage). */
     const displayName = radioNumbering ? (idx + 1) + ". " + station.name : station.name;
-    const row = radioMakeEntry(displayName, station.url, station.url);
+    const row = radioMakeEntry(displayName, station.url, station.url, "playlist");
     /* §Ревизия: звёздочка — лёгкая иконочная кнопка строго по иконке. */
     const star = radioIcon(station.starred ? "★" : "☆", "Избранное: " + station.name, async () => {
       try {
@@ -2790,6 +2860,10 @@ async function radioFavoriteRemove(url){
  * переключаемся на следующее; обрезания выдачи нет (список растёт),
  * ESP32 в запрос не вовлечён — каталог грузит браузер напрямую. */
 let radioSearchResults = [];
+/* Отфильтрованная выдача поиска — её листают ⏮/⏭ после запуска из «Поиска». */
+let radioVisibleSearch = [];
+/* Контекст последнего запуска станции: из «Плейлиста» или «Поиска эфира». */
+let radioMoveCtx = "playlist";
 let radioSearchOffset = 0, radioSearchLoading = false, radioSearchDone = false;
 let radioSearchActive = false, radioSearchMirror = 0;
 const RADIO_MIRRORS = ["all", "de1", "de2", "nl1", "nl2", "at1", "at2", "fi1", "es1"];
@@ -2960,6 +3034,7 @@ function radioRenderSearchResults(){
         !entry.details.toLowerCase().includes(query)) return false;
     return true;
   });
+  radioVisibleSearch = visible;   /* ⏮/⏭ после запуска из «Поиска» (п.3) */
   if (!visible.length){
     box.textContent = format !== "all"
       ? "Нет станций выбранного формата в этой выдаче. Выберите «Все», чтобы увидеть остальные."
@@ -2967,7 +3042,7 @@ function radioRenderSearchResults(){
     return;
   }
   for (const entry of visible){
-    const row = radioMakeEntry(entry.name, entry.details, entry.url);
+    const row = radioMakeEntry(entry.name, entry.details, entry.url, "search");
     row.appendChild(radioAddButton(entry.name, entry.url, entry.favicon));
     box.appendChild(row);
   }
@@ -3094,6 +3169,9 @@ function radioSelectTab(playlist){
     $(id + "Tab").tabIndex = active ? 0 : -1;
     $(id + "Panel").hidden = !active;
   }
+  /* Последняя открытая вкладка переживает перезагрузку страницы. */
+  try { localStorage.setItem("omnia.radioTab", playlist ? "playlist" : "search"); }
+  catch(e){ /* приватный режим */ }
 }
 $("radioSearchTab").onclick = () => radioSelectTab(false);
 $("radioPlaylistTab").onclick = () => radioSelectTab(true);
@@ -3106,6 +3184,11 @@ for (const id of ["radioSearchTab", "radioPlaylistTab"]){
     $(playlist ? "radioPlaylistTab" : "radioSearchTab").focus();
   };
 }
+/* Открытие страницы: «Плейлист» по умолчанию, последний выбор — из
+ * localStorage (п.2 стенда). */
+try {
+  radioSelectTab((localStorage.getItem("omnia.radioTab") || "playlist") !== "search");
+} catch(e){ radioSelectTab(true); }
 /* §Ревизия: чекбокс «Только избранные ★» убран — категория «★ Избранные»
  * живёт внутри выпадающего списка «Жанр / Категория». */
 /* §Часть3.3: фильтр шапки плейлиста и случайная станция из видимого списка. */
@@ -3293,6 +3376,25 @@ function radioLufsScanNext(){
   st.startedAt = Date.now();
   void radioPlay(s.url, s.name, false);
 }
+/* Лимит ожидания одной станции автоскана — от АКТИВНОГО порога буфера
+ * (п.6 стенда): дубль стартового капа прошивки max(12 с, target*4+4 с)
+ * + 6.5 с (3 окна замера по 1.5 с). Для FLAC/цели 4000 мс — 26.5 с:
+ * тяжёлые Lossless-станции успевают набрать подушку и откалиброваться;
+ * пол 20 с — прежний лимит, чтобы лёгкие станции не обрывались раньше. */
+function lufsStationLimitMs(){
+  let target = 1500;
+  const sel = $("radioBufferSel") ? $("radioBufferSel").value : "auto";
+  if (sel && sel !== "auto") target = Number(sel) || 1500;
+  else {
+    const d = radioData || {};
+    const flac = d.codec === "flac" ||
+      String(d.content_type || "").toLowerCase().includes("flac") ||
+      (radioLastSelection && /flac/i.test(radioLastSelection.name || ""));
+    target = flac ? 4000 : 1500;
+  }
+  const cap = Math.max(12000, target * 4 + 4000);
+  return Math.max(20000, cap + 6500);
+}
 async function radioLufsScanStart(mode){
   if (radioLufsScanState) return;
   if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
@@ -3316,7 +3418,7 @@ async function radioLufsScanStart(mode){
     const s = st.list[st.i];
     if (!s) return;
     const elapsed = Date.now() - st.startedAt;
-    const timedOut = elapsed > 20000;
+    const timedOut = elapsed > lufsStationLimitMs();
     const d = radioData || {};
     const isCurrent = (d.requested_url || d.url || "") === s.url;
     /* Ошибка эфира (сетевой таймаут / HTTP-ошибка / цикл редиректов):
@@ -3431,6 +3533,22 @@ $("lufsRescanBtn").onclick = async () => {
   } catch(e){ toast(e.message, "bad"); }
 };
 /* Очистка «трупов»: подтверждение + пакетное удаление из плейлиста. */
+/* П.5: подтверждение → маркер 127 всем записям → фоновый sidecar →
+ * бейджи/строки обновляются из локального списка. */
+$("lufsResetAllBtn").onclick = async () => {
+  const n = radioFavorites.filter(s => lufsCalibrated(s.lufs)).length;
+  if (!n){ toast("Все замеры уже сброшены", ""); return; }
+  if (radioLufsScanState){ toast("Дождитесь окончания скана", "bad"); return; }
+  if (!confirm("Сбросить все замеры LUFS (" + n + ")? Поправки будут сняты со всех станций.")) return;
+  try {
+    const r = await api("/api/radio/favorites", {action:"lufs_reset_all"});
+    const reset = r && r.reset != null ? r.reset : n;
+    for (const s of radioFavorites) s.lufs = LUFS_UNCAL;
+    radioFavoritesRender();
+    radioUpdateSelection();          /* бейдж активной поправки */
+    toast("Сброшено замеров: " + reset, "good");
+  } catch(e){ toast(e.message, "bad"); }
+};
 $("deadRemoveBtn").onclick = async () => {
   const urls = Array.from(radioDeadUrls);
   if (!urls.length) return;
@@ -3959,15 +4077,25 @@ $("pPlay").onclick = () => {
   else toggleMute(true);
 };
 $("pStop").onclick = () => radioControl("stop");
-function radioMove(delta){
-  /* Превью/следующая — по пользовательскому плейлисту, а не по тестовым
-   * пресетам (их убрали вместе с мусором на главном экране). */
-  if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
+function radioMoveIn(list, delta){
   const current = radioLastSelection
-    ? radioFavorites.findIndex(s => s.url === radioLastSelection.url) : -1;
-  const next = current < 0 ? (delta > 0 ? 0 : radioFavorites.length - 1)
-    : (current + delta + radioFavorites.length) % radioFavorites.length;
-  radioPlay(radioFavorites[next].url, radioFavorites[next].name, false);
+    ? list.findIndex(s => s.url === radioLastSelection.url) : -1;
+  const next = current < 0 ? (delta > 0 ? 0 : list.length - 1)
+    : (current + delta + list.length) % list.length;
+  radioPlay(list[next].url, list[next].name, false);
+}
+function radioMove(delta){
+  /* Контекстное переключение (п.3): ⏮/⏭ и ←/→ листают список, из которого
+   * станцию запустили. Из «Поиска эфира» — текущая отфильтрованная выдача;
+   * из «Плейлиста» — именно видимые строки (категория ★ Избранные / жанр). */
+  if (radioMoveCtx === "search"){
+    if (!radioVisibleSearch.length){ toast("Список поиска пуст", "bad"); return; }
+    radioMoveIn(radioVisibleSearch, delta);
+    return;
+  }
+  const pool = radioVisibleFavorites.length ? radioVisibleFavorites : radioFavorites;
+  if (!pool.length){ toast("Плейлист пуст", "bad"); return; }
+  radioMoveIn(pool, delta);
 }
 $("pPrev").onclick = () => radioMove(-1);
 $("pNext").onclick = () => radioMove(1);
@@ -4478,6 +4606,13 @@ try {
 } catch(e){ applyPersona("obsidian", false); applyRing("music", false); }
 
 renderSrc();
+/* П.2: восстановление клиентских предпочтений — открытая панель «Источник»
+ * и последний выбранный источник (до первого кадра состояния). */
+try {
+  if (localStorage.getItem("omnia.srcOpen") === "1") $("srcToggle").click();
+  const lastSrc = localStorage.getItem("omnia.src");
+  if (lastSrc) updateSourceNote(lastSrc);
+} catch(e){ /* приватный режим */ }
 showScreen(location.hash ? location.hash.replace("#", "") :
            (localStorage.getItem("omnia.screen") || "player"));
 wsConnect();                 /* сначала WS; HTTP-поллинг — только фолбэк */

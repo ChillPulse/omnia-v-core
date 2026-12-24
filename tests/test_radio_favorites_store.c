@@ -91,7 +91,7 @@ static void spit(const char *path, const uint8_t *data, size_t n)
 static void reboot(void)
 {
     s_loaded = false;
-    s_dirty = s_order_dirty = false;
+    s_dirty = s_order_dirty = s_lufs_dirty = false;
     memset(&s_favorites, 0xA5, sizeof(s_favorites));
     memset(s_order, 0xA5, sizeof(s_order));
     assert(omnia_radio_favorites_store_init() == ESP_OK);
@@ -177,11 +177,12 @@ static void test_order_move_skips_main_slot(void)
 
     test_delay_calls = 0U;
     order_fixture(ORDER_TEST_STATIONS);
-    /* Состав: основной слот ушёл кусками по 2048 Б с паузой 20 мс. */
+    /* Состав: основной слот ушёл кусками по 512 Б с паузой 65 мс —
+     * стенд (I2S ≥130 мс при полном сохранении) требует именно их. */
     const size_t main_bytes = slurp(RADIO_FAVORITES_SLOT0, blob[0]);
     assert(main_bytes > 10U * RADIO_FAVORITES_CHUNK_BYTES);
     assert(test_delay_calls == main_bytes / RADIO_FAVORITES_CHUNK_BYTES);
-    assert(test_delay_last == 20U && RADIO_FAVORITES_CHUNK_BYTES == 2048U);
+    assert(test_delay_last == 65U && RADIO_FAVORITES_CHUNK_BYTES == 512U);
     /* …и сразу синхронизирован индекс: исходный порядок 0..count-1. */
     assert(slurp(newest_order_path(), blob[1]) == RADIO_ORDER_FILE_SIZE);
     assert(memcmp(blob[1], "OMNIAOR1", 8U) == 0);
@@ -548,7 +549,7 @@ int main(void)
     test_order_fallbacks();
     test_order_with_content_changes();
     puts("[OK] radio-order: move пишет только индекс 2072 Б, fallback на битый "
-         "CRC/count/поколение, состав — куски 2 КиБ + 20 мс");
+         "CRC/count/поколение, состав — куски 512 Б + 65 мс");
 
     /* ---- Единая дедупликация URL при добавлении (store_add, п.5) ---- */
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
@@ -595,4 +596,47 @@ int main(void)
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     puts("[OK] store_add: нормализованный ключ URL (http/https, регистр, '/'), "
          "duplicate:true, лимит NO_MEM");
+
+    /* ---- П.5: массовый сброс LUFS-замеров (маркер 127, sidecar в фоне) ---- */
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    reboot();
+    size_t reset = 99;
+    /* Пусто — сбрасывать нечего. */
+    assert(omnia_radio_favorites_store_lufs_reset_all(&reset) == ESP_OK);
+    assert(reset == 0U && !s_dirty && !s_lufs_dirty);
+
+    bool reset_dup = false;
+    assert(omnia_radio_favorites_store_add("One", "https://one.example/",
+                                           &reset_dup) == ESP_OK);
+    assert(omnia_radio_favorites_store_add("Two", "https://two.example/",
+                                           &reset_dup) == ESP_OK);
+    assert(omnia_radio_favorites_store_set_trim("https://one.example/", 18) == ESP_OK);
+    assert(omnia_radio_favorites_store_set_trim("https://two.example/", -12) == ESP_OK);
+    favorites_flush_now();
+    assert(!s_dirty && !s_lufs_dirty);
+
+    /* Сброс: обе записи → 127, счётчик = число сброшенных; основной слот
+     * НЕ помечен (trim в него не входит) — dirty нужен только sidecar,
+     * который на хосте пишется немедленно (таймера/задачи нет). */
+    assert(omnia_radio_favorites_store_lufs_reset_all(&reset) == ESP_OK);
+    assert(reset == 2U && !s_dirty && !s_lufs_dirty);
+    assert(s_favorites.items[0].lufs_trim_half_db == INT8_MAX);
+    assert(s_favorites.items[1].lufs_trim_half_db == INT8_MAX);
+
+    /* Повторный вызов: всё уже 127 — сбрасывать нечего. */
+    reset = 99;
+    assert(omnia_radio_favorites_store_lufs_reset_all(&reset) == ESP_OK);
+    assert(reset == 0U && !s_lufs_dirty);
+
+    /* Переживает перезагрузку: состав цел, trim — маркер (записи с 127
+     * в sidecar не сохраняются). */
+    reboot();
+    assert(s_favorites.count == 2U);
+    assert(s_favorites.items[0].lufs_trim_half_db == INT8_MAX);
+    assert(s_favorites.items[1].lufs_trim_half_db == INT8_MAX);
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    puts("[OK] lufs_reset_all: маркер 127 всем, счётчик, main не тронут, "
+         "сторонний sidecar переживает сброс");
 }

@@ -1636,6 +1636,22 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
         }
         omnia_radio_lufs_refresh(); /* новый trim — сразу на тракт */
         return radio_favorites_send_count(req, current->count);
+    } else if (strcmp(request.action, "lufs_reset_all") == 0) {
+        /* П.5: сброс всех замеров — маркер 127 всем записям, sidecar
+         * radio-lufs-N.bin уходит в фон fav_flash; общий путь ниже НЕ
+         * нужен (основной слот не меняется), поэтому отвечаем сразу. */
+        size_t reset = 0;
+        if (omnia_radio_favorites_store_lufs_reset_all(&reset) != ESP_OK) {
+            omnia_radio_favorites_store_unlock();
+            return send_json(req, 500,
+                             "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
+        }
+        char response[96];
+        snprintf(response, sizeof(response),
+                 "{\"ok\":true,\"reset\":%u,\"count\":%u}",
+                 (unsigned)reset, (unsigned)favorites->count);
+        omnia_radio_favorites_store_unlock();
+        return send_json(req, 200, response);
     } else if (strcmp(request.action, "clear") == 0) {
         memset(favorites, 0, sizeof(*favorites));
     } else if (strcmp(request.action, "replace") != 0) {

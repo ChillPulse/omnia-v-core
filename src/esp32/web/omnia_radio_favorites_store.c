@@ -49,10 +49,14 @@
 #define RADIO_ORDER_VERSION 1U
 #define RADIO_ORDER_FILE_SIZE \
     (RADIO_ORDER_HEADER_SIZE + OMNIA_RADIO_FAVORITES_MAX * sizeof(uint16_t))
-/* Основной слот пишется кусками по 2 КиБ с паузой: между ними кэш/PSRAM
- * свободны, и декодер с I2S-фидером успевают пополнить буферы. */
-#define RADIO_FAVORITES_CHUNK_BYTES 2048U
-#define RADIO_FAVORITES_CHUNK_PAUSE_MS 20U
+/* Основной слот пишется кусками МАЛЕНЬКИМИ с ДЛИННОЙ паузой: стенд
+ * (506 станций, полная запись 3333 мс) показал, что куски 2 КиБ + 20 мс
+ * не дают кэшу SPI Flash / Octal PSRAM освободиться — выход I2S проседал
+ * со 149 до 33 мс (полный PCM = 4408 мс). 512 Б + 65 мс удерживают буфер
+ * выше 130 мс. Компактный индекс radio-order-N.bin (2072 Б) пишется
+ * одной порцией и этими константами не пользуется. */
+#define RADIO_FAVORITES_CHUNK_BYTES 512U
+#define RADIO_FAVORITES_CHUNK_PAUSE_MS 65U
 
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
@@ -76,6 +80,9 @@ static StaticSemaphore_t s_lock_buffer;
  * перестановок ↑/↓ не гоняет ~3.5-секундный rewrite на каждое нажатие. */
 #define RADIO_FAVORITES_FLUSH_DELAY_US (5000 * 1000)
 static volatile bool s_dirty;        /* изменился СОСТАВ/поля — полный слот */
+/* Только trim-байты сброшены (lufs_reset_all): основной слот НЕ переписывается
+ * (trim в него не входит) — в фоне fav_flash пишется лишь radio-lufs-N.bin. */
+static volatile bool s_lufs_dirty;
 static volatile bool s_order_dirty;  /* изменился только порядок — индекс */
 static esp_timer_handle_t s_save_timer;
 static TaskHandle_t s_flush_task;
@@ -768,7 +775,8 @@ esp_err_t omnia_radio_favorites_store_reload(void)
 }
 
 /* Потоковая запись основного слота через s_chunk: на Flash уходят куски по
- * 2 КиБ, fflush() не даёт stdio сдвинуть их в паузу. */
+ * 512 Б с паузой 65 мс (см. RADIO_FAVORITES_CHUNK_*), fflush() не даёт
+ * stdio сдвинуть их в паузу. */
 typedef struct {
     FILE  *file;
     size_t fill;
@@ -919,6 +927,9 @@ static void favorites_flush_now(void)
     if (!s_storage_ready || !s_loaded) return;
     flush_lock();
     omnia_radio_favorites_store_lock();
+    /* Сброс всех LUFS-замеров: trim-байты в основном слоте не живут —
+     * пишем только sidecar, тем же фоновым потоком fav_flash. */
+    if (s_lufs_dirty && lufs_save() == ESP_OK) s_lufs_dirty = false;
     if (!s_dirty && !s_order_dirty) {
         omnia_radio_favorites_store_unlock();
         flush_unlock();
@@ -1061,6 +1072,32 @@ esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
     }
     omnia_radio_favorites_store_mark_dirty();   /* debounced fav_flash */
     omnia_radio_favorites_store_unlock();
+    return ESP_OK;
+}
+
+/* Сброс ВСЕХ LUFS-замеров (п.5 UI «Сбросить все замеры»): каждому записанному
+ * trim выставляется маркер INT8_MAX («не откалибрована»), *reset_count —
+ * сколько станций реально сброшено. Основной слот не трогаем (trim-байты
+ * живут только в sidecar) — radio-lufs-{0,1}.bin сохраняется в фоне fav_flash
+ * (s_lufs_dirty → favorites_schedule_flush). Лок рекурсивный. */
+esp_err_t omnia_radio_favorites_store_lufs_reset_all(size_t *reset_count)
+{
+    if (reset_count) *reset_count = 0U;
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+
+    omnia_radio_favorites_store_lock();
+    size_t reset = 0U;
+    for (size_t i = 0U; i < s_favorites.count; ++i) {
+        if (s_favorites.items[i].lufs_trim_half_db == INT8_MAX) continue;
+        s_favorites.items[i].lufs_trim_half_db = INT8_MAX;
+        ++reset;
+    }
+    if (reset > 0U) {
+        s_lufs_dirty = true;
+        favorites_schedule_flush();   /* фоновая запись sidecar в fav_flash */
+    }
+    omnia_radio_favorites_store_unlock();
+    if (reset_count) *reset_count = reset;
     return ESP_OK;
 }
 
