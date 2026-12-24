@@ -137,7 +137,8 @@ const context = vm.createContext({
   /* Синхронизация серверного списка стаба с radioFavorites из vm (п.5). */
   syncItems: () => {
     items = vm.runInContext('radioFavorites.map(s => ({...s}))', context);
-  }
+  },
+  setServerLufs: lufs => { for (const s of items) s.lufs = lufs; }
 });
 vm.runInContext('let radioData = null, radioLastSelection = null, radioFavorites = [];', context);
 const start = html.indexOf('/* ---------- Web-радио:');
@@ -194,15 +195,36 @@ assert(!headerBlock.includes('<text'), 'logo has no text elements');
 assert(!headerBlock.includes('ALL-IN-ONE'), 'logo slogan removed');
 const transportBlock = html.slice(html.indexOf('<div class="transport">'),
                                   html.indexOf('<div class="bar">'));
-assert.equal((transportBlock.match(/<button/g) || []).length, 4,
-  'transport keeps exactly 4 round buttons');
+assert.equal((transportBlock.match(/<button/g) || []).length, 5,
+  'unified control row: 4 transport buttons + save toggle');
 assert(!transportBlock.includes('muteBtn'), 'MUTE moved out of transport');
 assert(html.indexOf('id="muteBtn"') > html.indexOf('id="toneBtn"'),
   'MUTE sits next to the tone generator in Service menu');
-assert(html.includes('#radioNowAdd{width:32px;height:32px'),
-  'now-playing +/\\u2713 toggle is a round 32x32 button');
+assert(html.includes('#radioNowAdd{padding:0;border-radius:50%'),
+  'save toggle keeps its own high-contrast round glyph');
+assert(html.includes('#radioNowAdd{padding:0;border-radius:50%;font-size:18px'),
+  'save toggle sized for the transport row');
 assert(html.includes('#personaBtns{grid-template-columns:repeat(3,1fr)}'),
   'persona grid is 2x3 so Stealth Monochrome fits');
+/* UX-пакет: двухколоночная карточка, крупный логотип, единый сканер. */
+assert(transportBlock.includes('id="radioNowAdd"'),
+  'save button lives in the unified transport row');
+assert(!html.includes('id="radioAvailScan"'),
+  'old quick-scan button merged into the single scanner');
+assert(html.includes('id="radioScanScope"') &&
+  html.includes('Только неоткалиброванные') && html.includes('Весь плейлист'),
+  'scan scope select (uncalibrated by default / whole playlist)');
+assert(html.includes('id="radioScanAfter"') &&
+  html.includes('Остановить эфир') && html.includes('Вернуть исходную станцию') &&
+  html.includes('Оставить последнюю'), 'after-scan select');
+assert(html.includes('padding:4%'), 'logo padding reduced from 14% to 4%');
+assert(html.includes('.art:has(#pLogoImg:not([hidden])) .art-fb{display:none}'),
+  'fallback fully hidden while the logo is shown');
+assert(html.includes('@media (min-width:481px)') &&
+  html.includes('grid-template-columns:148px minmax(0,1fr)'),
+  'two-column player grid above 480px');
+assert(html.includes('function radioLufsScanTick('),
+  'scan tick is a named function (shared by timer and tests)');
 assert(html.includes('limit=60&offset='), 'search fetches pages of 60');
 assert(html.includes('radioSearchLoading'), 'load-more re-entry guard exists');
 assert(html.includes('new IntersectionObserver'), 'infinite scroll observer');
@@ -224,6 +246,8 @@ const trackRow = html.slice(html.indexOf('class="track-row"'),
                              html.indexOf('class="artist"'));
 assert(!trackRow.toLowerCase().includes('logo') && !trackRow.includes('✕'),
   'track title row has no logo or close icon');
+assert(!trackRow.includes('id="radioNowAdd"'),
+  'save toggle moved out of the title row (full-width track)');
 assert(html.includes('id="pArtFallback"') && html.includes('OMNIA · NOW PLAYING'),
   'clean original card as fallback (no placeholder glyphs)');
 assert(html.includes('favicon: String(station.favicon || "")'),
@@ -542,8 +566,96 @@ vm.runInContext(`(async () => {
   assert.ok($('radioLufsScan').textContent.includes('Сканирование: 0 / 1'),
     'progress counts uncalibrated stations only');
   $('radioLufsScan').onclick();
-  assert.equal($('radioLufsScan').textContent, 'Автоскан LUFS', 'stop restores button');
+  assert.equal($('radioLufsScan').textContent, 'Доступность + LUFS',
+    'stop restores the unified scanner label');
   assert.equal(radioLufsScanState, null, 'scan state cleared on stop');
+
+  /* UX-пакет: охват скана — селект; «Весь плейлист» включает и
+   * откалиброванные станции. */
+  $('radioScanScope').value = 'all';
+  await radioLufsScanStart();
+  assert.ok($('radioLufsScan').textContent.includes(
+    'Сканирование: 0 / ' + radioFavorites.length),
+    'scope=all scans the whole playlist');
+  $('radioLufsScan').onclick();
+  assert.equal(radioLufsScanState, null, 'scope=all scan stops cleanly');
+  $('radioScanScope').value = 'uncalibrated';
+
+  /* Тик сканера: готовая поправка сразу пишется в локальный список
+   * и появляется в бейдже строки — без ожидания полной перезагрузки. */
+  radioFavorites = [{name:'T1', url:'https://t1.example/', starred:false, lufs:127}];
+  radioFavoritesLoaded = true;
+  syncItems();
+  setServerLufs(-10);              /* прошивка уже прислала поправку */
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:0, total:1,
+    done:0, timer:0, startedAt:Date.now() - 3000,
+    originUrl:'', originName:'', after:'stop'};
+  radioData = {state:'playing', station:'T1', url:'https://t1.example/',
+    requested_url:'https://t1.example/'};
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.equal(radioFavorites[0].lufs, -10,
+    'trim written into the local playlist immediately');
+  assert.ok($('lufsBadge').textContent.includes('-5.0'),
+    'player badge shows the fresh value immediately');
+  const findChip = n => {
+    if (n.classList && n.classList.contains('lufs-chip')) return n;
+    for (const c of (n.children || [])){ const h = findChip(c); if (h) return h; }
+    return null;
+  };
+  const rowChip = findChip($('radioFavorites').children[0]);
+  assert.ok(rowChip && rowChip.textContent.includes('-5.0'),
+    'row badge redraws instantly with the fresh value');
+  assert.equal(radioLufsScanState, null, 'scan advances to completion');
+
+  /* Ложный тост «Не откалибровалась»: поправка уже в локальном списке,
+   * даже если опрос вернул устаревший маркер 127 после таймаута. */
+  radioFavorites = [{name:'T2', url:'https://t2.example/', starred:false, lufs:-10}];
+  syncItems();
+  setServerLufs(127);              /* устаревший ответ сервера */
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:0, total:1,
+    done:0, timer:0, startedAt:Date.now() - 60000,
+    originUrl:'', originName:'', after:'stop'};
+  radioData = {state:'playing', station:'T2', url:'https://t2.example/',
+    requested_url:'https://t2.example/'};
+  toasts.length = 0;
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.ok(!toasts.some(t => t.msg.includes('Не откалибровалась')),
+    'no false “failed to calibrate” toast');
+  assert.ok(!toasts.some(t => t.msg.includes('Недоступна')),
+    'calibrated station is not marked dead');
+  assert.equal(radioLufsScanState, null, 'stale timeout still advances');
+
+  /* Правило «После сканирования»: по умолчанию — остановить эфир. */
+  const originU = 'https://origin.example/stream';
+  radioFavorites = [{name:'O', url:originU, starred:false, lufs:127}];
+  syncItems();
+  await radioPlay(originU, 'O', false);   /* эфир идёт */
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:1, total:1,
+    done:1, timer:0, startedAt:0, originUrl:originU, originName:'O',
+    after:'stop'};
+  await radioLufsScanFinish(true, 'Скан завершён: 1 / 1');
+  assert.equal(radioData.state, 'stopped', 'default policy stops the stream');
+
+  /* «Оставить последнюю»: эфир продолжает звучать. */
+  await radioPlay(originU, 'O', false);
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:1, total:1,
+    done:1, timer:0, startedAt:0, originUrl:originU, originName:'O',
+    after:'keep'};
+  await radioLufsScanFinish(true, 'Скан завершён: 1 / 1');
+  assert.equal(radioData.state, 'playing', 'keep policy leaves the stream on');
+
+  /* «Вернуть исходную станцию»: после прохода играет станция со старта. */
+  const lastU = 'https://last-scanned.example/';
+  await radioPlay(lastU, 'Last', false);
+  const playsBeforeRestore = getPlays();
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:1, total:1,
+    done:1, timer:0, startedAt:0, originUrl:originU, originName:'O',
+    after:'restore'};
+  await radioLufsScanFinish(true, 'Скан завершён: 1 / 1');
+  assert.equal(getPlays(), playsBeforeRestore + 1, 'restore replays the origin');
+  assert.equal(radioData.url, originU, 'origin station is playing again');
 
   /* §Часть4: логотип станции — кэш favicon применяется, битый/пустой
    * favicon уходит в вектор-монограмму; без записи — byurl (в стабе fetch
@@ -925,5 +1037,5 @@ vm.runInContext(`(async () => {
   assert.equal($('lufsResetAllBtn').classList.contains('hide'), true,
     'button hides when nothing to reset');
 
-  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
+  console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / единый сканер «Доступность + LUFS» (охват, правило завершения, мгновенный trim), логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 5 кнопок (4 транспорта + ✓/+), двухколоночная карточка >480px, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

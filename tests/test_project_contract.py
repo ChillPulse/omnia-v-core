@@ -1193,8 +1193,9 @@ class ProjectContract(unittest.TestCase):
 
     def test_main_screen_source_strip_smart_mute_and_compact_add(self):
         """Приёмка Stage 1 (Б1–Б3): полоса 4 входов сверху, красный MUTE —
-        только пользовательский, компактная строка громкости, +/✓ справа от
-        названия трека, тестовые блоки с главного экрана убраны (Б4)."""
+        только пользовательский, компактная строка громкости, +/✓ в общем
+        круглом ряду транспорта (UX-пакет), тестовые блоки с главного
+        экрана убраны (Б4)."""
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
         player = ui[ui.index('id="screen-player"'):ui.index('id="screen-dsp"')]
 
@@ -1216,12 +1217,16 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('class="row vol-row"', player)
         self.assertNotIn('−96 dB', player)
 
-        # Б3: +/✓ в одной строке с названием трека.
+        # Б3 (пересмотр UX-пакетом): заголовок трека — на всю ширину
+        # строки, ✓/+ переехала в общий круглый ряд транспорта.
         self.assertIn('class="track-row"', player)
         track_row = player[player.index('class="track-row"'):
                            player.index('class="artist"')]
-        self.assertLess(track_row.index('id="pTrack"'),
-                        track_row.index('id="radioNowAdd"'))
+        self.assertIn('id="pTrack"', track_row)
+        self.assertNotIn('id="radioNowAdd"', track_row)
+        player_transport = player[player.index('<div class="transport">'):
+                                  player.index('<div class="bar">')]
+        self.assertIn('id="radioNowAdd"', player_transport)
         # Контракт центральной кнопки не тронут.
         self.assertIn('const showPlay = radioLive ? radioPaused : true;', ui)
 
@@ -2837,10 +2842,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('OMNIA_WEB_RADIO_BUF_MIG_KEY', web)
         self.assertIn('"radio_buf_mig"', web)
 
-        # --- 3) UI: скан доступности, «трупы», микро-бейджи. ---
-        self.assertIn('id="radioAvailScan"', settings)
+        # --- 3) UI: единый сканер (охват + правило завершения), «трупы». ---
+        self.assertIn('id="radioScanScope"', settings)
+        self.assertIn('id="radioScanAfter"', settings)
+        self.assertNotIn('id="radioAvailScan"', ui)
         self.assertIn('id="deadRemoveBtn"', settings)
-        self.assertIn('Быстрый скан доступности + LUFS', settings)
+        self.assertIn('Доступность + LUFS', settings)
         self.assertIn('const LUFS_UNCAL = 127;', ui)
         self.assertIn('function lufsCalibrated(', ui)
         self.assertIn('radioDeadUrls', ui)
@@ -2921,14 +2928,14 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('mouseenter', ui)
         self.assertIn('touchstart', ui)
 
-        # --- Часть 2: ✓/+ — круглая 32×32 в стиле звёздочки. ---
-        self.assertIn('#radioNowAdd{width:32px;height:32px', ui)
-        self.assertIn('border-radius:50%;font-size:16px', ui)
+        # --- Часть 2 (UX-пакет): ✓/+ — круглая в общем ряду транспорта. ---
+        self.assertIn('#radioNowAdd{padding:0;border-radius:50%', ui)
+        self.assertNotIn('#radioNowAdd{width:32px', ui)
 
-        # --- Часть 2: MUTE в Сервисном меню, транспорт ровно 4 кнопки. ---
+        # --- Часть 2: MUTE в Сервисном меню; ряд — 4 транспортных + ✓/+. ---
         transport = ui[ui.index('<div class="transport">'):ui.index('<div class="bar">')]
-        self.assertEqual(transport.count('<button'), 4,
-                         'transport must keep exactly 4 round buttons')
+        self.assertEqual(transport.count('<button'), 5,
+                         'unified row: 4 transport buttons + save toggle')
         self.assertNotIn('muteBtn', transport)
         self.assertIn('id="muteBtn"',
                       ui[ui.index('id="screen-service"'):])
@@ -3036,8 +3043,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('localStorage.getItem("omnia.osd") === "1"', ui)
         self.assertNotIn('osdSw.checked = true; /* default', ui)
 
-        # --- Круглая ✓/+: жёсткий размер и flex. ---
-        self.assertIn('#radioNowAdd{width:32px;height:32px;min-width:32px;flex:0 0 32px;',
+        # --- Круглая ✓/+: размер даёт .transport button (54/46 px),
+        # знак — высококонтрастный, 18 px. ---
+        self.assertIn('#radioNowAdd{padding:0;border-radius:50%;font-size:18px;',
                       ui)
 
         # --- Часть 2: строка плейлиста. ---
@@ -3102,8 +3110,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('выделенного ядра DSP', lufs)
         self.assertIn('динамика записи не сжимается', lufs)
         self.assertIn('точный уровень 0,0 дБ', lufs)
-        self.assertIn('«Автоскан LUFS»', lufs)
-        self.assertIn('«Быстрый скан доступности + LUFS»', lufs)
+        self.assertIn('«Доступность + LUFS»', lufs)
+        self.assertIn('«Только неоткалиброванные»', lufs)
+        self.assertIn('«После сканирования»', lufs)
         self.assertIn('«Пересканировать текущую»', lufs)
         self.assertIn('кнопка ×', lufs)
         # Буфер (дословно): три независимых контура, авто-глубина под
@@ -3372,6 +3381,57 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('function lufsStationLimitMs(', ui)
         self.assertIn('const timedOut = elapsed > lufsStationLimitMs();', ui)
         self.assertIn('return Math.max(20000, cap + 6500);', ui)
+
+    def test_unified_scanner_and_two_column_player(self):
+        """UX-пакет после PR #70: двухколоночная карточка «Сейчас играет»
+        >480 px, логотип 4% без просвечивающей заглушки, единый сканер
+        «Доступность + LUFS» с единым лимитом станции и мгновенным trim."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        # 1) Карточка: сетка 148 px слева, контент справа; логотип 4%.
+        self.assertIn('@media (min-width:481px){', ui)
+        self.assertIn('grid-template-columns:148px minmax(0,1fr)', ui)
+        self.assertIn('width:148px;height:148px;aspect-ratio:auto', ui)
+        self.assertIn('padding:4%', ui)
+        self.assertNotIn('padding:14%', ui)
+        self.assertIn('.art:has(#pLogoImg:not([hidden])) .art-fb{display:none}',
+                      ui, 'заглушка полностью скрыта, пока логотип виден')
+        # ✓/+ — в общем круглом ряду, из строки заголовка убрана.
+        transport = ui[ui.index('<div class="transport">'):
+                       ui.index('<div class="bar">')]
+        self.assertIn('id="radioNowAdd"', transport)
+        track_row = ui[ui.index('class="track-row"'):
+                       ui.index('class="artist"')]
+        self.assertNotIn('id="radioNowAdd"', track_row)
+
+        # 2) Единый сканер в Настройках: охват и правило завершения.
+        settings = ui[ui.index('id="screen-settings"'):
+                      ui.index('id="screen-service"')]
+        for needle in ('id="radioScanScope"', 'Только неоткалиброванные',
+                       'Весь плейлист', 'id="radioScanAfter"',
+                       'Остановить эфир', 'Вернуть исходную станцию',
+                       'Оставить последнюю', 'id="scanStopBtn"',
+                       'id="radioLufsScan"', 'id="lufsRescanBtn"',
+                       'id="lufsResetAllBtn"', 'id="deadRemoveBtn"'):
+            self.assertIn(needle, settings)
+        self.assertNotIn('id="radioAvailScan"', ui)
+
+        # 3) Единый лимит станции для всех проходов (скан + перескан).
+        self.assertIn('function radioLufsScanTick(', ui)
+        self.assertIn('const timedOut = elapsed > lufsStationLimitMs();', ui)
+        self.assertIn('else if (Date.now() - started > lufsStationLimitMs()){',
+                      ui)
+
+        # 4) Мгновенная запись trim в локальный список + без ложного тоста.
+        self.assertIn('if (s.lufs !== item.lufs){', ui)
+        self.assertIn('if (lufsCalibrated(s.lufs)){ radioLufsScanAdvance(); return; }',
+                      ui)
+
+        # 5) Правило «После сканирования» в Finish.
+        self.assertIn('st.after === "restore" && radioIsHttpUrl(st.originUrl || "")',
+                      ui)
+        self.assertIn('else if (st.after !== "keep") await radioControl("stop");', ui)
+        self.assertIn('originUrl:originUrl, originName:originName', ui)
 
 if __name__ == '__main__':
     unittest.main()
