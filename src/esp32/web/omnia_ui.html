@@ -244,12 +244,10 @@
   #lufsBadge.lufs-active{border-color:var(--acc);color:#bfe8ff}
   #lufsReset{flex:0 0 auto;width:30px;height:30px;min-height:30px;padding:0;
     border-radius:9px;font-size:13px}
-  /* §Часть2.2/ревизия: компактный +/✓ справа от названия — строгий круг
-   * 32×32 даже на узких экранах: flex-basis фиксирует ширину, элемент не
-   * сплющивается в эллипс при нехватке места в flex-строке. */
-  #radioNowAdd{width:32px;height:32px;min-width:32px;flex:0 0 32px;
-    padding:0;border-radius:50%;font-size:16px;line-height:1;
-    /* Высококонтрастный знак во всех 6 темах: цвет текста = цвет рамки. */
+  /* UX-пакет: ✓/+ живёт в общем круглом ряду транспорта — размер и круг
+   * даёт `.transport button` (54px; 46px на узких экранах), здесь только
+   * высококонтрастный знак во всех 6 темах: цвет текста = цвет рамки. */
+  #radioNowAdd{padding:0;border-radius:50%;font-size:18px;line-height:1;
     color:var(--fg);background:transparent;border:1.5px solid currentColor}
   /* Активное состояние тумблера «Сейчас играет»: яркий фирменный акцент.
    * §Часть2.2: явный контрастный цвет знака во всех 6 темах — тёмный штрих
@@ -271,11 +269,15 @@
   .art{position:relative}
   .art .art-fb{display:block}
   .art #pLogoImg{position:absolute;inset:0;width:100%;height:100%;
-    box-sizing:border-box;padding:14%;object-fit:contain;border-radius:14px;
+    box-sizing:border-box;padding:4%;object-fit:contain;border-radius:14px;
     background:rgba(56,189,248,.14);
     background:radial-gradient(circle at 50% 48%,
       color-mix(in srgb, var(--logo-accent) 20%, transparent), transparent 70%)}
   .art #pLogoImg[hidden]{display:none}
+  /* UX-пакет: пока логотип отображается — заглушка полностью скрыта,
+     края букв «OMNIA · NOW PLAYING» никогда не просвечивают из-под
+     полупрозрачного фона иконки. */
+  .art:has(#pLogoImg:not([hidden])) .art-fb{display:none}
   .track-row .track{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
     white-space:nowrap;margin-bottom:0}
   /* Верхняя полоса источников: ровно 4 колонки в одну строку на любой ширине. */
@@ -495,6 +497,26 @@
   .bar i{display:block;height:100%;width:0;background:var(--acc);border-radius:999px}
   .times{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);
     font-variant-numeric:tabular-nums}
+  /* UX-пакет: экраны >480 px — карточка в две колонки: слева крупный
+   * квадрат логотипа 148×148, справа сверху вниз — трек (бегущая строка),
+   * станция, бейджи, единый круглый ряд ⏮ ⏯ ⏭ ⏹ + ✓/+, прогресс и время.
+   * Ниже 481 px остаётся прежняя вертикальная подача. */
+  @media (min-width:481px){
+    .player{display:grid;grid-template-columns:148px minmax(0,1fr);
+      column-gap:16px;align-items:start}
+    .player .art{grid-column:1;grid-row:1 / span 6;
+      width:148px;height:148px;aspect-ratio:auto;max-height:none;
+      margin:0;align-self:start}
+    .player .track-row{grid-column:2;grid-row:1;justify-content:flex-start}
+    .player .track{text-align:left}
+    .player .artist{grid-column:2;grid-row:2;text-align:left}
+    .player .pmeta{grid-column:2;grid-row:3;justify-content:flex-start;
+      margin-top:8px}
+    .player .transport{grid-column:2;grid-row:4;justify-content:flex-start;
+      margin:12px 0 4px}
+    .player .bar{grid-column:2;grid-row:5;margin:8px 0 4px}
+    .player .times{grid-column:2;grid-row:6}
+  }
   .playlist{margin-top:12px;display:flex;flex-direction:column;gap:6px}
   .station{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:11px;
     background:#171b21;border:1px solid #262b33;font-size:14px}
@@ -666,9 +688,10 @@
       <span class="art-fb" id="pArtFallback">OMNIA · NOW PLAYING</span>
       <img id="pLogoImg" alt="" hidden referrerpolicy="no-referrer">
     </div>
+    <!-- UX-пакет: заголовок трека занимает всю ширину строки; ✓/+ живёт
+         в общем круглом ряду управления ниже. -->
     <div class="track-row">
       <div class="track" id="pTrack">—</div>
-      <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
     </div>
     <div class="artist" id="pArtist">источник: —</div>
     <div class="pmeta">
@@ -692,8 +715,11 @@
       <button id="pStop" aria-label="Стоп" title="Стоп радио">
         <svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>
       </button>
-      <!-- §Часть2.3: ровно 4 круглые кнопки. MUTE живёт в Сервисном меню
-           рядом с тон-генератором (см. screen-service). -->
+      <!-- UX-пакет: кнопка сохранения ✓/+ — в том же круглом стиле, что и
+           транспорт (размер — от .transport button). -->
+      <button id="radioNowAdd" aria-label="Добавить в плейлист" title="Добавить в плейлист" disabled>+</button>
+      <!-- §Часть2.3: круглый ряд транспорта (4 кнопки + ✓/+). MUTE живёт
+           в Сервисном меню рядом с тон-генератором (см. screen-service). -->
     </div>
     <div class="bar"><i id="pBar"></i></div>
     <div class="times"><span id="pPos">—:—</span><span id="pDur">LIVE</span></div>
@@ -930,16 +956,31 @@
       рассчитывается напрямую внутри выделенного ядра DSP — ваш регулятор
       громкости остаётся на месте, а динамика записи не сжимается. Станция
       измеряется один раз (включая точный уровень 0,0 дБ) и при следующих
-      запусках сразу звучит ровно. «Автоскан LUFS» выравнивает ещё не
-      проверенные станции, «Быстрый скан доступности + LUFS» дополнительно
-      отмечает неработающие ссылки, «Пересканировать текущую» выручает,
-      если при первом замере шла тихая речь или заставка, а кнопка ×
-      рядом с поправкой сбрасывает замер.</div>
+      запусках сразу звучит ровно. Один сканер «Доступность + LUFS» одним
+      проходом проверяет станции выбранного охвата («Только неоткалиброванные»
+      или «Весь плейлист»), сохраняет поправку каждой и по завершении
+      действует правило «После сканирования»: остановить эфир, вернуть
+      исходную станцию или оставить последнюю; неработающие ссылки помечаются
+      красным ×. «Пересканировать текущую» выручает, если при первом замере
+      шла тихая речь или заставка, а кнопка × рядом с поправкой сбрасывает
+      замер.</div>
     <div class="lufs-row" style="margin-top:4px">
       <label class="sw"><input type="checkbox" id="radioLufsSw"><span></span></label>
       <span class="note" style="margin:0">Целевой уровень −18.0 LUFS</span>
-      <button id="radioLufsScan" title="По очереди запускает некалиброванные станции (лимит — от буфера: ~18.5–26.5 с на станцию), меряет 3 окна LUFS и сохраняет поправку">Автоскан LUFS</button>
-      <button id="radioAvailScan" title="Одним проходом проверяет доступность всех станций плейлиста и меряет LUFS там, где станция играет">Быстрый скан доступности + LUFS</button>
+      <!-- UX-пакет: единый сканер. Охват и правило завершения выбираются
+           здесь; кнопка во время работы показывает прогресс, по клику
+           останавливает проход («Стоп скан» — явная остановка). -->
+      <select id="radioScanScope" title="Охват скана">
+        <option value="uncalibrated" selected>Только неоткалиброванные</option>
+        <option value="all">Весь плейлист</option>
+      </select>
+      <span class="note" style="margin:0">После сканирования:</span>
+      <select id="radioScanAfter" title="После сканирования">
+        <option value="stop" selected>Остановить эфир</option>
+        <option value="restore">Вернуть исходную станцию</option>
+        <option value="keep">Оставить последнюю</option>
+      </select>
+      <button id="radioLufsScan" title="Один проход: проверка доступности и замер LUFS по выбранному охвату; лимит станции — от активного буфера (~18.5–26.5 с), для тяжёлого FLAC — 26.5 с">Доступность + LUFS</button>
       <!-- §Ревизия: явная остановка любого работающего скана — видна рядом
            с обеими кнопками сканера только во время работы. -->
       <button id="scanStopBtn" class="hide">Стоп скан</button>
@@ -949,8 +990,8 @@
            в фон fav_flash (основной слот плейлиста не переписывается). -->
       <button id="lufsResetAllBtn" class="danger hide" title="Сбрасывает поправку всех станций (маркер 127 «не откалибрована»); sidecar сохраняется фоном">Сбросить все замеры (0)</button>
     </div>
-    <div class="note">Автоскан последовательно проигрывает некалиброванные станции
-      плейлиста и сохраняет поправку каждой (включая точные 0.0 дБ). Станции,
+    <div class="note">Скан последовательно проигрывает станции выбранного
+      охвата и сохраняет поправку каждой (включая точные 0.0 дБ). Станции,
       не ответившие за сетевой таймаут или вернувшие HTTP-ошибку, помечаются
       в плейлисте красным × — trim при этом не перезаписывается. На главном
       экране рядом со слайдером громкости показывается бейдж активной
@@ -3327,16 +3368,11 @@ $("radioNumSw").onchange = e => {
 
 function radioLufsScanButton(){
   const st = radioLufsScanState;
-  const quick = !!st && st.mode === "quick";
-  $("radioLufsScan").textContent = (st && !quick)
+  /* Единый сканер (UX-пакет): кнопка показывает прогресс прохода и по
+   * клику останавливает его; явная «Стоп скан» — рядом. */
+  $("radioLufsScan").textContent = st
     ? "Сканирование: " + st.done + " / " + st.total + "..."
-    : "Автоскан LUFS";
-  $("radioAvailScan").textContent = quick
-    ? "Скан доступности: " + st.done + " / " + st.total + "..."
-    : "Быстрый скан доступности + LUFS";
-  /* Пока идёт скан, вторая кнопка заблокирована — без параллельных проходов. */
-  $("radioLufsScan").disabled = !!st && !quick;
-  $("radioAvailScan").disabled = !!quick;
+    : "Доступность + LUFS";
   /* §Ревизия: явная кнопка «Стоп скан» видна только во время работы. */
   $("scanStopBtn").classList.toggle("hide", !st);
 }
@@ -3346,7 +3382,15 @@ async function radioLufsScanFinish(completed, note){
   try { clearInterval(st.timer); } catch(e){ /* харнесс без clearInterval */ }
   radioLufsScanState = null;
   await radioFavoritesRefresh();
-  if (completed){ try { await radioControl("stop"); } catch(e){} }
+  if (completed){
+    /* Правило «После сканирования» (UX-пакет): остановить эфир
+     * (по умолчанию), вернуть исходную станцию или оставить последнюю. */
+    try {
+      if (st.after === "restore" && radioIsHttpUrl(st.originUrl || ""))
+        await radioPlay(st.originUrl, st.originName || "", false);
+      else if (st.after !== "keep") await radioControl("stop");
+    } catch(e){ /* эфир уже остановлен/недоступен */ }
+  }
   radioLufsScanButton();
   radioDeadBtnUpdate();
   toast(note, completed ? "good" : "");
@@ -3395,10 +3439,13 @@ function lufsStationLimitMs(){
   const cap = Math.max(12000, target * 4 + 4000);
   return Math.max(20000, cap + 6500);
 }
-async function radioLufsScanStart(mode){
+async function radioLufsScanStart(){
   if (radioLufsScanState) return;
   if (!radioFavorites.length){ toast("Плейлист пуст", "bad"); return; }
-  const list = mode === "quick" ? radioFavorites.slice()
+  /* Охват скана (UX-пакет): по умолчанию — только неоткалиброванные. */
+  const scope = ($("radioScanScope") && $("radioScanScope").value) ||
+    "uncalibrated";
+  const list = scope === "all" ? radioFavorites.slice()
     : radioFavorites.filter(s => !lufsCalibrated(s.lufs));
   if (!list.length){ toast("Все станции уже откалиброваны", "good"); return; }
   if (!$("radioLufsSw").checked){
@@ -3407,68 +3454,93 @@ async function radioLufsScanStart(mode){
     catch(e){ toast(e.message, "bad"); return; }
     $("radioLufsSw").checked = true;
   }
-  radioLufsScanState = {mode: mode === "quick" ? "quick" : "lufs",
+  /* Исходная станция и правило «После сканирования». */
+  const d0 = radioData || {};
+  const originUrl = d0.requested_url || d0.url ||
+    (radioLastSelection ? radioLastSelection.url : "");
+  const originName = radioHumanName(d0.station) ||
+    (radioLastSelection ? radioLastSelection.name : "") || "";
+  radioLufsScanState = {mode: scope === "all" ? "quick" : "lufs",
                         list:list, i:0, total:list.length, done:0,
-                        timer:0, startedAt:0};
+                        timer:0, startedAt:0,
+                        originUrl:originUrl, originName:originName,
+                        after:($("radioScanAfter") && $("radioScanAfter").value) ||
+                          "stop"};
   radioLufsScanButton();
   radioLufsScanNext();
-  radioLufsScanState.timer = setInterval(() => {
-    const st = radioLufsScanState;
-    if (!st) return;
-    const s = st.list[st.i];
-    if (!s) return;
-    const elapsed = Date.now() - st.startedAt;
-    const timedOut = elapsed > lufsStationLimitMs();
-    const d = radioData || {};
-    const isCurrent = (d.requested_url || d.url || "") === s.url;
-    /* Ошибка эфира (сетевой таймаут / HTTP-ошибка / цикл редиректов):
-     * станция недоступна — красная метка ×, trim НЕ перезаписывается,
-     * поэтому её можно перепроверить позже, если сервер оживёт. */
-    if (d.state === "error" && isCurrent && elapsed > 2000){
+  radioLufsScanState.timer = setInterval(radioLufsScanTick, 1000);
+}
+/* Один тик сканера: ошибка эфира, снятие ×, опрос trim ОДНОЙ станции.
+ * Общий для всех проходов (охват и лимит — единые); вызывается и из
+ * setInterval, и напрямую из тестов. */
+function radioLufsScanTick(){
+  const st = radioLufsScanState;
+  if (!st) return;
+  const s = st.list[st.i];
+  if (!s) return;
+  const elapsed = Date.now() - st.startedAt;
+  const timedOut = elapsed > lufsStationLimitMs();
+  const d = radioData || {};
+  const isCurrent = (d.requested_url || d.url || "") === s.url;
+  /* Ошибка эфира (сетевой таймаут / HTTP-ошибка / цикл редиректов):
+   * станция недоступна — красная метка ×, trim НЕ перезаписывается,
+   * поэтому её можно перепроверить позже, если сервер оживёт. */
+  if (d.state === "error" && isCurrent && elapsed > 2000){
+    radioDeadMark(s.url, true);
+    toast("Недоступна: " + s.name, "");
+    radioLufsScanAdvance();
+    return;
+  }
+  /* Станция ожила в этом же проходе — метка × снимается. */
+  if (d.state === "playing" && isCurrent && radioDeadUrls.has(s.url)){
+    radioDeadMark(s.url, false);
+  }
+  /* Лёгкий опрос trim ОДНОЙ станции (?url=) вместо всего плейлиста. */
+  api("/api/radio/favorites?url=" + encodeURIComponent(s.url))
+    .then(r => {
+      /* Ответ устарел (станция уже переключилась) — решаем за неё. */
+      if (radioLufsScanState !== st || st.list[st.i] !== s) return;
+      const item = r && r.items && r.items[0];
+      if (item && lufsCalibrated(item.lufs)){
+        /* Поправка готова: локальный массив плейлиста и бейдж строки —
+         * сразу, не дожидаясь отложенной полной перезагрузки списка. */
+        if (s.lufs !== item.lufs){
+          s.lufs = item.lufs;
+          radioFavoritesRender();
+          radioUpdateSelection();   /* бейдж активной станции */
+        }
+        if (radioDeadUrls.has(s.url)) radioDeadMark(s.url, false);
+        radioLufsScanAdvance();
+        return;
+      }
+      /* Проход «Весь плейлист»: уже откалиброванная станция подтверждена
+       * как доступная, как только реально заиграла. */
+      if (st.mode === "quick" && lufsCalibrated(s.lufs) && isCurrent &&
+          (radioData || {}).state === "playing" && elapsed > 2500){
+        radioLufsScanAdvance();
+        return;
+      }
+      if (!timedOut){ radioLufsScanButton(); return; }
+      /* Поправка успела прийти между опросами — ложного тоста нет. */
+      if (lufsCalibrated(s.lufs)){ radioLufsScanAdvance(); return; }
+      if ((radioData || {}).state === "playing" ||
+          (radioData || {}).state === "buffering"){
+        /* Жива, но не откалибровалась за отведённое время — пропускаем. */
+        toast("Не откалибровалась за отведённое время — пропускаем", "");
+      } else {
+        /* Не ответила за сетевой таймаут — недоступна. */
+        radioDeadMark(s.url, true);
+        toast("Недоступна: " + s.name, "");
+      }
+      radioLufsScanAdvance();
+    })
+    .catch(() => {
+      if (radioLufsScanState !== st || st.list[st.i] !== s) return;
+      if (!timedOut) return;
       radioDeadMark(s.url, true);
       toast("Недоступна: " + s.name, "");
       radioLufsScanAdvance();
-      return;
-    }
-    /* Станция ожила в этом же проходе — метка × снимается. */
-    if (d.state === "playing" && isCurrent && radioDeadUrls.has(s.url)){
-      radioDeadMark(s.url, false);
-    }
-    /* Лёгкий опрос trim ОДНОЙ станции (?url=) вместо всего плейлиста. */
-    api("/api/radio/favorites?url=" + encodeURIComponent(s.url))
-      .then(r => {
-        const item = r && r.items && r.items[0];
-        if (item && lufsCalibrated(item.lufs)){
-          if (radioDeadUrls.has(s.url)) radioDeadMark(s.url, false);
-          radioLufsScanAdvance();
-          return;
-        }
-        /* Быстрый скан: уже откалиброванная станция подтверждена как
-         * доступная, как только реально заиграла. */
-        if (st.mode === "quick" && lufsCalibrated(s.lufs) && isCurrent &&
-            (radioData || {}).state === "playing" && elapsed > 2500){
-          radioLufsScanAdvance();
-          return;
-        }
-        if (!timedOut){ radioLufsScanButton(); return; }
-        if ((radioData || {}).state === "playing" ||
-            (radioData || {}).state === "buffering"){
-          /* Жива, но не откалибровалась за отведённое время — пропускаем. */
-          toast("Не откалибровалась за отведённое время — пропускаем", "");
-        } else {
-          /* Не ответила за сетевой таймаут — недоступна. */
-          radioDeadMark(s.url, true);
-          toast("Недоступна: " + s.name, "");
-        }
-        radioLufsScanAdvance();
-      })
-      .catch(() => {
-        if (!timedOut) return;
-        radioDeadMark(s.url, true);
-        toast("Недоступна: " + s.name, "");
-        radioLufsScanAdvance();
-      });
-  }, 1000);
+    });
 }
 function radioLufsScanStop(){
   const st = radioLufsScanState;
@@ -3481,11 +3553,7 @@ function radioLufsScanStop(){
 }
 $("radioLufsScan").onclick = () => {
   if (radioLufsScanState) radioLufsScanStop();
-  else void radioLufsScanStart("lufs");
-};
-$("radioAvailScan").onclick = () => {
-  if (radioLufsScanState) radioLufsScanStop();
-  else void radioLufsScanStart("quick");
+  else void radioLufsScanStart();
 };
 /* §Ревизия: явная остановка любого работающего скана (авто/быстрый). */
 $("scanStopBtn").onclick = () => radioLufsScanStop();
@@ -3518,14 +3586,21 @@ $("lufsRescanBtn").onclick = async () => {
           const item = r && r.items && r.items[0];
           if (item && lufsCalibrated(item.lufs)){
             clearInterval(lufsRescanTimer); lufsRescanTimer = null;
-            void radioFavoritesRefresh();   /* бейдж + строка плейлиста */
+            /* Поправка готова: локальный массив и бейджи — сразу, без
+             * ожидания отложенной полной перезагрузки списка. */
+            const target = radioFavorites.find(x => x.url === url);
+            if (target) target.lufs = item.lufs;
+            radioFavoritesRender();
+            radioUpdateSelection();
             const tenths = item.lufs * 5;
             toast("Готово: поправка " + (tenths > 0 ? "+" : "") +
               (tenths / 10).toFixed(1) + " дБ", "good");
-          } else if (Date.now() - started > 20000){
+          } else if (Date.now() - started > lufsStationLimitMs()){
+            /* Единый лимит станции — от активного буфера, как в сканере. */
             clearInterval(lufsRescanTimer); lufsRescanTimer = null;
             void radioFavoritesRefresh();
-            toast("Не откалибровалась за 20 с — повторите", "");
+            toast("Не откалибровалась за " +
+              Math.round(lufsStationLimitMs() / 1000) + " с — повторите", "");
           }
         })
         .catch(() => { /* разовый сбой опроса — ждём следующего тика */ });
