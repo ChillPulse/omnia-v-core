@@ -64,6 +64,25 @@ size_t omnia_mdns_build_response(uint8_t *out, size_t cap,
 /* Сравнение имени с «omnia» (без учёта регистра, без хвостовой точки). */
 bool omnia_mdns_name_is(const char *name, const char *want);
 
+/* Видимое имя сервиса _http._tcp: экземпляр «OMNIA V-CORE»
+ * (метка DNS с пробелом — обычное дело для mDNS-инстансов). Технический
+ * хост при этом остаётся omnia.local (SRV target). */
+#define OMNIA_MDNS_HTTP_SERVICE   "_http._tcp.local"
+#define OMNIA_MDNS_INSTANCE_LABEL "OMNIA V-CORE"
+
+/**
+ * Собрать ответ на PTR/SRV/TXT/ANY по «_http._tcp.local»:
+ * PTR -> экземпляр «OMNIA V-CORE», SRV -> порт 80 и target_name
+ * (например "omnia.local"), TXT -> path=/ + name=OMNIA V-CORE.
+ * Тип вопроса читается из самого запроса (query_off+query_name_len).
+ * @return длина ответа или 0, если не помещается в cap / тип не наш.
+ */
+size_t omnia_mdns_build_service_response(uint8_t *out, size_t cap,
+                                         const uint8_t *query, size_t query_off,
+                                         size_t query_name_len,
+                                         const char *target_name,
+                                         uint16_t port, uint32_t ttl_s);
+
 #ifdef __cplusplus
 }
 #endif

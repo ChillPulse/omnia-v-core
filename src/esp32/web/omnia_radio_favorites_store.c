@@ -49,19 +49,34 @@
 #define RADIO_ORDER_VERSION 1U
 #define RADIO_ORDER_FILE_SIZE \
     (RADIO_ORDER_HEADER_SIZE + OMNIA_RADIO_FAVORITES_MAX * sizeof(uint16_t))
-/* Основной слот пишется кусками МАЛЕНЬКИМИ с ДЛИННОЙ паузой: стенд
- * (506 станций, полная запись 3333 мс) показал, что куски 2 КиБ + 20 мс
- * не дают кэшу SPI Flash / Octal PSRAM освободиться — выход I2S проседал
- * со 149 до 33 мс (полный PCM = 4408 мс). 512 Б + 65 мс удерживают буфер
- * выше 130 мс. Компактный индекс radio-order-N.bin (2072 Б) пишется
- * одной порцией и этими константами не пользуется. */
-#define RADIO_FAVORITES_CHUNK_BYTES 512U
-#define RADIO_FAVORITES_CHUNK_PAUSE_MS 65U
+/* Основной слот при компакции пишется ОДНИМ крупным непрерывным буфером
+ * (32 КиБ в s_chunk, EXT_RAM_BSS_ATTR) без прежних пауз 512 Б + 65 мс:
+ * полная запись слота теперь редкость (только компакция журнала, массовый
+ * импорт или очистка), а одиночные правки дописываются в radio-delta.log.
+ * Между порциями буфера — лишь yield (0 тиков), чтобы задача fav_flash не
+ * голодала; индекс radio-order-N.bin (~2 КиБ) пишется одной порцией. */
+#define RADIO_FAVORITES_CHUNK_BYTES 32768U
+/* Дописываемый журнал одиночных правок radio-delta.log: одна запись =
+ * заголовок 24 Б (magic, base_generation, op, CRC32) + полезная нагрузка
+ * 488 Б (имя/URL станции) = 512 Б ровно. При загрузке записи с
+ * base_generation == поколению основного слота накатываются по порядку,
+ * битый хвост (CRC/обрыв питания) отбрасывается. Компакция — после 32. */
+#define RADIO_DELTA_LOG OMNIA_RADIO_STORAGE_PATH "/radio-delta.log"
+#define RADIO_DELTA_HEADER_SIZE 24U
+#define RADIO_DELTA_PAYLOAD_SIZE 488U
+#define RADIO_DELTA_RECORD_SIZE (RADIO_DELTA_HEADER_SIZE + RADIO_DELTA_PAYLOAD_SIZE)
+#define RADIO_DELTA_OP_ADD    1U
+#define RADIO_DELTA_OP_UPDATE 2U
+#define RADIO_DELTA_OP_DELETE 3U
+#define RADIO_DELTA_FLAG_STARRED      0x01U
+#define RADIO_DELTA_FLAG_HAS_POSITION 0x02U
+#define RADIO_DELTA_COMPACT_OPS 32U
 
 static const char *TAG = "radio_fav_store";
 static const uint8_t s_magic[8] = {'O', 'M', 'N', 'I', 'A', 'F', 'V', '1'};
 static const uint8_t s_lufs_magic[8] = {'O', 'M', 'N', 'I', 'A', 'L', 'U', '1'};
 static const uint8_t s_order_magic[8] = {'O', 'M', 'N', 'I', 'A', 'O', 'R', '1'};
+static const uint8_t s_delta_magic[8] = {'O', 'M', 'N', 'I', 'A', 'D', 'L', '1'};
 EXT_RAM_BSS_ATTR static omnia_radio_favorites_t s_favorites;
 #define RADIO_PARTITION_PROBE_BYTES 1024U
 static bool s_storage_ready;
@@ -79,7 +94,10 @@ static StaticSemaphore_t s_lock_buffer;
  * один раз фоновая задача (tskIDLE_PRIORITY + 2, Core 0) — серия
  * перестановок ↑/↓ не гоняет ~3.5-секундный rewrite на каждое нажатие. */
 #define RADIO_FAVORITES_FLUSH_DELAY_US (5000 * 1000)
-static volatile bool s_dirty;        /* изменился СОСТАВ/поля — полный слот */
+static volatile bool s_dirty;        /* нужна полная компакция в основной слот
+                                        * (импорт/очистка/32 записи журнала/сбой
+                                        * дописывания); одиночные правки dirty НЕ
+                                        * ставят — они уже в radio-delta.log */
 /* Только trim-байты сброшены (lufs_reset_all): основной слот НЕ переписывается
  * (trim в него не входит) — в фоне fav_flash пишется лишь radio-lufs-N.bin. */
 static volatile bool s_lufs_dirty;
@@ -91,6 +109,10 @@ static void favorites_save_timer_cb(void *arg);
 static void favorites_shutdown_handler(void);
 static esp_err_t store_save_to(const omnia_radio_favorites_t *favorites,
                                bool publish_ram);
+static void delta_replay(void);      /* накат radio-delta.log при загрузке */
+static esp_err_t delta_append(uint8_t op, uint8_t flags, const char *name,
+                              const char *url, bool starred,
+                              uint16_t display_index);
 /* Состояние LUFS-sidecar — тоже в Octal PSRAM: нулевой рост внутреннего SRAM. */
 EXT_RAM_BSS_ATTR static uint32_t s_lufs_generation;
 EXT_RAM_BSS_ATTR static unsigned s_lufs_active_slot = 1U;
@@ -99,17 +121,25 @@ EXT_RAM_BSS_ATTR static unsigned s_lufs_active_slot = 1U;
 EXT_RAM_BSS_ATTR static uint16_t s_order[OMNIA_RADIO_FAVORITES_MAX];
 EXT_RAM_BSS_ATTR static size_t s_order_count;
 EXT_RAM_BSS_ATTR static uint32_t s_order_generation;
-EXT_RAM_BSS_ATTR static unsigned s_order_active_slot; /* ставит order_load() */
+EXT_RAM_BSS_ATTR static unsigned s_order_active_slot; /* ставит order_load_raw() */
 EXT_RAM_BSS_ATTR static omnia_radio_favorite_t s_order_swap; /* order_apply() */
 /* Буферы записи: образ индекса и кусок основного слота. Под s_flush_lock. */
 EXT_RAM_BSS_ATTR static uint8_t s_order_file[RADIO_ORDER_FILE_SIZE];
 EXT_RAM_BSS_ATTR static uint8_t s_chunk[RADIO_FAVORITES_CHUNK_BYTES];
+/* Рабочий буфер одной записи журнала (512 Б) — строго в Octal PSRAM:
+ * сборка/накат записи идут и из httpd-задачи, и при загрузке. */
+EXT_RAM_BSS_ATTR static uint8_t s_delta_record[RADIO_DELTA_RECORD_SIZE];
+/* Сколько записей журнала уже дописано поверх активного основного слота
+ * (base_generation == s_generation). Под s_lock; сброс — при компакции. */
+EXT_RAM_BSS_ATTR static uint32_t s_journal_ops;
 /* Единственный писатель файлов: фоновая задача либо принудительный сброс
  * (перезагрузка, «Забыть сеть»). Порядок захвата: s_flush_lock → s_lock. */
 static SemaphoreHandle_t s_flush_lock;
 static StaticSemaphore_t s_flush_lock_buffer;
-static volatile bool s_flush_urgent; /* сброс перед выключением — без пауз */
-static volatile bool s_list_writing; /* полный слот сейчас пишется */
+static volatile bool s_list_writing; /* основной слот сейчас пишется
+                                        * (компакция): одиночные правки в это
+                                        * окно ставят s_dirty — следующая
+                                        * компакция подхватит их из RAM */
 
 static bool generation_is_newer(uint32_t lhs, uint32_t rhs);
 
@@ -436,10 +466,12 @@ done:
     return valid;
 }
 
-/* После загрузки основного слота: более новый годный индекс накладывается на
- * RAM-список, битый уступает второму слоту, а без годных порядок остаётся
- * как в основном файле (0..count-1). */
-static void order_load(void)
+/* После загрузки основного слота: читает более новый годный индекс в s_order
+ * (индексы — в основной файл, list_generation == поколению слота), битый
+ * уступает второму слоту, а без годных — тождественный порядок файла.
+ * Накладывает индекс вызывающий (order_apply): сначала порядок основного
+ * слота, затем накат radio-delta.log уже в пространстве показа. */
+static void order_load_raw(void)
 {
     uint32_t generation[2] = {0U, 0U};
     const bool seen[2] = {
@@ -457,7 +489,6 @@ static void order_load(void)
             !order_read_slot(slot == 0U ? RADIO_ORDER_SLOT0 : RADIO_ORDER_SLOT1)) continue;
         s_order_active_slot = slot;
         s_order_count = s_favorites.count;
-        order_apply();
         return;
     }
     order_identity(s_favorites.count);
@@ -515,6 +546,205 @@ static esp_err_t order_save(size_t file_count)
              (unsigned)file_count, (unsigned)sizeof(s_order_file),
              (unsigned long)(esp_timer_get_time() - started_us), target_slot);
     return ESP_OK;
+}
+
+/* ------------------ Журнал одиночных правок (radio-delta.log) ------------ */
+/*
+ * Одна запись (512 Б ровно): заголовок 24 Б —
+ *   magic(8) base_generation(4) op(1) flags(1) reserved(2)
+ *   payload_len(2) reserved(2) crc32(4)
+ * + полезная нагрузка 488 Б: name_len(2) url_len(2) starred(1) reserved(1)
+ * display_index(2) name[96] url[384].
+ * CRC32 (IEEE, как у radio-order) считается по заголовку без поля CRC
+ * (первые 20 Б) и полезной нагрузке. flags: бит0 — starred, бит1 —
+ * display_index задан (move как UPDATE с позицией показа).
+ * Записи дописываются в конец файла; при загрузке накатываются только
+ * записи с base_generation == поколению активного основного слота
+ * (чужие — пропуск), а битый/оборванный хвост останавливает накат:
+ * уже применённые правки сохраняются, сломанная отбрасывается.
+ * Рабочий буфер s_delta_record — строго EXT_RAM_BSS_ATTR. */
+
+static uint32_t delta_record_crc(const uint8_t *record)
+{
+    uint32_t crc = crc32_update(0xFFFFFFFFU, record, 20U);
+    crc = crc32_update(crc, record + RADIO_DELTA_HEADER_SIZE,
+                       RADIO_DELTA_PAYLOAD_SIZE);
+    return crc ^ 0xFFFFFFFFU;
+}
+
+/* Перед первой записью журнала поверх основного слота: незаписанный индекс
+ * порядка (s_order_dirty от move при пустом журнале) должен лечь на Flash
+ * поверх ТОГО ЖЕ основного файла, иначе при загрузке порядок применится
+ * не к тому списку. Не удалось — полная компакция (s_dirty). */
+static void delta_sync_order(void)
+{
+    if (s_journal_ops != 0U || !s_order_dirty) return;
+    if (s_order_count == SIZE_MAX || s_order_count != s_favorites.count ||
+        !order_is_permutation(s_order_count)) {
+        s_dirty = true;
+        return;
+    }
+    if (order_save(s_order_count) != ESP_OK) s_dirty = true;
+}
+
+static esp_err_t delta_append(uint8_t op, uint8_t flags, const char *name,
+                              const char *url, bool starred,
+                              uint16_t display_index)
+{
+    if (!url || !url[0]) return ESP_ERR_INVALID_ARG;
+    const size_t name_len = name ? strlen(name) : 0U;
+    const size_t url_len = strlen(url);
+    if (name_len >= OMNIA_RADIO_FAV_NAME_CAP ||
+        url_len == 0U || url_len >= OMNIA_RADIO_FAV_URL_CAP) {
+        s_dirty = true;   /* не влезает в запись — поломаем через компакцию */
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t *rec = s_delta_record;
+    memset(rec, 0, RADIO_DELTA_RECORD_SIZE);
+    memcpy(rec, s_delta_magic, sizeof(s_delta_magic));
+    put_le32(rec + 8, s_generation);                    /* base_generation */
+    rec[12] = op;
+    rec[13] = (uint8_t)(flags | (starred ? RADIO_DELTA_FLAG_STARRED : 0U));
+    put_le16(rec + 16, (uint16_t)RADIO_DELTA_PAYLOAD_SIZE);
+    uint8_t *pay = rec + RADIO_DELTA_HEADER_SIZE;
+    put_le16(pay, (uint16_t)name_len);
+    put_le16(pay + 2, (uint16_t)url_len);
+    pay[4] = starred ? 1U : 0U;
+    put_le16(pay + 6, display_index);
+    memcpy(pay + 8, name, name_len);
+    memcpy(pay + 8 + OMNIA_RADIO_FAV_NAME_CAP, url, url_len);
+    put_le32(rec + 20, delta_record_crc(rec));
+
+    FILE *file = fopen(RADIO_DELTA_LOG, "ab");
+    bool ok = file != NULL &&
+              fwrite(rec, 1U, RADIO_DELTA_RECORD_SIZE, file) ==
+                  RADIO_DELTA_RECORD_SIZE &&
+              fflush(file) == 0;
+    if (file && fclose(file) != 0) ok = false;
+    if (!ok) {
+        /* RAM-правка уже опубликована — долговечность обеспечит полная
+         * компакция по s_dirty (она же сбросит битый хвост журнала). */
+        s_dirty = true;
+        ESP_LOGE(TAG, "radio-delta.log append failed; will compact");
+        return ESP_FAIL;
+    }
+    ++s_journal_ops;
+    if (s_list_writing || s_journal_ops >= RADIO_DELTA_COMPACT_OPS)
+        s_dirty = true;   /* компакция: после 32 записей или если запись
+                           * легла поверх уже пишущегося основного слота */
+    return ESP_OK;
+}
+
+static int delta_find(const char *url)
+{
+    for (size_t i = 0U; i < s_favorites.count; ++i) {
+        if (strcmp(s_favorites.items[i].url, url) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/* Накат журнала на RAM-список ПОКАЗА (s_favorites уже после order_apply по
+ * основному файлу) с параллельным ведением s_order (показ -> логический
+ * список «основной файл + журнал»): add добавляет в конец показа и в конец
+ * логического списка, delete вырезает из обоих, move-UPDATE двигает элемент
+ * в показе (логические индексы не трогает). Чужая base_generation —
+ * пропуск записи, битый CRC/невалидная операция — стоп (хвост отброшен). */
+static void delta_replay(void)
+{
+    s_journal_ops = 0U;
+    FILE *file = fopen(RADIO_DELTA_LOG, "rb");
+    if (!file) return;
+    uint32_t applied = 0U;
+    size_t logical = s_favorites.count;   /* станций в «основной+журнал» */
+    for (;;) {
+        uint8_t *rec = s_delta_record;
+        if (fread(rec, 1U, RADIO_DELTA_HEADER_SIZE, file) !=
+            RADIO_DELTA_HEADER_SIZE) break;          /* конец/оборванный хвост */
+        if (memcmp(rec, s_delta_magic, sizeof(s_delta_magic)) != 0) break;
+        if (get_le16(rec + 16) != RADIO_DELTA_PAYLOAD_SIZE) break;
+        if (fread(rec + RADIO_DELTA_HEADER_SIZE, 1U, RADIO_DELTA_PAYLOAD_SIZE,
+                  file) != RADIO_DELTA_PAYLOAD_SIZE) break;   /* оборвана запись */
+        if (delta_record_crc(rec) != get_le32(rec + 20)) break; /* битый хвост */
+        if (get_le32(rec + 8) != s_generation) continue;   /* чужое поколение */
+        const uint8_t op = rec[12];
+        const uint8_t flags = rec[13];
+        uint8_t *pay = rec + RADIO_DELTA_HEADER_SIZE;
+        const uint16_t name_len = get_le16(pay);
+        const uint16_t url_len = get_le16(pay + 2);
+        const bool starred = (flags & RADIO_DELTA_FLAG_STARRED) != 0U;
+        char name[OMNIA_RADIO_FAV_NAME_CAP];
+        char url[OMNIA_RADIO_FAV_URL_CAP];
+        if (url_len == 0U || url_len >= OMNIA_RADIO_FAV_URL_CAP ||
+            name_len >= OMNIA_RADIO_FAV_NAME_CAP ||
+            (op != RADIO_DELTA_OP_DELETE && name_len == 0U) ||
+            memchr(pay + 8, '\0', name_len) != NULL ||
+            memchr(pay + 8 + OMNIA_RADIO_FAV_NAME_CAP, '\0', url_len) != NULL) {
+            break;   /* невалидная полезная нагрузка — хвост отброшен */
+        }
+        memcpy(name, pay + 8, name_len);
+        name[name_len] = '\0';
+        memcpy(url, pay + 8 + OMNIA_RADIO_FAV_NAME_CAP, url_len);
+        url[url_len] = '\0';
+
+        if (op == RADIO_DELTA_OP_ADD) {
+            const int found = delta_find(url);
+            if (!omnia_radio_favorites_upsert(&s_favorites, name, url)) break;
+            const int at = found >= 0 ? found : (int)s_favorites.count - 1;
+            s_favorites.items[at].starred = starred;
+            if (found < 0) {
+                if (s_order_count != logical) break;   /* рассинхрон индекса */
+                s_order[s_order_count++] = (uint16_t)logical++;
+            }
+        } else if (op == RADIO_DELTA_OP_UPDATE) {
+            const int at = delta_find(url);
+            if (at < 0) break;
+            memcpy(s_favorites.items[at].name, name, name_len + 1U);
+            s_favorites.items[at].starred = starred;
+            if ((flags & RADIO_DELTA_FLAG_HAS_POSITION) != 0U) {
+                size_t pos = get_le16(pay + 6);
+                if (pos >= s_favorites.count) pos = s_favorites.count - 1U;
+                if (pos != (size_t)at) {
+                    const omnia_radio_favorite_t moved = s_favorites.items[at];
+                    const uint16_t entry = s_order[at];
+                    if (pos > (size_t)at) {
+                        memmove(&s_favorites.items[at], &s_favorites.items[at + 1],
+                                (pos - (size_t)at) * sizeof(moved));
+                        memmove(&s_order[at], &s_order[at + 1],
+                                (pos - (size_t)at) * sizeof(entry));
+                    } else {
+                        memmove(&s_favorites.items[pos + 1U],
+                                &s_favorites.items[pos],
+                                ((size_t)at - pos) * sizeof(moved));
+                        memmove(&s_order[pos + 1U], &s_order[pos],
+                                ((size_t)at - pos) * sizeof(entry));
+                    }
+                    s_favorites.items[pos] = moved;
+                    s_order[pos] = entry;
+                }
+            }
+        } else if (op == RADIO_DELTA_OP_DELETE) {
+            const int at = delta_find(url);
+            if (at < 0) break;
+            const uint16_t logical_at = s_order[at];
+            if (!omnia_radio_favorites_remove(&s_favorites, url)) break;
+            memmove(&s_order[at], &s_order[at + 1],
+                    (s_order_count - (size_t)at - 1U) * sizeof(uint16_t));
+            --s_order_count;
+            for (size_t i = 0U; i < s_order_count; ++i) {
+                if (s_order[i] > logical_at) --s_order[i];
+            }
+            --logical;
+        } else {
+            break;   /* неизвестный op — хвост отброшен */
+        }
+        ++applied;
+    }
+    (void)fclose(file);
+    s_journal_ops = applied;
+    if (applied > 0U) {
+        ESP_LOGI(TAG, "radio-delta.log: replayed %lu records (base gen %lu)",
+                 (unsigned long)applied, (unsigned long)s_generation);
+    }
 }
 
 static bool load_slot(const char *path, omnia_radio_favorites_t *out,
@@ -690,7 +920,9 @@ esp_err_t omnia_radio_favorites_store_init(void)
         s_active_slot = 1U;
         ESP_LOGI(TAG, "no valid favorites file; starting with an empty list");
     }
-    order_load();   /* порядок показа — поверх порядка записей основного слота */
+    order_load_raw();  /* индекс порядка поверх основного слота */
+    order_apply();     /* порядок показа основного файла */
+    delta_replay();    /* затем radio-delta.log поверх основного слота */
     /* LUFS-trim переживает перезагрузку в sidecar-файле (после списка:
      * применяется только к станциям, которые в нём есть). */
     lufs_load();
@@ -758,7 +990,9 @@ esp_err_t omnia_radio_favorites_store_reload(void)
     if (ok) {
         s_generation = generation;
         s_active_slot = slot;
-        order_load();
+        order_load_raw();
+        order_apply();
+        delta_replay();
         /* Слот сейчас переписывает фоновая задача: s_order относится к прежнему
          * файлу, поэтому следующая перестановка пойдёт полной записью. */
         if (s_list_writing) s_order_count = SIZE_MAX;
@@ -768,15 +1002,18 @@ esp_err_t omnia_radio_favorites_store_reload(void)
     } else {
         memset(&s_favorites, 0, sizeof(s_favorites));
         s_order_count = SIZE_MAX;
+        s_journal_ops = 0U;
         ESP_LOGE(TAG, "favorites reload failed; RAM copy is empty");
     }
     omnia_radio_favorites_store_unlock();
     return ok ? ESP_OK : ESP_FAIL;
 }
 
-/* Потоковая запись основного слота через s_chunk: на Flash уходят куски по
- * 512 Б с паузой 65 мс (см. RADIO_FAVORITES_CHUNK_*), fflush() не даёт
- * stdio сдвинуть их в паузу. */
+/* Потоковая запись основного слота при компакции через крупный непрерывный
+ * буфер s_chunk (32 КиБ, RADIO_FAVORITES_CHUNK_BYTES): порции уходят без
+ * пауз (между ними лишь yield 0 тиков), fflush() не даёт stdio их копить.
+ * Прежнее растягивание 512 Б + 65 мс больше не нужно: полный слот пишется
+ * редко, а одиночные правки идут записями radio-delta.log по 512 Б. */
 typedef struct {
     FILE  *file;
     size_t fill;
@@ -789,6 +1026,7 @@ static void chunk_commit(chunk_writer_t *w)
     w->ok = fwrite(s_chunk, 1U, w->fill, w->file) == w->fill &&
             fflush(w->file) == 0;
     w->fill = 0U;
+    if (w->ok) vTaskDelay(pdMS_TO_TICKS(0));   /* yield между порциями */
 }
 
 static void chunk_put(chunk_writer_t *w, const void *data, size_t len)
@@ -803,8 +1041,6 @@ static void chunk_put(chunk_writer_t *w, const void *data, size_t len)
         len -= take;
         if (w->fill < sizeof(s_chunk)) continue;
         chunk_commit(w);
-        /* Перед перезагрузкой эфир уже не важен — дописываем без пауз. */
-        if (!s_flush_urgent) vTaskDelay(pdMS_TO_TICKS(RADIO_FAVORITES_CHUNK_PAUSE_MS));
     }
 }
 
@@ -887,7 +1123,6 @@ static esp_err_t store_save_to(const omnia_radio_favorites_t *favorites,
      * идёт без лока: структуру она не меняет, а блокировка на секунды
      * (сотни КиБ) остановила бы декодер. */
     omnia_radio_favorites_store_lock();
-    s_list_writing = false;
     if (err == ESP_OK) {
         if (publish_ram) {
             if (favorites != &s_favorites) s_favorites = *favorites;
@@ -898,7 +1133,14 @@ static esp_err_t store_save_to(const omnia_radio_favorites_t *favorites,
         /* Список мог прийти с маркерами INT8_MAX (replace-импорт) — заново
          * накладываем sidecar: калибровка станций не теряется при реордерах. */
         lufs_load();
+        /* Компакция завершена: журнал поверх ПРЕЖНЕГО поколения сброшен
+         * (до записи индекса порядка). Сбой ровно здесь безопасен: записи
+         * со старым base_generation загрузка пропустит как чужие активному
+         * поколению, а новый основной слот уже содержит всё целиком. */
+        (void)remove(RADIO_DELTA_LOG);
+        s_journal_ops = 0U;
     }
+    s_list_writing = false;
     omnia_radio_favorites_store_unlock();
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "saved %u radio favorites (generation %lu) in %lu ms",
@@ -919,31 +1161,13 @@ esp_err_t omnia_radio_favorites_store_save(const omnia_radio_favorites_t *favori
 
 /* ---- Дебаунс Flash-записи: dirty-флаг + одноразовый таймер 5000 мс ---- */
 
-/* Фоновая запись. Изменился только порядок — индекс ~2 КиБ; изменился состав
- * или поля — снимок списка под локом (мс) и полный rewrite вне лока, чтобы
- * httpd-задача не ждала секунды на каждую правку. */
-static void favorites_flush_now(void)
+/* Одна полная компакция: снимок списка под локом (мс) и запись основного
+ * слота вне лока крупным непрерывным буфером; store_save_to при успехе
+ * сбрасывает radio-delta.log и следом пишется индекс порядка. Вызывающий
+ * держит s_flush_lock и НЕ держит s_lock. */
+static esp_err_t favorites_compact_once(void)
 {
-    if (!s_storage_ready || !s_loaded) return;
-    flush_lock();
     omnia_radio_favorites_store_lock();
-    /* Сброс всех LUFS-замеров: trim-байты в основном слоте не живут —
-     * пишем только sidecar, тем же фоновым потоком fav_flash. */
-    if (s_lufs_dirty && lufs_save() == ESP_OK) s_lufs_dirty = false;
-    if (!s_dirty && !s_order_dirty) {
-        omnia_radio_favorites_store_unlock();
-        flush_unlock();
-        return;
-    }
-    if (!s_dirty && s_order_count == s_favorites.count &&
-        order_is_permutation(s_order_count)) {
-        const size_t count = s_order_count;
-        omnia_radio_favorites_store_unlock();
-        (void)order_save(count);
-        flush_unlock();
-        return;
-    }
-
     s_dirty = false;
     s_order_dirty = false;
     s_list_writing = true;
@@ -966,10 +1190,52 @@ static void favorites_flush_now(void)
     if (err != ESP_OK) {
         /* Активным остался прежний слот: правка не потеряна — её повторит
          * следующий сброс, и обязательно полной записью (s_order к прежнему
-         * слоту уже не относится). */
+         * слоту уже не относится); журнал при этом НЕ сброшен. */
+        omnia_radio_favorites_store_lock();
         s_list_writing = false;
         s_dirty = true;
-        ESP_LOGE(TAG, "deferred favorites save failed: %s", esp_err_to_name(err));
+        omnia_radio_favorites_store_unlock();
+        ESP_LOGE(TAG, "favorites compaction failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+/* Фоновая запись. Одиночные правки уже долговечны в radio-delta.log —
+ * делать нечего. Изменился только порядок (при пустом журнале) — индекс
+ * ~2 КиБ. s_dirty (импорт/очистка), 32 записи журнала или битый порядок —
+ * компакция; правки, пришедшие во время записи слота, ставят s_dirty
+ * повторно, и компакция повторяется со свежим снимком RAM. */
+static void favorites_flush_now(void)
+{
+    if (!s_storage_ready || !s_loaded) return;
+    flush_lock();
+    omnia_radio_favorites_store_lock();
+    /* Сброс всех LUFS-замеров: trim-байты в основном слоте не живут —
+     * пишем только sidecar, тем же фоновым потоком fav_flash. */
+    if (s_lufs_dirty && lufs_save() == ESP_OK) s_lufs_dirty = false;
+    const bool compact = s_dirty || s_journal_ops >= RADIO_DELTA_COMPACT_OPS;
+    if (!compact && !s_order_dirty) {
+        omnia_radio_favorites_store_unlock();
+        flush_unlock();
+        return;
+    }
+    if (!compact && s_order_count == s_favorites.count &&
+        order_is_permutation(s_order_count)) {
+        const size_t count = s_order_count;
+        omnia_radio_favorites_store_unlock();
+        (void)order_save(count);
+        flush_unlock();
+        return;
+    }
+    omnia_radio_favorites_store_unlock();
+
+    esp_err_t err = favorites_compact_once();
+    for (unsigned round = 0U; err == ESP_OK && round < 8U; ++round) {
+        omnia_radio_favorites_store_lock();
+        const bool again = s_dirty;
+        omnia_radio_favorites_store_unlock();
+        if (!again) break;
+        err = favorites_compact_once();
     }
     flush_unlock();
 }
@@ -1034,10 +1300,21 @@ esp_err_t omnia_radio_favorites_store_move(const char *url, const char *before)
         else
             memmove(&s_order[to + 1U], &s_order[to], (from - to) * sizeof(entry));
         s_order[to] = entry;
-        s_order_dirty = true;
+        if (s_journal_ops > 0U) {
+            /* Журнал уже открыт поверх основного слота: позиция показа
+             * пишется UPDATE-записью журнала (индекс порядка относится к
+             * основному файлу и поверх журнала без компакции неприменим). */
+            const omnia_radio_favorite_t *item = &s_favorites.items[to];
+            (void)delta_append(RADIO_DELTA_OP_UPDATE,
+                               RADIO_DELTA_FLAG_HAS_POSITION,
+                               item->name, item->url, item->starred,
+                               (uint16_t)to);
+        } else {
+            s_order_dirty = true;
+        }
     }
     omnia_radio_favorites_store_unlock();
-    if (to != from) favorites_schedule_flush();
+    if ((to != from && s_order_dirty) || s_dirty) favorites_schedule_flush();
     return ESP_OK;
 }
 
@@ -1066,12 +1343,122 @@ esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
         omnia_radio_favorites_store_unlock();
         return ESP_ERR_NO_MEM;
     }
+    delta_sync_order();   /* ожидающий индекс — на Flash до роста журнала */
     if (!omnia_radio_favorites_upsert(&s_favorites, name, url)) {
         omnia_radio_favorites_store_unlock();
         return ESP_ERR_INVALID_ARG;
     }
-    omnia_radio_favorites_store_mark_dirty();   /* debounced fav_flash */
+    /* Новая станция — конец показа и конец логического списка «основной +
+     * журнал»: её логический индекс равен прежнему числу станций. */
+    if (s_order_count == s_favorites.count - 1U) {
+        s_order[s_order_count++] = (uint16_t)(s_favorites.count - 1U);
+    } else {
+        s_dirty = true;   /* порядок не велся — выровняет компакция */
+    }
+    {
+        const omnia_radio_favorite_t *item =
+            &s_favorites.items[s_favorites.count - 1U];
+        (void)delta_append(RADIO_DELTA_OP_ADD, 0, item->name, item->url,
+                           item->starred, 0);
+    }
     omnia_radio_favorites_store_unlock();
+    if (s_dirty) favorites_schedule_flush();
+    return ESP_OK;
+}
+
+/* ---- Одиночные правки через журнал (rename/star/remove) ---- *
+ * Каждая правка: RAM под локом + одна запись radio-delta.log (512 Б),
+ * основной слот НЕ переписывается. Компакция — только по порогу 32
+ * записи, сбою дописывания (s_dirty) или явному mark_dirty. ESP_OK
+ * возвращается и при сбое дописывания: RAM уже консистентна, а
+ * долговечность в этом случае обеспечит запланированная компакция. */
+
+/* После журнала: взвести фоновый сброс, если компакция нужна (32 записи,
+ * сбой append или правка посреди записи слота). Вызывается без лока. */
+static void delta_schedule_if_needed(void)
+{
+    if (s_dirty) favorites_schedule_flush();
+}
+
+esp_err_t omnia_radio_favorites_store_rename(const char *url, const char *name)
+{
+    if (!url || !name) return ESP_ERR_INVALID_ARG;
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+    omnia_radio_favorites_store_lock();
+    const size_t at = favorites_index_of(url);
+    if (at >= s_favorites.count) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    delta_sync_order();
+    if (!omnia_radio_favorites_rename(&s_favorites, url, name)) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+    const omnia_radio_favorite_t *item = &s_favorites.items[at];
+    (void)delta_append(RADIO_DELTA_OP_UPDATE, 0, item->name, item->url,
+                       item->starred, 0);
+    omnia_radio_favorites_store_unlock();
+    delta_schedule_if_needed();
+    return ESP_OK;
+}
+
+esp_err_t omnia_radio_favorites_store_set_star(const char *url, bool starred)
+{
+    if (!url) return ESP_ERR_INVALID_ARG;
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+    omnia_radio_favorites_store_lock();
+    const size_t at = favorites_index_of(url);
+    if (at >= s_favorites.count) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    delta_sync_order();
+    if (!omnia_radio_favorites_set_star(&s_favorites, url, starred)) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    const omnia_radio_favorite_t *item = &s_favorites.items[at];
+    (void)delta_append(RADIO_DELTA_OP_UPDATE, 0, item->name, item->url,
+                       item->starred, 0);
+    omnia_radio_favorites_store_unlock();
+    delta_schedule_if_needed();
+    return ESP_OK;
+}
+
+esp_err_t omnia_radio_favorites_store_remove(const char *url)
+{
+    if (!url) return ESP_ERR_INVALID_ARG;
+    if (!s_storage_ready || !s_loaded) return ESP_ERR_INVALID_STATE;
+    omnia_radio_favorites_store_lock();
+    const size_t at = favorites_index_of(url);
+    if (at >= s_favorites.count) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    delta_sync_order();
+    /* Запись — ДО удаления: url вызывающего может указывать внутрь
+     * удаляемого элемента списка. */
+    (void)delta_append(RADIO_DELTA_OP_DELETE, 0, "", url, false, 0);
+    const bool order_valid = s_order_count == s_favorites.count;
+    const uint16_t logical_at = order_valid ? s_order[at] : 0U;
+    if (!omnia_radio_favorites_remove(&s_favorites, url)) {
+        omnia_radio_favorites_store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (order_valid) {
+        /* Тот же вырез в индексе порядка + сдвиг логических номеров. */
+        memmove(&s_order[at], &s_order[at + 1U],
+                (s_order_count - at - 1U) * sizeof(uint16_t));
+        --s_order_count;
+        for (size_t i = 0U; i < s_order_count; ++i) {
+            if (s_order[i] > logical_at) --s_order[i];
+        }
+    } else {
+        s_dirty = true;   /* порядок не велся — выровняет компакция */
+    }
+    omnia_radio_favorites_store_unlock();
+    delta_schedule_if_needed();
     return ESP_OK;
 }
 
@@ -1105,11 +1492,10 @@ void omnia_radio_favorites_store_flush_if_dirty(void)
 {
     if (!s_storage_ready || !s_loaded) return;
     if (s_save_timer) (void)esp_timer_stop(s_save_timer);
-    /* Уже идущую фоновую запись дожидаемся (без пауз между кусками): уйти в
-     * перезагрузку посреди неё — потерять правку. */
-    s_flush_urgent = true;
+    /* Уже идущую фоновую запись дожидаемся: уйти в перезагрузку посреди
+     * неё — потерять правку. Одиночные правки уже в radio-delta.log;
+     * здесь досбрасываем компакцию/индекс/LUFS-sidecar, если висят. */
     favorites_flush_now();
-    s_flush_urgent = false;
 }
 
 /* Перезагрузка/выключение: shutdown-хендлер esp_restart() принудительно

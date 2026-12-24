@@ -42,6 +42,7 @@
 #include "omnia_mdns.h"
 #include "omnia_wifi.h"
 #include "omnia_ws.h"
+#include "omnia_dlna.h"
 #include "omnia_radio.h"
 #include "omnia_radio_parser.h"
 #include "omnia_radio_favorites.h"
@@ -602,6 +603,13 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
     static EXT_RAM_BSS_ATTR omnia_radio_status_t radio_status;
     omnia_radio_get_status(&radio_status);
     const char *wifi_state = wifi_state_name(wifi.state);
+    /* Режим NETWORK для UI: DLNA владеет текущим эфиром, только если
+     * активный запрошенный URL радио — именно трек DLNA (SetAVTransportURI).
+     * Веб-станция по URL не совпадёт — UI покажет Web-радио. */
+    const char *net_mode = (omnia_dlna_active() &&
+                            omnia_dlna_is_current(radio_status.requested_url))
+                               ? "dlna"
+                               : "radio";
     int n;
     if (fresh) {
         n = snprintf(out, cap,
@@ -620,7 +628,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u,\"state\":\"%s\",\"lufs\":%d},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
-            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
+            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"},\"net_mode\":\"%s\"}",
             (unsigned long)st.sample_rate_hz,
             st.muted ? "true" : "false",
             (double)st.current_vol_db,
@@ -656,7 +664,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (int)omnia_radio_lufs_report_half_db(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
-            (unsigned)wifi.last_disconnect_reason, reason_json);
+            (unsigned)wifi.last_disconnect_reason, reason_json, net_mode);
     } else {
         n = snprintf(out, cap,
             "{\"ok\":true,\"online\":false,"
@@ -667,7 +675,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
-            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
+            "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"},\"net_mode\":\"%s\"}",
             (unsigned)omnia_web_backlight_target(),
             omnia_web_backlight_applied() ? "true" : "false",
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -681,7 +689,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned long)omnia_tone_remaining_s(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
-            (unsigned)wifi.last_disconnect_reason, reason_json);
+            (unsigned)wifi.last_disconnect_reason, reason_json, net_mode);
     }
     return (n > 0 && (size_t)n < cap) ? ESP_OK : ESP_FAIL;
 }
@@ -1572,6 +1580,7 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
     omnia_radio_favorite_request_t request = {0};
     omnia_radio_favorites_t *favorites = (omnia_radio_favorites_t *)current;
     omnia_radio_favorites_store_lock();
+    bool compact_on_flush = false;   /* clear/replace: полная компакция ниже */
     if (!omnia_radio_favorites_parse_request(body, (size_t)n, &request, favorites)) {
         (void)omnia_radio_favorites_store_reload();
         omnia_radio_favorites_store_unlock();
@@ -1599,21 +1608,38 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             omnia_radio_favorites_store_unlock();
             return send_json(req, 409, "{\"ok\":false,\"error\":\"FAVORITES_FULL\"}");
         }
-        /* Добавлено — общий путь ниже: unlock + mark_dirty + ответ. */
+        /* Добавлено: store_add уже дописал ADD-запись в radio-delta.log —
+         * общий путь ниже только отвечает, компакция не нужна. */
     } else if (strcmp(request.action, "star") == 0) {
-        if (!omnia_radio_favorites_set_star(favorites, request.url, request.starred)) {
+        /* Одиночная правка = UPDATE-запись журнала, основной слот цел. */
+        const esp_err_t star_err = omnia_radio_favorites_store_set_star(
+            request.url, request.starred);
+        if (star_err != ESP_OK) {
             omnia_radio_favorites_store_unlock();
-            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+            return send_json(req, star_err == ESP_ERR_NOT_FOUND ? 404 : 500,
+                             star_err == ESP_ERR_NOT_FOUND
+                                 ? "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}"
+                                 : "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
         }
     } else if (strcmp(request.action, "remove") == 0) {
-        if (!omnia_radio_favorites_remove(favorites, request.url)) {
+        const esp_err_t remove_err =
+            omnia_radio_favorites_store_remove(request.url);
+        if (remove_err != ESP_OK) {
             omnia_radio_favorites_store_unlock();
-            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+            return send_json(req, remove_err == ESP_ERR_NOT_FOUND ? 404 : 500,
+                             remove_err == ESP_ERR_NOT_FOUND
+                                 ? "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}"
+                                 : "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
         }
     } else if (strcmp(request.action, "rename") == 0) {
-        if (!omnia_radio_favorites_rename(favorites, request.url, request.name)) {
+        const esp_err_t rename_err =
+            omnia_radio_favorites_store_rename(request.url, request.name);
+        if (rename_err != ESP_OK) {
             omnia_radio_favorites_store_unlock();
-            return send_json(req, 404, "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}");
+            return send_json(req, rename_err == ESP_ERR_NOT_FOUND ? 404 : 500,
+                             rename_err == ESP_ERR_NOT_FOUND
+                                 ? "{\"ok\":false,\"error\":\"FAVORITE_NOT_FOUND\"}"
+                                 : "{\"ok\":false,\"error\":\"FAVORITES_STORAGE_ERROR\"}");
         }
     } else if (strcmp(request.action, "move") == 0) {
         /* Drag-and-drop: сдвиг внутри единственной RAM-копии, а на Flash —
@@ -1654,19 +1680,25 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
         omnia_radio_favorites_store_unlock();
         return send_json(req, 200, response);
     } else if (strcmp(request.action, "clear") == 0) {
+        /* Полная очистка — триггер компакции: mark_dirty ниже запишет
+         * пустой основной слот и сбросит журнал. */
         memset(favorites, 0, sizeof(*favorites));
+        compact_on_flush = true;
     } else if (strcmp(request.action, "replace") != 0) {
         omnia_radio_favorites_store_unlock();
         return send_json(req, 400, "{\"ok\":false,\"error\":\"INVALID_FAVORITES_ACTION\"}");
+    } else {
+        /* replace (items уже разобраны в RAM при parse_request) —
+         * массовая замена = компакция, как импорт. */
+        compact_on_flush = true;
     }
     /* Правка успешна — отдаём лок ДО flash-записи: список в RAM уже
-     * консистентен, а запись сотен КиБ не должна блокировать декодер. */
+     * консистентен, а запись сотен КиБ не должна блокировать декодер.
+     * Одиночные add/star/remove/rename уже в radio-delta.log (store-операции
+     * выше) — mark_dirty нужен только очистке/replace. */
     omnia_radio_favorites_store_unlock();
 
-    /* Дебаунс 5000 мс (пакет «стабилизация живого эфира»): серия
-     * звёздочек/правок — одна фоновая запись слота из задачи fav_flash;
-     * браузер получает ответ мгновенно. */
-    omnia_radio_favorites_store_mark_dirty();
+    if (compact_on_flush) omnia_radio_favorites_store_mark_dirty();
     return radio_favorites_send_count(req, current->count);
 }
 
@@ -1732,9 +1764,11 @@ static esp_err_t h_radio_favorites_import(httpd_req_t *req)
             ? send_json(req, 200, response)
             : send_json(req, 500, "{\"ok\":false,\"error\":\"RESPONSE_ERROR\"}");
     }
-    /* Дебаунс 5000 мс: пакетный импорт (сотни станций) тоже пишется одной
-     * фоновой записью после ответа — Flash не блокирует ни запрос, ни
-     * декодер (принудительный сброс dirty — перед выключением/перезагрузкой). */
+    /* Массовый импорт — триггер полной компакции (дебаунс 5000 мс):
+     * сотни станций пишутся одной фоновой записью основного слота после
+     * ответа, журнал radio-delta.log при этом сбрасывается; Flash не
+     * блокирует ни запрос, ни декодер (принудительный сброс dirty — перед
+     * выключением/перезагрузкой). */
     omnia_radio_favorites_store_mark_dirty();
     char response[72];
     const int response_len = snprintf(response, sizeof(response),
@@ -1822,8 +1856,10 @@ esp_err_t omnia_web_start(void)
      * теперь включает radio status, избранное и WebSocket. Лишние молча не регистрировались:
      * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
-     * просто отсутствовали. Ставим с запасом под будущие эндпоинты. */
-    config.max_uri_handlers  = 28;
+     * просто отсутствовали. Ставим с запасом под будущие эндпоинты.
+     * DLNA-рендерер (omnia_dlna.c) регистрирует ещё 7 маршрутов /dlna/...:
+     * 28 + 7 = 35, берём 40 с запасом. */
+    config.max_uri_handlers  = 40;
 
     /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
     if (tone_queue == NULL) {
@@ -1917,6 +1953,13 @@ esp_err_t omnia_web_start(void)
 
     /* WS-задачам нужен сервер: привязываем сразу после httpd_start(). */
     omnia_ws_bind(s_server);
+
+    /* DLNA MediaRenderer «OMNIA V-CORE»: маршруты /dlna/... на этом же
+     * сервере + SSDP-дискавери. Неудача не критична для веб-UI. */
+    const esp_err_t dlna_err = omnia_dlna_start(s_server);
+    if (dlna_err != ESP_OK) {
+        ESP_LOGW(TAG, "DLNA не запустился: %s", esp_err_to_name(dlna_err));
+    }
 
     /* mDNS: http://omnia.local/ — удобнее, чем запоминать 192.168.x.x.
      * Неудача не критична: по IP всё работает, поэтому только предупреждение. */
