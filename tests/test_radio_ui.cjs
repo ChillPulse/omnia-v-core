@@ -212,10 +212,10 @@ assert(transportBlock.includes('id="radioNowAdd"'),
 assert(!html.includes('id="radioAvailScan"'),
   'old quick-scan button merged into the single scanner');
 assert(html.includes('id="radioScanScope"') &&
-  html.includes('Только неоткалиброванные') && html.includes('Весь плейлист'),
+  html.includes('Только без замера') && html.includes('Весь плейлист'),
   'scan scope select (uncalibrated by default / whole playlist)');
 assert(html.includes('id="radioScanAfter"') &&
-  html.includes('Остановить эфир') && html.includes('Вернуть исходную станцию') &&
+  html.includes('Остановить эфир') && html.includes('Вернуть исходную') &&
   html.includes('Оставить последнюю'), 'after-scan select');
 assert(html.includes('padding:4%'), 'logo padding reduced from 14% to 4%');
 assert(html.includes('.art:has(#pLogoImg:not([hidden])) .art-fb{display:none}'),
@@ -563,10 +563,10 @@ vm.runInContext(`(async () => {
   $('radioLufsSw').checked = false;
   await radioLufsScanStart();
   assert.equal($('radioLufsSw').checked, true, 'scan auto-enables LUFS toggle');
-  assert.ok($('radioLufsScan').textContent.includes('Сканирование: 0 / 1'),
+  assert.ok($('radioLufsScan').textContent.includes('Остановить проверку (0 / 1)'),
     'progress counts uncalibrated stations only');
   $('radioLufsScan').onclick();
-  assert.equal($('radioLufsScan').textContent, 'Доступность + LUFS',
+  assert.equal($('radioLufsScan').textContent, 'Запустить проверку',
     'stop restores the unified scanner label');
   assert.equal(radioLufsScanState, null, 'scan state cleared on stop');
 
@@ -575,7 +575,7 @@ vm.runInContext(`(async () => {
   $('radioScanScope').value = 'all';
   await radioLufsScanStart();
   assert.ok($('radioLufsScan').textContent.includes(
-    'Сканирование: 0 / ' + radioFavorites.length),
+    'Остановить проверку (0 / ' + radioFavorites.length + ')'),
     'scope=all scans the whole playlist');
   $('radioLufsScan').onclick();
   assert.equal(radioLufsScanState, null, 'scope=all scan stops cleanly');
@@ -1016,7 +1016,7 @@ vm.runInContext(`(async () => {
   radioFavoritesRender();
   assert.equal($('lufsResetAllBtn').classList.contains('hide'), false,
     'button shown while calibrated stations exist');
-  assert.equal($('lufsResetAllBtn').textContent, 'Сбросить все замеры (1)',
+  assert.equal($('lufsResetAllBtn').textContent, 'Сбросить все (1)',
     'N counts entries with trim != 127');
   /* Во время автоскана — защита, список не трогается. */
   radioLufsScanState = {i:0};
@@ -1036,6 +1036,89 @@ vm.runInContext(`(async () => {
   radioFavoritesRender();
   assert.equal($('lufsResetAllBtn').classList.contains('hide'), true,
     'button hides when nothing to reset');
+
+
+  /* ===== п.6: кадр статуса → поправка в локальную запись сразу ===== */
+  radioFavorites = [{name:'Frm', url:'https://Frame.Example:443/live/', starred:false, lufs:127}];
+  radioFavoritesLoaded = true;
+  radioFavoritesRender();
+  radioData = {state:'playing', station:'Frm', url:'https://frame.example/live',
+    requested_url:'https://frame.example/live'};
+  radioUpdateSelection();
+  assert.equal($('lufsBadge').classList.contains('hide'), true, 'no badge before any trim');
+  /* Другая схема и регистр хоста — тот же ключ станции. Бейдж и строка — сразу. */
+  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'http://FRAME.example/live/',
+    state:'playing', lufs:-6}});
+  assert.equal(radioFavorites[0].lufs, -6, 'frame trim written into the local playlist');
+  assert.ok($('lufsBadge').textContent.includes('-3.0'), 'player badge shows the frame trim');
+  assert.equal($('lufsResetAllBtn').textContent, 'Сбросить все (1)', 'N counter updated from frame');
+  const findChipF = n => {
+    if (n.classList && n.classList.contains('lufs-chip')) return n;
+    for (const c of (n.children || [])){ const h = findChipF(c); if (h) return h; }
+    return null;
+  };
+  assert.ok(findChipF($('radioFavorites').children[0]).textContent.includes('-3.0'),
+    'row chip redraws from the frame');
+  /* Точный 0.0 дБ — валидная поправка, а маркер 127 ничего не трогает. */
+  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'https://frame.example/live',
+    state:'playing', lufs:0}});
+  assert.equal(radioFavorites[0].lufs, 0, 'exact 0.0 dB is a valid trim');
+  assert.ok($('lufsBadge').textContent.includes('0.0'), 'badge shows 0.0 дБ from frame');
+  assert.equal($('lufsBadge').classList.contains('hide'), false, '0.0 dB badge visible');
+  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'https://frame.example/live',
+    state:'playing', lufs:127}});
+  assert.equal(radioFavorites[0].lufs, 0, 'marker 127 in a frame does not clear the trim');
+  radioFavoritesRender();
+
+  /* ===== п.6: этапы сканера — подключение и окна замера раздельно ===== */
+  radioFavorites = [{name:'Slow', url:'https://slow.example/', starred:false, lufs:127}];
+  syncItems();
+  setServerLufs(127);
+  radioData = {state:'connecting', station:'Slow', url:'https://slow.example/',
+    requested_url:'https://slow.example/'};
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:0, total:1, done:0,
+    timer:0, startedAt:Date.now() - 15000, playAt:0, originUrl:'', originName:'', after:'stop'};
+  toasts.length = 0;
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.ok(radioLufsScanState !== null, 'slow connect inside its budget keeps scanning');
+  assert.equal(toasts.length, 0, 'no toast while the stream is still connecting');
+
+  /* Долгий старт aacp (90 с от клика), но эфир только что пошёл: окно замера
+   * считается с playing, а не с клика — таймаута нет. */
+  radioData.state = 'playing';
+  radioLufsScanState.startedAt = Date.now() - 90000;
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.ok(radioLufsScanState !== null && radioLufsScanState.playAt > 0,
+    'measure window starts at the first playing state, not at the click');
+  assert.equal(toasts.length, 0, 'long connect does not eat the measure window');
+
+  /* Окно замера истекло, но свежий trim уже готов в плейлисте: успех, без тоста. */
+  radioLufsScanState.playAt = Date.now() - 60000;
+  setServerLufs(-4);
+  toasts.length = 0;
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.equal(radioLufsScanState, null, 'fresh trim before timeout counts as success');
+  assert.equal(radioFavorites[0].lufs, -4, 'control check writes the trim into the row');
+  assert.ok(!toasts.some(t => t.msg.includes('Не откалибровалась')),
+    'no false “failed to calibrate” toast after a control check hit');
+
+  /* Окно истекло и поправки нет — честный тост пропуска. */
+  radioFavorites = [{name:'Dud', url:'https://dud.example/', starred:false, lufs:127}];
+  syncItems();
+  setServerLufs(127);
+  radioData = {state:'playing', station:'Dud', url:'https://dud.example/',
+    requested_url:'https://dud.example/'};
+  radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:0, total:1, done:0,
+    timer:0, startedAt:Date.now() - 90000, playAt:Date.now() - 60000,
+    originUrl:'', originName:'', after:'stop'};
+  toasts.length = 0;
+  radioLufsScanTick();
+  for (let i = 0; i < 8; ++i) await settle();
+  assert.ok(toasts.some(t => t.msg.includes('Не откалибровалась')),
+    'real timeout after measurement still reports the skip');
 
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / единый сканер «Доступность + LUFS» (охват, правило завершения, мгновенный trim), логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 5 кнопок (4 транспорта + ✓/+), двухколоночная карточка >480px, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });

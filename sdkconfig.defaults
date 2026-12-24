@@ -67,8 +67,13 @@ CONFIG_LWIP_MAX_SOCKETS=16
 # (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048) —
 # запас внутренней SRAM (INTERNAL >= 75 КБ, DMA >= 68 КБ под ST7789 + LVGL
 # 60 FPS) не расходуется.
-CONFIG_LWIP_TCP_WND_DEFAULT=32768
-CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+# Окно 128 КиБ требует масштабирования (RFC 1323): без LWIP_WND_SCALE 16-битное
+# поле окна режет его до 64 КиБ. RCV_SCALE=2 — сдвиг 2 бита (окно до 256 КиБ),
+# RECVMBOX 64 — запас сегментов на пике. Буферы остаются в PSRAM (см. выше).
+CONFIG_LWIP_WND_SCALE=y
+CONFIG_LWIP_TCP_RCV_SCALE=2
+CONFIG_LWIP_TCP_WND_DEFAULT=131072
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 # WebSocket состояния (httpd_ws_*): мгновенный пуш вместо HTTP-поллинга.
 # Отключать нельзя: маршрут /ws живёт под CONFIG_HTTPD_WS_SUPPORT.

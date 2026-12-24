@@ -617,7 +617,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
-            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u,\"state\":\"%s\"},"
+            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u,\"state\":\"%s\",\"lufs\":%d},"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"}}",
@@ -653,6 +653,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned)radio_status.bits_per_sample,
             (unsigned)radio_status.bitrate_kbps,
             radio_state_name(radio_status.state),
+            (int)omnia_radio_lufs_report_half_db(),
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
             (unsigned)wifi.last_disconnect_reason, reason_json);

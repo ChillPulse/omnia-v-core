@@ -486,7 +486,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="radioLufsScan"', ui)
         self.assertIn('id="lufsBadge"', ui)
         self.assertIn('id="lufsReset"', ui)
-        self.assertIn('Сканирование: " + st.done', ui)
+        self.assertIn('Остановить проверку (" + st.done', ui)
         self.assertIn('api("/api/radio/lufs", {enabled:true})', ui)
         # Сброс калибровки шлёт маркер INT8_MAX (127) — «не откалибрована».
         self.assertIn('action:"lufs", url:url, trim:127', ui)
@@ -2585,8 +2585,8 @@ class ProjectContract(unittest.TestCase):
            сокет по-прежнему читается пачками 16 КБ (RADIO_HTTP_READ_BYTES).
         """
         sdkconfig = (ROOT / 'sdkconfig.defaults').read_text()
-        self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT=32768', sdkconfig)
-        self.assertIn('CONFIG_LWIP_TCP_RECVMBOX_SIZE=32', sdkconfig)
+        self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT=131072', sdkconfig)
+        self.assertIn('CONFIG_LWIP_TCP_RECVMBOX_SIZE=64', sdkconfig)
         self.assertIn('CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64', sdkconfig)
         # Крупные буферы lwIP/TLS — только в Octal PSRAM.
         self.assertIn('CONFIG_SPIRAM_USE_MALLOC=y', sdkconfig)
@@ -2847,7 +2847,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('id="radioScanAfter"', settings)
         self.assertNotIn('id="radioAvailScan"', ui)
         self.assertIn('id="deadRemoveBtn"', settings)
-        self.assertIn('Доступность + LUFS', settings)
+        self.assertIn('Запустить проверку', settings)
         self.assertIn('const LUFS_UNCAL = 127;', ui)
         self.assertIn('function lufsCalibrated(', ui)
         self.assertIn('radioDeadUrls', ui)
@@ -3078,10 +3078,9 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('radioStarredOnly', ui)
 
         # --- LUFS: стоп-скан, цель −18.0, перескан текущей. ---
-        self.assertIn('id="scanStopBtn"', ui)
-        self.assertIn('$("scanStopBtn").onclick = () => radioLufsScanStop()', ui)
-        self.assertIn('$("scanStopBtn").classList.toggle("hide", !st)', ui)
-        self.assertIn('Целевой уровень −18.0 LUFS', ui)
+        self.assertNotIn('id="scanStopBtn"', ui)   # п.5: одна кнопка «Запустить/Остановить проверку»
+        self.assertIn('Остановить проверку (', ui)
+        self.assertIn('Цель −18.0 LUFS', ui)
         self.assertIn('id="lufsRescanBtn"', ui)
         self.assertIn('lufsRescanTimer', ui)
         self.assertIn('trim:127', ui)
@@ -3110,10 +3109,10 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('выделенного ядра DSP', lufs)
         self.assertIn('динамика записи не сжимается', lufs)
         self.assertIn('точный уровень 0,0 дБ', lufs)
-        self.assertIn('«Доступность + LUFS»', lufs)
-        self.assertIn('«Только неоткалиброванные»', lufs)
-        self.assertIn('«После сканирования»', lufs)
-        self.assertIn('«Пересканировать текущую»', lufs)
+        self.assertIn('«Запустить проверку»', lufs)
+        self.assertIn('«Только без замера»', lufs)
+        self.assertIn('«После проверки»', lufs)
+        self.assertIn('«Перемерить текущую»', lufs)
         self.assertIn('кнопка ×', lufs)
         # Буфер (дословно): три независимых контура, авто-глубина под
         # характер потока, изолированный выходной ~150 мс, локальные
@@ -3305,7 +3304,7 @@ class ProjectContract(unittest.TestCase):
         # --- 4) Состояние эфира — в JSON состояния (WebSocket и /api/state). ---
         build = web[web.index('esp_err_t omnia_web_build_state('):
                     web.index('static esp_err_t h_index(')]
-        self.assertIn('\\"bitrate_kbps\\":%u,\\"state\\":\\"%s\\"},"', build)
+        self.assertIn('\\"bitrate_kbps\\":%u,\\"state\\":\\"%s\\",\\"lufs\\":%d},"', build)
         self.assertIn('radio_state_name(radio_status.state)', build)
         apply = ui[ui.index('function applyState(s){'):ui.index('function wsConnect(){')]
         self.assertIn('radioApplyFrame(s);', apply)
@@ -3379,7 +3378,7 @@ class ProjectContract(unittest.TestCase):
         # 6) Лимит станции автоскана — от активного порога буфера:
         #    FLAC/4000 мс → 20 с + 6.5 с = 26.5 с.
         self.assertIn('function lufsStationLimitMs(', ui)
-        self.assertIn('const timedOut = elapsed > lufsStationLimitMs();', ui)
+        self.assertIn('const timedOut = connectTimedOut || measureTimedOut;', ui)
         self.assertIn('return Math.max(20000, cap + 6500);', ui)
 
     def test_unified_scanner_and_two_column_player(self):
@@ -3407,10 +3406,10 @@ class ProjectContract(unittest.TestCase):
         # 2) Единый сканер в Настройках: охват и правило завершения.
         settings = ui[ui.index('id="screen-settings"'):
                       ui.index('id="screen-service"')]
-        for needle in ('id="radioScanScope"', 'Только неоткалиброванные',
+        for needle in ('id="radioScanScope"', 'Только без замера',
                        'Весь плейлист', 'id="radioScanAfter"',
-                       'Остановить эфир', 'Вернуть исходную станцию',
-                       'Оставить последнюю', 'id="scanStopBtn"',
+                       'Остановить эфир', 'Вернуть исходную',
+                       'Оставить последнюю', 
                        'id="radioLufsScan"', 'id="lufsRescanBtn"',
                        'id="lufsResetAllBtn"', 'id="deadRemoveBtn"'):
             self.assertIn(needle, settings)
@@ -3418,20 +3417,73 @@ class ProjectContract(unittest.TestCase):
 
         # 3) Единый лимит станции для всех проходов (скан + перескан).
         self.assertIn('function radioLufsScanTick(', ui)
-        self.assertIn('const timedOut = elapsed > lufsStationLimitMs();', ui)
+        self.assertIn('const timedOut = connectTimedOut || measureTimedOut;', ui)
         self.assertIn('else if (Date.now() - started > lufsStationLimitMs()){',
                       ui)
 
         # 4) Мгновенная запись trim в локальный список + без ложного тоста.
-        self.assertIn('if (s.lufs !== item.lufs){', ui)
-        self.assertIn('if (lufsCalibrated(s.lufs)){ radioLufsScanAdvance(); return; }',
-                      ui)
+        self.assertIn('radioLufsScanHit(s, item.lufs)', ui)
+        self.assertIn('const late = radioLufsFind(s.url);', ui)
 
         # 5) Правило «После сканирования» в Finish.
         self.assertIn('st.after === "restore" && radioIsHttpUrl(st.originUrl || "")',
                       ui)
         self.assertIn('else if (st.after !== "keep") await radioControl("stop");', ui)
         self.assertIn('originUrl:originUrl, originName:originName', ui)
+
+    def test_wifi_group_lufs_frame_and_scan_phases(self):
+        """Пакет 128 КиБ + hostname, кадр статуса с LUFS-trim, мгновенный
+        бейдж (вкл. 0.0 дБ), этапы сканера и контрольная проверка перед таймаутом."""
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+        gen = (ROOT / 'src/esp32/web/omnia_ui_html.c').read_text(encoding='utf-8')
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text(encoding='utf-8')
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text(encoding='utf-8')
+        radio_h = (ROOT / 'src/esp32/web/omnia_radio.h').read_text(encoding='utf-8')
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text(encoding='utf-8')
+        sdk = (ROOT / 'sdkconfig.defaults').read_text(encoding='utf-8')
+
+        # 1) lwIP: масштаб окна, 128 КиБ, mbox 64, PSRAM для буферов.
+        for line in ('CONFIG_LWIP_WND_SCALE=y', 'CONFIG_LWIP_TCP_RCV_SCALE=2',
+                     'CONFIG_LWIP_TCP_WND_DEFAULT=131072',
+                     'CONFIG_LWIP_TCP_RECVMBOX_SIZE=64',
+                     'CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y'):
+            self.assertIn(line, sdk)
+        self.assertIn('lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d', wifi)
+
+        # 2) Имя устройства: DHCP-hostname STA до connect, mDNS-хост omnia.
+        self.assertIn('esp_netif_set_hostname(g_sta_netif, OMNIA_WIFI_MDNS_HOST)', wifi)
+        self.assertIn('OMNIA_WIFI_MDNS_HOST', wifi)
+
+        # 3) Кадр статуса несёт поправку станции (WS и HTTP — один builder).
+        self.assertIn('\\"lufs\\":%d},', web)
+        self.assertIn('omnia_radio_lufs_report_half_db()', web)
+        self.assertIn('int8_t omnia_radio_lufs_report_half_db(void);', radio_h)
+        self.assertIn('return (s_lufs_session && s_lufs_calibrated) ? s_lufs_trim : (int8_t)INT8_MAX;', radio)
+
+        # 4) Мгновенная запись из кадра: нормализованный ключ, бейдж, N, 0.0 дБ.
+        self.assertIn('function radioLufsKey(url)', ui)
+        self.assertIn('function radioApplyLufsFrame(live)', ui)
+        self.assertIn('if (live) radioApplyLufsFrame(live);', ui)
+        self.assertIn('const lufsFav = url ? radioLufsFind(url) : null;', ui)
+        self.assertIn('if (typeof trim !== \"number\" || trim === LUFS_UNCAL', ui)
+
+        # 5) Этапы сканера: отдельные часы подключения и окон замера.
+        self.assertIn('const LUFS_MEASURE_MS = 8000;', ui)
+        self.assertIn('if (isCurrent && d.state === \"playing\" && !st.playAt) st.playAt = now;', ui)
+        self.assertIn('const connectTimedOut = !st.playAt && elapsed > lufsStationLimitMs();', ui)
+        self.assertIn('const measureTimedOut = !!st.playAt && (now - st.playAt) > LUFS_MEASURE_MS;', ui)
+        self.assertIn('Не откалибровалась за отведённое время — пропускаем', ui)
+        # Тексты кнопок пакета (п.5).
+        self.assertIn('Перемерить текущую', ui)
+        self.assertIn('Сбросить все (N)', ui)
+        self.assertIn('Остановить проверку (', ui)
+        self.assertIn('Цель −18.0 LUFS', ui)
+        self.assertIn('wifi-grp', ui)
+        self.assertIn('.wifi-grp{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}', ui)
+        self.assertIn('.art .art-fb{display:block;text-align:center;padding:12px;width:100%', ui)
+
+        # Сгенерированный массив совпадает с HTML.
+        self.assertIn('Source SHA-256:', gen)
 
 if __name__ == '__main__':
     unittest.main()

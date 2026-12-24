@@ -11,7 +11,7 @@ extern const uint32_t omnia_ui_html_len;
 
 int main(void)
 {
-    static uint8_t buf[256 * 1024];
+    static uint8_t buf[512 * 1024];   /* страница ~260 КБ; буфер с запасом */
     FILE *f = fopen(HTML_PATH, "rb");
     if (!f) {
         printf("FAIL: не открыть %s\n", HTML_PATH);

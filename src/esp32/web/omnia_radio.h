@@ -69,6 +69,9 @@ void omnia_radio_lufs_set_enabled(bool on);
 /* Активная поправка текущей станции в половинах дБ (0 — станция не в
  * плейлисте / эфир не играет / не откалибрована). */
 int8_t omnia_radio_lufs_trim_half_db(void);
+/* Для кадра статуса (WS и HTTP /api/state): trim текущей откалиброванной
+ * станции сессии либо INT8_MAX (127) — «не откалибрована». */
+int8_t omnia_radio_lufs_report_half_db(void);
 /* Отправить SET_VOLUME AT32: volume_db = пользовательский ползунок,
  * replaygain_db = clamp-итог поправки (см. omnia_lufs_replaygain_db). */
 void omnia_radio_lufs_apply(void);
