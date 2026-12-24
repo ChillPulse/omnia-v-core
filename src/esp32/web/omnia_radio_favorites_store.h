@@ -49,6 +49,11 @@ esp_err_t omnia_radio_favorites_store_move(const char *url, const char *before);
  * (рекурсивный — можно под уже взятым store-локом). */
 esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
                                           bool *duplicate);
+
+/* Сброс ВСЕХ LUFS-замеров: маркер INT8_MAX («не откалибрована») всем записям
+ * с trim != 127; *reset_count — число сброшенных. Основной слот не
+ * переписывается: radio-lufs-{0,1}.bin сохраняется в фоне fav_flash. */
+esp_err_t omnia_radio_favorites_store_lufs_reset_all(size_t *reset_count);
 /* Принудительный сброс (запись сейчас же), если есть что писать; идущую
  * фоновую запись дожидается. Вызывается перед перезагрузкой
  * (shutdown-хендлер) и перед «выключением» домашнего доступа («Забыть

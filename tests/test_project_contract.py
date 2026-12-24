@@ -3278,9 +3278,9 @@ class ProjectContract(unittest.TestCase):
                        handler.index('strcmp(request.action, "lufs")')]
         self.assertIn('omnia_radio_favorites_store_move(', move)
         self.assertNotIn('mark_dirty();', move)
-        # Состав: куски 2 КиБ, пауза 20 мс.
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+2048U')
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+20U')
+        # Состав: куски 512 Б, пауза 65 мс — стенд-пин I2S ≥130 мс.
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+512U')
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+65U')
         self.assertIn('vTaskDelay(pdMS_TO_TICKS(RADIO_FAVORITES_CHUNK_PAUSE_MS))',
                       store)
 
@@ -3307,6 +3307,71 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('function stationUrlVariants(', ui)
         self.assertIn('function stationIconUsable(', ui)
         self.assertNotIn('radio-browser', web + radio)
+
+    def test_six_point_batch_tabs_ctx_logo_reset_and_scan_limit(self):
+        """Новый заход (ветка 56d481b0): 6 пунктов стенда — I2S-порции,
+        стартовая вкладка «Плейлист», контекстный ⏮/⏭, логотип-цепочка,
+        массовый сброс LUFS и лимит станции автоскана от буфера."""
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        store_h = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        # 1) I2S при полном сохранении: порция 512 Б, пауза 65 мс.
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+512U')
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+65U')
+        self.assertIn('512 Б + 65 мс удерживают буфер', store)
+
+        # 2) Стартовая вкладка «Плейлист», выбор в localStorage, скролл
+        #    к играющей строке — один раз (первая загрузка/клик по треку).
+        self.assertRegex(ui, r'<button id="radioPlaylistTab" role="tab" aria-selected="true"')
+        self.assertRegex(ui, r'<div id="radioSearchPanel"[^>]* hidden>')
+        self.assertIn('localStorage.setItem("omnia.radioTab"', ui)
+        self.assertIn('localStorage.getItem("omnia.radioTab")', ui)
+        self.assertIn('function radioScrollToPlaying(', ui)
+        self.assertIn('row.scrollIntoView({block: "center", behavior: "smooth"})', ui)
+        self.assertIn('radioScrollToPlaying();           /* первая загрузка — один раз */', ui)
+        self.assertIn('radioScrollToPlaying(true);', ui)
+        # Память панели «Источник»: открытость + последний источник.
+        self.assertIn('localStorage.setItem("omnia.srcOpen"', ui)
+        self.assertIn('localStorage.setItem("omnia.src", s.id)', ui)
+        self.assertIn('localStorage.getItem("omnia.srcOpen")', ui)
+
+        # 3) Контекстные ⏮/⏭ и ←/→: список запуска (поиск или плейлист).
+        self.assertIn('let radioMoveCtx = "playlist";', ui)
+        self.assertIn('radioVisibleSearch = visible;', ui)
+        self.assertIn('function radioMoveIn(list, delta){', ui)
+        self.assertIn('if (radioMoveCtx === "search")', ui)
+        self.assertIn('radioVisibleFavorites.length ? radioVisibleFavorites : radioFavorites', ui)
+        self.assertIn('radioMoveCtx = ctx || "playlist";', ui)
+
+        # 4) Логотипы в #pArt до 100%: без lazy, naturalWidth, search-fallback,
+        #    console.debug при неудаче всех зеркал.
+        self.assertNotIn('loading="lazy"', ui)
+        self.assertIn('img.naturalWidth > 0', ui)
+        self.assertIn('/json/stations/search?name=', ui)
+        self.assertIn('console.debug("[logo] зеркала каталога недоступны:', ui)
+        self.assertIn('console.debug("[logo] каталог не дал favicon:', ui)
+
+        # 5) «Сбросить все замеры (N)»: UI → web → validate → store (marker 127,
+        #    sidecar в фоне fav_flash через s_lufs_dirty).
+        self.assertIn('id="lufsResetAllBtn"', ui)
+        self.assertIn('action:"lufs_reset_all"', ui)
+        self.assertIn('function radioLufsResetBtnUpdate(', ui)
+        self.assertIn('Сброшено замеров: ', ui)
+        self.assertIn('omnia_radio_favorites_store_lufs_reset_all', store_h)
+        self.assertIn('static volatile bool s_lufs_dirty', store)
+        self.assertIn('if (s_lufs_dirty && lufs_save() == ESP_OK) s_lufs_dirty = false;', store)
+        self.assertIn('favorites_schedule_flush();   /* фоновая запись sidecar', store)
+        self.assertIn('strcmp(request.action, "lufs_reset_all")', web)
+        self.assertIn('strcmp(request->action, "lufs_reset_all")', favorites)
+
+        # 6) Лимит станции автоскана — от активного порога буфера:
+        #    FLAC/4000 мс → 20 с + 6.5 с = 26.5 с.
+        self.assertIn('function lufsStationLimitMs(', ui)
+        self.assertIn('const timedOut = elapsed > lufsStationLimitMs();', ui)
+        self.assertIn('return Math.max(20000, cap + 6500);', ui)
 
 if __name__ == '__main__':
     unittest.main()

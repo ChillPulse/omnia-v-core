@@ -43,6 +43,10 @@ class Element {
     };
     return walk(this);
   }
+  scrollIntoView(opts) {
+    this.scrollIntoViewCalls = (this.scrollIntoViewCalls || 0) + 1;
+    this.scrollIntoViewOpts = opts;
+  }
   async click() {
     if (this.disabled) return;
     const event = { stopped: false, stopPropagation() { this.stopped = true; } };
@@ -58,6 +62,16 @@ const toasts = [];   /* лог toast() для ассертов сообщени�
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
   toasts,   /* общий массив с toast-стабом: ассерты сообщений внутри vm */
+  /* localStorage (п.2): вкладки и панель «Источник» помнят выбор. */
+  localStorage: (() => {
+    const m = new Map();
+    return {
+      getItem: k => m.has(String(k)) ? m.get(String(k)) : null,
+      setItem: (k, v) => m.set(String(k), String(v)),
+      removeItem: k => m.delete(String(k)),
+      clear: () => m.clear(),
+    };
+  })(),
   /* Таймеры стаба выполняются сразу: окна suppressClick / отложенное
    * вешание сброса перестановки не требуют реального времени. */
   setTimeout(fn) { if (typeof fn === 'function') fn(); return 0; },
@@ -102,6 +116,12 @@ const context = vm.createContext({
           }
         }
         if (body.action === 'lufs') items.find(s => s.url === body.url).lufs = body.trim;
+        /* П.5: массовый сброс — сервер возвращает число сброшенных. */
+        if (body.action === 'lufs_reset_all') {
+          let reset = 0;
+          for (const s of items) if (s.lufs !== 127) { s.lufs = 127; ++reset; }
+          return {ok:true, reset, count: items.length};
+        }
       }
       return {items: items.map(s => ({...s}))};
     }
@@ -113,7 +133,11 @@ const context = vm.createContext({
     throw Error('Unexpected API ' + path);
   },
   render() { vm.runInContext('radioUpdateSelection()', context); },
-  getPlays: () => plays
+  getPlays: () => plays,
+  /* Синхронизация серверного списка стаба с radioFavorites из vm (п.5). */
+  syncItems: () => {
+    items = vm.runInContext('radioFavorites.map(s => ({...s}))', context);
+  }
 });
 vm.runInContext('let radioData = null, radioLastSelection = null, radioFavorites = [];', context);
 const start = html.indexOf('/* ---------- Web-радио:');
@@ -124,6 +148,11 @@ vm.runInContext(html.slice(start, end), context);
 const rpStart = html.indexOf('function renderPlayerOffline(){');
 const rpEnd = html.indexOf('/* ---------- Web-радио:', rpStart);
 vm.runInContext(html.slice(rpStart, rpEnd), context);
+/* П.3: radioMove/radioMoveIn + проводка pPrev/pNext — отдельный слайс. */
+const mvStart = html.indexOf('function radioMoveIn(');
+const mvEnd = html.indexOf('/* ═══ §Часть3.3: Таймер сна', mvStart);
+assert(mvStart > 0 && mvEnd > mvStart, 'radioMove slice found');
+vm.runInContext(html.slice(mvStart, mvEnd), context);
 /* Канал состояния: applyState()/wsConnect() с поддельным WebSocket. */
 const wsStart = html.indexOf('function applyState(s){');
 const wsEnd = html.indexOf('/* Страница ушла в фон', wsStart);
@@ -183,8 +212,8 @@ assert(html.includes('new IntersectionObserver'), 'infinite scroll observer');
 assert(html.includes('id="pLogoImg"') && html.includes('id="pArtFallback"'),
   'player logo img + clean cover-card fallback exist');
 assert(html.includes('id="pArt"'), 'logo lives in the big cover square');
-assert(html.includes('loading="lazy"') && html.includes('referrerpolicy="no-referrer"'),
-  'logo img is lazy and sends no referrer');
+assert(!html.includes('loading="lazy"'), 'logo img loads eagerly (100% до показа)');
+assert(html.includes('referrerpolicy="no-referrer"'), 'logo img sends no referrer');
 assert(html.includes('omnia.stationLogos.v2'), 'logo cache key is omnia.stationLogos.v2');
 assert(html.includes('/json/stations/byurl?'), 'existing stations resolve favicon via byurl');
 assert(html.includes('object-fit:contain'), 'logo contained with soft padding');
@@ -211,6 +240,18 @@ assert(html.includes('id="sleepTimer"'), 'sleep timer select exists');
 assert(html.includes('id="radioGenreFilter"'), 'playlist genre select exists');
 assert(html.includes('id="radioRandomBtn"'), 'random station button exists');
 assert(html.includes('navigator.mediaSession.metadata'), 'mediaSession metadata');
+/* П.2: по умолчанию открыта «Плейлист»; выбор вкладки живёт в localStorage. */
+vm.runInContext(`(() => {
+  assert.equal($('radioPlaylistTab').attributes['aria-selected'], 'true',
+    'Playlist tab is active by default');
+  assert.equal($('radioPlaylistPanel').hidden, false, 'playlist panel visible');
+  assert.equal($('radioSearchPanel').hidden, true, 'search panel hidden');
+  radioSelectTab(false);
+  assert.equal(localStorage.getItem('omnia.radioTab'), 'search', 'tab choice persisted');
+  radioSelectTab(true);
+  assert.equal(localStorage.getItem('omnia.radioTab'), 'playlist');
+  assert.equal($('radioSearchPanel').hidden, true, 'back to Playlist');
+})()`, context);
 vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
@@ -626,9 +667,18 @@ vm.runInContext(`(async () => {
       'https://icon.example/live.png', 'byurl finds the https/slash variant');
     assert.equal(calls.length, 4);
     assert.equal($('pLogoImg').src, 'https://icon.example/live.png');
+    $('pLogoImg').naturalWidth = 100;   /* стаб Element: пиксели есть */
     $('pLogoImg').onload();
     assert.equal($('pLogoImg').hidden, false, 'cover is shown in the big square');
     assert.equal($('pArtFallback').hidden, true);
+    /* naturalWidth = 0 — «битая» картинка: fallback остаётся, адрес не
+     * считается успехом. */
+    $('pArtFallback').hidden = false;
+    $('pLogoImg').hidden = true;
+    $('pLogoImg').naturalWidth = 0;
+    $('pLogoImg').onload();
+    assert.equal($('pArtFallback').hidden, false, 'broken image keeps the fallback');
+    assert.equal($('pLogoImg').hidden, true, 'broken image stays hidden');
 
     /* byurl пуст (в плейлисте url_resolved) → точное имя, без учёта регистра. */
     const byName = [
@@ -666,6 +716,15 @@ vm.runInContext(`(async () => {
     assert.equal(calls.length, 5, 'four byurl variants, then one cleaned byname');
     assert.ok(calls.some(p => p.startsWith('/json/stations/byname/Soma FM Groove Salad?')),
       'cleaned name goes into the byname query');
+
+    /* П.4: запасной stations/search — первая запись с пригодным favicon. */
+    catalog = {'/json/stations/search?name=Groove Salad&': [
+      {name:'Groove Salad', favicon:''},
+      {name:'Groove Salad 24/7', favicon:'https://icon.example/gs24.png'}]};
+    assert.equal(await show('https://ice5.example/gs-mp3', 'Groove Salad'),
+      'https://icon.example/gs24.png', 'search fallback picks first usable favicon');
+    assert.ok(calls.some(p => p.startsWith('/json/stations/search?name=')),
+      'fallback queries stations/search');
 
     /* Похожее имя — не совпадение; заглушка «Интернет-радио» не ищется. */
     catalog = {'/json/stations/byname/': byName};
@@ -744,6 +803,127 @@ vm.runInContext(`(async () => {
   assert.equal(radioFavorites.filter(s => s.url === dupeUrl).length, 1,
     'no duplicate row in the playlist');
   toasts.length = 0;
+
+  /* ===== П.2: мягкий скролл плейлиста к играющей строке ===== */
+  radioFavorites = [{name:'Alpha', url:'https://a.example/', starred:false},
+                    {name:'Beta', url:'https://b.example/', starred:false}];
+  radioFavoritesLoaded = true;
+  radioFavoritesRender();
+  radioData = null;
+  radioPlaylistScrolled = false;
+  radioScrollToPlaying();
+  for (const row of $('radioFavorites').children)
+    assert.equal(row.scrollIntoViewCalls || 0, 0, 'no playing row — no scroll');
+  radioData = {state:'playing', station:'Beta', title:'', url:'https://b.example/',
+    requested_url:'https://b.example/'};
+  radioUpdateSelection();
+  radioScrollToPlaying();
+  let scrollRow = $('radioFavorites').children[1];
+  assert.equal(scrollRow.scrollIntoViewCalls, 1, 'first load scrolls exactly once');
+  assert.deepEqual(scrollRow.scrollIntoViewOpts, {block:'center', behavior:'smooth'},
+    'smooth centered scroll');
+  radioScrollToPlaying();          /* повторный кадр/вызов — без прокрутки */
+  assert.equal(scrollRow.scrollIntoViewCalls, 1, 'regular frames do not scroll');
+  radioFavoritesRender();          /* перерисовка списка сама не скроллит */
+  radioUpdateSelection();
+  assert.equal($('radioFavorites').children[1].scrollIntoViewCalls || 0, 0,
+    're-render does not scroll');
+  radioSelectTab(false);           /* пользователь ушёл в «Поиск» */
+  $('pTrack').onclick();           /* клик по «Сейчас играет» — показать строку */
+  scrollRow = $('radioFavorites').children[1];
+  assert.equal($('radioPlaylistTab').attributes['aria-selected'], 'true',
+    'pTrack click switches back to Playlist tab');
+  assert.equal(scrollRow.scrollIntoViewCalls, 1, 'pTrack click forces one scroll');
+
+  /* ===== П.3: ⏮/⏭ листают список запуска (слайс загружен выше) ===== */
+  {
+    /* Из «Поиска эфира» — по текущей выдаче, с заворотом. */
+    radioSearchResults = [
+      {name:'S1', url:'https://s1.example/', details:'MP3 128 kbps', format:'mp3'},
+      {name:'S2', url:'https://s2.example/', details:'MP3 128 kbps', format:'mp3'},
+      {name:'S3', url:'https://s3.example/', details:'MP3 128 kbps', format:'mp3'}];
+    $('radioSearch').value = '';
+    radioRenderSearchResults();
+    assert.equal(radioVisibleSearch.length, 3, 'search context captured');
+    await $('radioResults').children[0].click();
+    assert.equal(radioData.url, 'https://s1.example/', 'launched from search');
+    radioMove(1); await settle();
+    assert.equal(radioData.url, 'https://s2.example/', '⏭ walks search results');
+    radioMove(-1); await settle();
+    assert.equal(radioData.url, 'https://s1.example/', '⏮ walks back');
+    radioMove(1); radioMove(1); await settle();
+    assert.equal(radioData.url, 'https://s3.example/', 'wrap stays inside search');
+
+    /* Из «Плейлиста» — только видимые строки (категория ★ Избранные). */
+    $('radioGenreFilter').value = 'starred';
+    radioFavorites = [
+      {name:'A', url:'https://pa.example/', starred:true},
+      {name:'B', url:'https://pb.example/', starred:false},
+      {name:'C', url:'https://pc.example/', starred:true}];
+    radioFavoritesRender();
+    assert.equal(radioVisibleFavorites.length, 2, 'only starred rows are visible');
+    await $('radioFavorites').children[0].click();
+    assert.equal(radioData.url, 'https://pa.example/', 'launched from playlist');
+    radioMove(1); await settle();
+    assert.equal(radioData.url, 'https://pc.example/', '⏭ skips the hidden row');
+    radioMove(-1); await settle();
+    assert.equal(radioData.url, 'https://pa.example/', '⏮ wraps within visible');
+    $('radioGenreFilter').value = 'all';
+
+    /* Пустая выдача поиска — понятный тост, без падения. */
+    radioMoveCtx = 'search';
+    radioVisibleSearch = [];
+    toasts.length = 0;
+    radioMove(1);
+    assert.equal(toasts.length, 1, 'empty search list toasts once');
+    assert.equal(toasts[0].msg, 'Список поиска пуст');
+    radioMoveCtx = 'playlist';
+  }
+
+  /* ===== П.6: лимит станции автоскана от активного порога буфера ===== */
+  {
+    $('radioBufferSel').value = 'auto';
+    radioData = null;
+    assert.equal(lufsStationLimitMs(), 20000, 'non-FLAC auto keeps the 20 s floor');
+    $('radioBufferSel').value = '2500';
+    assert.equal(lufsStationLimitMs(), 20500, '2500 ms: 14 s cap + 6.5 s of windows');
+    $('radioBufferSel').value = '600';
+    assert.equal(lufsStationLimitMs(), 20000, 'fast preset stays within the floor');
+    $('radioBufferSel').value = 'auto';
+    radioData = {state:'playing', codec:'flac', url:'https://flac.example/'};
+    assert.equal(lufsStationLimitMs(), 26500,
+      'FLAC target 4000 ms: 20 s ramp + 6.5 s (3 windows × 1.5 s)');
+    radioData = null;
+    $('radioBufferSel').value = 'auto';
+  }
+
+  /* ===== П.5: кнопка «Сбросить все замеры (N)» ===== */
+  radioFavorites = [{name:'X', url:'https://x1.example/', starred:false, lufs:12},
+                    {name:'Y', url:'https://y1.example/', starred:false, lufs:127}];
+  radioFavoritesLoaded = true;
+  radioFavoritesRender();
+  assert.equal($('lufsResetAllBtn').classList.contains('hide'), false,
+    'button shown while calibrated stations exist');
+  assert.equal($('lufsResetAllBtn').textContent, 'Сбросить все замеры (1)',
+    'N counts entries with trim != 127');
+  /* Во время автоскана — защита, список не трогается. */
+  radioLufsScanState = {i:0};
+  toasts.length = 0;
+  await $('lufsResetAllBtn').click();
+  assert.ok(toasts.some(t => t.msg === 'Дождитесь окончания скана'),
+    'scan guard toasts');
+  assert.equal(radioFavorites[0].lufs, 12, 'guarded click keeps trims');
+  radioLufsScanState = null;
+  syncItems();   /* стаб сервера видит тот же список */
+  toasts.length = 0;
+  await $('lufsResetAllBtn').click();
+  assert.equal(radioFavorites[0].lufs, 127, 'calibrated entry reset to marker');
+  assert.equal(radioFavorites[1].lufs, 127, 'uncalibrated entry untouched');
+  assert.ok(toasts.some(t => t.msg === 'Сброшено замеров: 1'),
+    'reset toast reports the count');
+  radioFavoritesRender();
+  assert.equal($('lufsResetAllBtn').classList.contains('hide'), true,
+    'button hides when nothing to reset');
 
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / автоскан, логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 4 кнопки транспорта, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });
