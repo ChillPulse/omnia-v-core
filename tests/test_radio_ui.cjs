@@ -1122,3 +1122,107 @@ vm.runInContext(`(async () => {
 
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / единый сканер «Доступность + LUFS» (охват, правило завершения, мгновенный trim), логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 5 кнопок (4 транспорта + ✓/+), двухколоночная карточка >480px, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });
+
+/* ==========================================================================
+ * Часть4 + DLNA-UI: быстрые скроллбары, flex-подстрока, кнопка DLNA.
+ * Внешняя (outer) секция: синхронна, поэтому безопасна поверх async-тестов.
+ * ========================================================================== */
+{
+  /* --- Статика разметки/CSS --- */
+  assert(!/<button[^>]*data-net-mode="dlna"[^>]*(\bdisabled\b|class="[^"]*\bstub\b)/.test(html),
+    'DLNA net-mode button is enabled (no disabled/stub)');
+  assert(html.includes('.radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0'),
+    'subrow is flex with gap 6px');
+  assert(/\.radio-entry-url\{[^}]*flex:1 1 auto;min-width:0;overflow:hidden/.test(html),
+    'url text shrinks (flex:1 1 auto, min-width:0)');
+  assert(/\.radio-entry-url\{[^}]*text-overflow:ellipsis;white-space:nowrap/.test(html),
+    'url text ellipsizes on one line');
+  assert(/\.lufs-chip\{[^}]*flex:0 0 auto/.test(html), 'LUFS chip is non-evictable');
+  assert(/\.lufs-chip\{[^}]*white-space:nowrap/.test(html), 'LUFS chip nowrap');
+  assert(/\.dead-x\{[^}]*flex:0 0 auto/.test(html), 'dead-x is non-evictable');
+  assert(html.includes('metaText.className = "radio-entry-url"'),
+    'radioMakeEntry wraps detail in .radio-entry-url span');
+  assert(/\.fastscroll\{[^}]*width:26px/.test(html), '26px touch capture zone');
+  assert(/\.fastscroll\{[^}]*touch-action:none/.test(html), 'fastscroll touch-action none');
+  assert(/\.fastscroll-thumb\{[^}]*width:6px/.test(html), '6px visible thumb');
+  assert(html.includes('@media (max-width:640px){.fastscroll-page{display:block}'),
+    'page fastscroll only on narrow screens');
+  assert(/\.fastscroll-page\{[^}]*position:fixed/.test(html), 'page bar is fixed');
+  assert(/\.fastscroll-page\{[^}]*bottom:86px/.test(html),
+    'page track stops above the Up button');
+  assert(html.includes('enhanceFastScrolls();'), 'fastscroll init call exists');
+  assert(html.includes('function makeFastScroll('), 'makeFastScroll factory exists');
+  assert(html.includes('function syncNetModeFromState()'), 'netMode sync exists');
+  assert(html.includes('state.net_mode'), 'UI consumes state.net_mode');
+  assert(html.includes('applyNetMode(mode)'), 'DLNA soft-switch applied from state');
+
+  /* --- NetMode: серверный soft-switch + ручной выбор --- */
+  const nmStart = html.indexOf('const SRC = [');
+  const nmEnd = html.indexOf('function renderHeader()', nmStart);
+  assert(nmStart > 0 && nmEnd > nmStart, 'netMode slice found');
+  vm.runInContext(html.slice(nmStart, nmEnd), context);
+  assert.equal(vm.runInContext('netMode', context), 'radio', 'netMode starts radio');
+  vm.runInContext('state = {source:"esp32", net_mode:"dlna"};', context);
+  vm.runInContext('syncNetModeFromState();', context);
+  assert.equal(vm.runInContext('netMode', context), 'dlna',
+    'DLNA Play frame switches UI to NETWORK·DLNA');
+  assert.equal($('srcCurrent').textContent, 'NETWORK · DLNA',
+    'collapsed source line shows DLNA');
+  /* Тот же серверный режим следующим кадром не должен откатывать ручной выбор. */
+  vm.runInContext('applyNetMode("radio"); syncNetModeFromState();', context);
+  assert.equal(vm.runInContext('netMode', context), 'radio',
+    'manual choice survives repeated dlna frames');
+  /* Переход сервера dlna -> radio возвращает UI в радио. */
+  vm.runInContext('applyNetMode("dlna");', context);
+  vm.runInContext('state = {source:"esp32", net_mode:"radio"};', context);
+  vm.runInContext('syncNetModeFromState();', context);
+  assert.equal(vm.runInContext('netMode', context), 'radio',
+    'server transition back to radio restores radio mode');
+  assert.equal($('srcCurrent').textContent, 'NETWORK · Web-радио');
+  console.log('[OK] netMode: soft-switch NETWORK·DLNA по кадру состояния, ручной выбор не откатывается');
+
+  /* --- Fastscroll: wrap, геометрия бегунка, drag, smooth-toggle --- */
+  const origAdd = Element.prototype.addEventListener;
+  Element.prototype.addEventListener = function(type, fn) {
+    (this._handlers ||= {})[type] = fn;
+  };
+  const parent = new Element('div');
+  parent.insertBefore = (node, ref) => {
+    parent.children.push(node); node.parent = parent; node.ref = ref;
+  };
+  const scroller = new Element('div');
+  scroller.className = 'netlist radio-scroll';
+  scroller.scrollTop = 0; scroller.scrollHeight = 5000; scroller.clientHeight = 500;
+  scroller.parentNode = parent;
+  parent.children.push(scroller); scroller.parent = parent;
+  const origQSA = context.document.querySelectorAll;
+  context.document.querySelectorAll = sel =>
+    sel === '.radio-scroll' ? [scroller] : origQSA(sel);
+  const fsStart = html.indexOf('function makeFastScroll(');
+  const fsEnd = html.indexOf('/* Панель диагностики', fsStart);
+  assert(fsStart > 0 && fsEnd > fsStart, 'fastscroll slice found');
+  vm.runInContext(html.slice(fsStart, fsEnd), context);
+  vm.runInContext('enhanceFastScrolls();', context);
+  const fs = scroller._fastScroll;
+  assert(fs && fs.bar, 'fastscroll bar created for .radio-scroll');
+  assert.ok(fs.bar.className.includes('fastscroll'), 'bar has fastscroll class');
+  const thumb = fs.bar.children[0];
+  assert.equal(thumb.style.height, '50px', 'thumb 500^2/5000 = 50px');
+  assert.equal(thumb.style.top, '0px', 'thumb at top initially');
+  assert.equal(fs.bar.hidden, false, 'bar visible when content overflows');
+  fs.bar.getBoundingClientRect = () => ({top: 0, height: 500});
+  thumb.offsetHeight = 50;
+  fs.bar._handlers.pointerdown({clientY: 10, preventDefault(){}});
+  assert.equal(scroller.style.scrollBehavior, 'auto', 'smooth disabled during drag');
+  fs.bar._handlers.pointermove({clientY: 110});
+  assert.equal(scroller.scrollTop, 1000, 'drag +100px * ratio 10 -> scrollTop 1000');
+  assert.equal(thumb.style.top, '100px', 'thumb follows drag proportionally');
+  fs.bar._handlers.pointerup({});
+  assert.equal(scroller.style.scrollBehavior, '', 'smooth restored after drag');
+  /* Короткий список: дорожка скрыта. */
+  scroller.scrollHeight = 400; fs.update();
+  assert.equal(fs.bar.hidden, true, 'bar hidden when everything fits');
+  context.document.querySelectorAll = origQSA;
+  Element.prototype.addEventListener = origAdd;
+  console.log('[OK] fastscroll: обёртка, геометрия бегунка, drag одним пальцем, hide при коротком списке');
+}

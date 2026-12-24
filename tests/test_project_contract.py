@@ -3286,11 +3286,11 @@ class ProjectContract(unittest.TestCase):
                        handler.index('strcmp(request.action, "lufs")')]
         self.assertIn('omnia_radio_favorites_store_move(', move)
         self.assertNotIn('mark_dirty();', move)
-        # Состав: куски 512 Б, пауза 65 мс — стенд-пин I2S ≥130 мс.
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+512U')
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+65U')
-        self.assertIn('vTaskDelay(pdMS_TO_TICKS(RADIO_FAVORITES_CHUNK_PAUSE_MS))',
-                      store)
+        # Состав: крупный непрерывный буфер 32 КиБ без пауз (журнал —
+        # radio-delta.log; полный слот пишется только при компакции).
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+32768U')
+        self.assertNotIn('RADIO_FAVORITES_CHUNK_PAUSE_MS', store)
+        self.assertIn('крупным непрерывным буфером', store)
 
         # --- 3) HLS FLAC: один лог префикса; CONNECTING → BUFFERING есть и
         # на HLS-пути записи (раньше только в feed_audio_data). ---
@@ -3326,10 +3326,9 @@ class ProjectContract(unittest.TestCase):
         favorites = (ROOT / 'src/esp32/web/omnia_radio_favorites.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
 
-        # 1) I2S при полном сохранении: порция 512 Б, пауза 65 мс.
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+512U')
-        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_PAUSE_MS\s+65U')
-        self.assertIn('512 Б + 65 мс удерживают буфер', store)
+        # 1) Полное сохранение (компакция): крупный буфер 32 КиБ без пауз.
+        self.assertRegex(store, r'RADIO_FAVORITES_CHUNK_BYTES\s+32768U')
+        self.assertNotIn('RADIO_FAVORITES_CHUNK_PAUSE_MS', store)
 
         # 2) Стартовая вкладка «Плейлист», выбор в localStorage, скролл
         #    к играющей строке — один раз (первая загрузка/клик по треку).
@@ -3484,6 +3483,153 @@ class ProjectContract(unittest.TestCase):
 
         # Сгенерированный массив совпадает с HTML.
         self.assertIn('Source SHA-256:', gen)
+
+    def test_radio_delta_log_journal(self):
+        """Журнал radio-delta.log: одиночные правки дописывают одну запись
+        512 Б (заголовок с magic/base_generation/op/CRC32 + payload), а НЕ
+        переписывают основной слот; компакция — только импорт/clear/32 ops
+        и пишет слот крупным буфером 32 КиБ без пауз."""
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+        store_h = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        check_map = (ROOT / 'scripts/check_esp32_map.py').read_text()
+
+        # Формат записи и рабочий буфер строго в PSRAM.
+        self.assertIn('"/radio-delta.log"', store)
+        self.assertRegex(store, r'RADIO_DELTA_HEADER_SIZE\s+24U')
+        self.assertRegex(store, r'RADIO_DELTA_PAYLOAD_SIZE\s+488U')
+        self.assertRegex(store, r'RADIO_DELTA_OP_ADD\s+1U')
+        self.assertRegex(store, r'RADIO_DELTA_OP_UPDATE\s+2U')
+        self.assertRegex(store, r'RADIO_DELTA_OP_DELETE\s+3U')
+        self.assertRegex(store, r'RADIO_DELTA_COMPACT_OPS\s+32U')
+        self.assertIn('EXT_RAM_BSS_ATTR static uint8_t s_delta_record[', store)
+        self.assertIn('"s_delta_record"', check_map)
+        self.assertIn('s_delta_magic', store)
+
+        # Append именно в журнал ("ab"), replay — с проверкой CRC и
+        # base_generation; порядок загрузки: слот -> индекс -> журнал.
+        self.assertIn('fopen(RADIO_DELTA_LOG, "ab")', store)
+        self.assertIn('fopen(RADIO_DELTA_LOG, "rb")', store)
+        self.assertIn('delta_record_crc', store)
+        load_at = store.index('order_load_raw();')
+        self.assertLess(load_at, store.index('delta_replay();', load_at))
+
+        # Одиночные операции идут в журнал, а не в store_save_to.
+        add = store[store.index('esp_err_t omnia_radio_favorites_store_add('):]
+        add = add[:add.index('/* ---- Одиночные правки через журнал')]
+        self.assertIn('delta_append(RADIO_DELTA_OP_ADD', add)
+        self.assertNotIn('store_save_to(', add)
+        for fn, op in (('omnia_radio_favorites_store_rename',
+                        'RADIO_DELTA_OP_UPDATE'),
+                       ('omnia_radio_favorites_store_set_star',
+                        'RADIO_DELTA_OP_UPDATE'),
+                       ('omnia_radio_favorites_store_remove',
+                        'RADIO_DELTA_OP_DELETE')):
+            seg = store[store.index('esp_err_t ' + fn + '('):]
+            seg = seg[:1200]
+            self.assertIn(f'delta_append({op}', seg, fn)
+            self.assertIn(f'esp_err_t {fn}(', store_h)
+
+        # Компакция сбрасывает журнал после успешной записи слота.
+        save = store[store.index('static esp_err_t store_save_to('):]
+        save = save[:save.index('omnia_radio_favorites_store_save(')]
+        self.assertIn('remove(RADIO_DELTA_LOG)', save)
+        self.assertIn('s_journal_ops = 0U;', save)
+
+        # Веб: star/remove/rename — журнальные операции стора; полный
+        # mark_dirty помечает только clear/replace (компакция).
+        self.assertIn('omnia_radio_favorites_store_rename(', web)
+        self.assertIn('omnia_radio_favorites_store_set_star(', web)
+        self.assertIn('omnia_radio_favorites_store_remove(', web)
+
+    def test_dlna_renderer_and_mdns_service(self):
+        """DLNA MediaRenderer «OMNIA V-CORE»: SSDP + description/SCPD/SOAP
+        (AVTransport с SetNextAVTransportURI, RenderingControl), буферы в
+        PSRAM, включённая кнопка DLNA в UI, net_mode в /api/state и
+        PTR/SRV/TXT «OMNIA V-CORE» у _http._tcp в собственном mDNS."""
+        dlna = (ROOT / 'src/esp32/web/omnia_dlna.c').read_text()
+        dlna_h = (ROOT / 'src/esp32/web/omnia_dlna.h').read_text()
+        parse = (ROOT / 'src/esp32/omnia_dlna_parse.c').read_text()
+        parse_h = (ROOT / 'src/esp32/include/omnia_dlna_parse.h').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+        mdns_c = (ROOT / 'src/esp32/omnia_mdns.c').read_text()
+        mdns_parse_h = (ROOT / 'src/esp32/include/omnia_mdns_parse.h').read_text()
+        check_map = (ROOT / 'scripts/check_esp32_map.py').read_text()
+        cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+
+        # Источники в сборке компонента (явный список, не glob).
+        self.assertIn('esp32/web/omnia_dlna.c', cmake)
+        self.assertIn('esp32/omnia_dlna_parse.c', cmake)
+
+        # Видимое имя и типы сервисов — один источник правды в заголовке.
+        self.assertIn('#define OMNIA_DLNA_FRIENDLY_NAME        "OMNIA V-CORE"', parse_h)
+        self.assertIn('"urn:schemas-upnp-org:device:MediaRenderer:1"', parse_h)
+        self.assertIn('"urn:schemas-upnp-org:service:AVTransport:1"', parse_h)
+        self.assertIn('"urn:schemas-upnp-org:service:RenderingControl:1"', parse_h)
+        self.assertIn('OMNIA_DLNA_FRIENDLY_NAME', dlna)
+        self.assertIn('<friendlyName>%s</friendlyName>', dlna)
+
+        # SSDP: группа, порт, M-SEARCH, NOTIFY alive.
+        self.assertIn('#define OMNIA_DLNA_SSDP_GROUP           "239.255.255.250"', parse_h)
+        self.assertIn('omnia_dlna_ssdp_is_msearch', parse)
+        self.assertIn('ssdp:alive', dlna)
+        self.assertIn('M-SEARCH', parse)
+
+        # Маршруты и действия сервисов.
+        for uri in ('OMNIA_DLNA_DESCRIPTION_PATH', '"/dlna/AVTransport"',
+                    '"/dlna/RenderingControl"', '"/dlna/ConnectionManager"',
+                    '"/dlna/AVTransport.xml"', '"/dlna/RenderingControl.xml"'):
+            self.assertIn(uri, dlna)
+        for action in ('SetAVTransportURI', 'SetNextAVTransportURI', 'Play',
+                       'Pause', 'Stop', 'GetTransportInfo',
+                       'GetPositionInfo', 'GetMediaInfo'):
+            self.assertIn(f'"{action}"', dlna)
+        for action in ('GetVolume', 'SetVolume', 'GetMute', 'SetMute'):
+            self.assertIn(f'"{action}"', dlna)
+        # Воспроизведение — через существующий конвейер радио.
+        self.assertIn('omnia_radio_play(s_dlna_current_uri', dlna)
+        self.assertIn('omnia_radio_set_paused(true)', dlna)
+        self.assertIn('omnia_radio_stop()', dlna)
+        self.assertIn('dlna_promote_next', dlna)
+
+        # Все рабочие буферы > 256 Б — PSRAM и под контролем карты памяти.
+        import re as _re
+        for symbol in ('s_dlna_body', 's_dlna_xml', 's_dlna_resp',
+                       's_dlna_current_uri', 's_dlna_current_meta',
+                       's_dlna_next_uri', 's_dlna_next_meta',
+                       's_dlna_title', 's_dlna_artist',
+                       's_dlna_radio_status', 's_ssdp_rx', 's_ssdp_tx'):
+            self.assertRegex(dlna, r'EXT_RAM_BSS_ATTR[^;]*\b' + symbol + r'\b',
+                             symbol)
+            self.assertIn(f'"{symbol}"', check_map)
+        self.assertIn('omnia_dlna_start(s_server)', web)
+        self.assertIn('esp_err_t omnia_dlna_start(httpd_handle_t server);', dlna_h)
+        self.assertIn('net_mode', web)
+        self.assertIn('omnia_dlna_is_current(', web)
+
+        # UI: кнопка DLNA активна, быстрый скроллбар и flex-подстрока.
+        self.assertIn('data-net-mode="dlna"', ui)
+        dlna_btn = ui[ui.index('data-net-mode="dlna"'):]
+        dlna_btn = dlna_btn[:dlna_btn.index('>')]
+        self.assertNotIn('disabled', dlna_btn)
+        self.assertNotIn('stub', dlna_btn)
+        self.assertIn('syncNetModeFromState();', ui)
+        self.assertIn('.radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0;', ui)
+        self.assertIn('.radio-entry-url{flex:1 1 auto;min-width:0;overflow:hidden;', ui)
+        self.assertIn('text-overflow:ellipsis;white-space:nowrap}', ui)
+        self.assertIn('.fastscroll{position:absolute;top:0;right:0;width:26px;', ui)
+        self.assertIn('touch-action:none', ui)
+        self.assertIn('.fastscroll-thumb{position:absolute;right:2px;width:6px;', ui)
+        self.assertIn('@media (max-width:640px){.fastscroll-page{display:block}', ui)
+        self.assertIn('enhanceFastScrolls();', ui)
+
+        # mDNS: видимый экземпляр _http._tcp (технический хост прежний).
+        self.assertIn('#define OMNIA_MDNS_HTTP_SERVICE   "_http._tcp.local"', mdns_parse_h)
+        self.assertIn('#define OMNIA_MDNS_INSTANCE_LABEL "OMNIA V-CORE"', mdns_parse_h)
+        self.assertIn('omnia_mdns_build_service_response', mdns_c)
+        self.assertIn('OMNIA_MDNS_HTTP_SERVICE', mdns_c)
+
 
 if __name__ == '__main__':
     unittest.main()

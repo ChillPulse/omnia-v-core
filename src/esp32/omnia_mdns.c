@@ -78,7 +78,7 @@ static void mdns_task(void *arg)
         return;
     }
 
-    ESP_LOGI(TAG, "mDNS слушает 5353: http://%s.local/", s_host);
+    ESP_LOGI(TAG, "mDNS слушает 5353: http://%s/", s_host);
 
     static EXT_RAM_BSS_ATTR uint8_t rx[512];
     static EXT_RAM_BSS_ATTR uint8_t tx[OMNIA_MDNS_RESP_MAX + 256];
@@ -97,12 +97,17 @@ static void mdns_task(void *arg)
             continue;
         }
 
-        /* Отвечаем только на A/ANY по своему имени. PTR/SRV/TXT для сканеров
-         * сети — следующий шаг: там нужны имена сервиса и экземпляра, а
-         * собирать их строками ради «красоты в списке» мы не хотим (риск
-         * усечения на xtensa-GCC при -Werror). omnia.local резолвится — это
-         * главное. */
-        if (!omnia_mdns_name_is(q.name, s_host) || (q.qtype != 1U && q.qtype != 255U)) {
+        /* Два семейства ответов:
+         *  - A/ANY по техническому имени omnia.local (http://omnia.local);
+         *  - PTR/SRV/TXT «OMNIA V-CORE._http._tcp.local» (порт 80) — так
+         *    сканеры сети (Bonsoir/avahi) показывают устройство видимым
+         *    именем OMNIA V-CORE, а не omnia. Технический хост не меняется. */
+        const bool is_host_a = omnia_mdns_name_is(q.name, s_host) &&
+                               (q.qtype == 1U || q.qtype == 255U);
+        const bool is_service = omnia_mdns_name_is(q.name, OMNIA_MDNS_HTTP_SERVICE) &&
+                                (q.qtype == 12U || q.qtype == 16U ||
+                                 q.qtype == 33U || q.qtype == 255U);
+        if (!is_host_a && !is_service) {
             continue;
         }
 
@@ -121,8 +126,12 @@ static void mdns_task(void *arg)
         }
         uint8_t ip[4];
         memcpy(ip, &info.ip.addr, 4U);   /* addr уже в сетевом порядке */
-        const size_t out_len = omnia_mdns_build_response(tx, sizeof(tx), rx, noff, toff - noff,
-                                                         (const uint8_t (*)[4])ip, 1, MDNS_TTL_S);
+        const size_t out_len = is_service
+            ? omnia_mdns_build_service_response(tx, sizeof(tx), rx, noff,
+                                                toff - noff, s_host, 80U,
+                                                MDNS_TTL_S)
+            : omnia_mdns_build_response(tx, sizeof(tx), rx, noff, toff - noff,
+                                        (const uint8_t (*)[4])ip, 1, MDNS_TTL_S);
         if (out_len == 0U) {
             continue;
         }
@@ -150,6 +159,16 @@ esp_err_t omnia_mdns_start(const char *host)
     }
     strncpy(s_host, host, sizeof(s_host) - 1U);
     s_host[sizeof(s_host) - 1U] = '\0';
+    /* s_host хранит ПОЛНОЕ имя («omnia.local»): по нему сравниваются
+     * вопросы A-запросов, и оно же — SRV-target «OMNIA V-CORE._http._tcp». */
+    {
+        const size_t host_len = strlen(s_host);
+        const bool has_local = host_len >= 6U &&
+            strcmp(s_host + host_len - 6U, ".local") == 0;
+        if (!has_local && host_len + 6U < sizeof(s_host)) {
+            memcpy(s_host + host_len, ".local", 7U);   /* включая NUL */
+        }
+    }
     s_run = true;
 
     static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) StackType_t s_mdns_stack[MDNS_TASK_STACK];

@@ -127,7 +127,7 @@ static void move_both(const char *url, const char *before)
 static void order_fixture(size_t stations)
 {
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
-    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
     (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
     reboot();
     memset(&model, 0, sizeof(model));
@@ -177,12 +177,15 @@ static void test_order_move_skips_main_slot(void)
 
     test_delay_calls = 0U;
     order_fixture(ORDER_TEST_STATIONS);
-    /* Состав: основной слот ушёл кусками по 512 Б с паузой 65 мс —
-     * стенд (I2S ≥130 мс при полном сохранении) требует именно их. */
+    /* Состав: основной слот при компакции пишется крупным непрерывным
+     * буфером 32 КиБ без пауз — только yield (0 тиков) между порциями. */
     const size_t main_bytes = slurp(RADIO_FAVORITES_SLOT0, blob[0]);
-    assert(main_bytes > 10U * RADIO_FAVORITES_CHUNK_BYTES);
-    assert(test_delay_calls == main_bytes / RADIO_FAVORITES_CHUNK_BYTES);
-    assert(test_delay_last == 65U && RADIO_FAVORITES_CHUNK_BYTES == 512U);
+    assert(main_bytes > 10U * 1024U);
+    assert(RADIO_FAVORITES_CHUNK_BYTES == 32768U);
+    assert(test_delay_calls ==
+           (main_bytes + RADIO_FAVORITES_CHUNK_BYTES - 1U) /
+               RADIO_FAVORITES_CHUNK_BYTES);
+    assert(test_delay_last == 0U);
     /* …и сразу синхронизирован индекс: исходный порядок 0..count-1. */
     assert(slurp(newest_order_path(), blob[1]) == RADIO_ORDER_FILE_SIZE);
     assert(memcmp(blob[1], "OMNIAOR1", 8U) == 0);
@@ -406,7 +409,224 @@ static void test_order_with_content_changes(void)
     s_flush_task = NULL;
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
+}
+
+/* ---- Журнал radio-delta.log: одиночные правки без rewrite слота ---- */
+
+static size_t delta_file_size(void)
+{
+    struct stat st;
+    return stat(RADIO_DELTA_LOG, &st) == 0 ? (size_t)st.st_size : 0U;
+}
+
+static const char *active_main_path(void)
+{
+    return s_active_slot == 0U ? RADIO_FAVORITES_SLOT0 : RADIO_FAVORITES_SLOT1;
+}
+
+static void craft_delta_record(uint32_t base_generation, uint8_t op,
+                               const char *name, const char *url, bool starred)
+{
+    uint8_t *rec = s_delta_record;
+    memset(rec, 0, RADIO_DELTA_RECORD_SIZE);
+    memcpy(rec, "OMNIADL1", 8U);
+    put_le32(rec + 8, base_generation);
+    rec[12] = op;
+    rec[13] = starred ? RADIO_DELTA_FLAG_STARRED : 0U;
+    put_le16(rec + 16, (uint16_t)RADIO_DELTA_PAYLOAD_SIZE);
+    uint8_t *pay = rec + RADIO_DELTA_HEADER_SIZE;
+    const size_t n = strlen(name), u = strlen(url);
+    put_le16(pay, (uint16_t)n);
+    put_le16(pay + 2, (uint16_t)u);
+    pay[4] = starred ? 1U : 0U;
+    memcpy(pay + 8, name, n);
+    memcpy(pay + 8 + OMNIA_RADIO_FAV_NAME_CAP, url, u);
+    put_le32(rec + 20, delta_record_crc(rec));
+    FILE *file = fopen(RADIO_DELTA_LOG, "ab");
+    assert(file && fwrite(rec, 1U, RADIO_DELTA_RECORD_SIZE, file) ==
+               RADIO_DELTA_RECORD_SIZE && fclose(file) == 0);
+}
+
+static int journal_index_of(const char *url)
+{
+    for (size_t i = 0U; i < s_favorites.count; ++i) {
+        if (strcmp(s_favorites.items[i].url, url) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static void test_delta_journal(void)
+{
+    /* Свежая Flash: ни слота, ни журнала; задача/таймер как после init
+     * (s_flush_task=NULL — расписание уходит в синхронный flush). */
+    (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
+    (void)remove(RADIO_DELTA_LOG);
+    reboot();
+    s_flush_task = NULL;
+
+    static omnia_radio_favorites_t base;
+    memset(&base, 0, sizeof(base));
+    assert(omnia_radio_favorites_upsert(&base, "Alpha", "https://alpha.example/stream"));
+    assert(omnia_radio_favorites_upsert(&base, "Bravo", "https://bravo.example/stream"));
+    assert(omnia_radio_favorites_upsert(&base, "Charlie", "https://charlie.example/stream"));
+    assert(omnia_radio_favorites_set_star(&base, "https://bravo.example/stream", true));
+    assert(omnia_radio_favorites_store_save(&base) == ESP_OK);
+    assert(s_generation == 1U && s_journal_ops == 0U && delta_file_size() == 0U);
+    const size_t main_bytes = slurp(active_main_path(), blob[0]);
+    assert(main_bytes > RADIO_DELTA_HEADER_SIZE);
+
+    /* ADD: одна запись 512 Б, основной слот байт-в-байт прежний. */
+    bool dup = true;
+    assert(omnia_radio_favorites_store_add(
+               "Delta", "https://delta.example/stream", &dup) == ESP_OK && !dup);
+    assert(s_journal_ops == 1U && s_active_slot == 0U && s_generation == 1U);
+    assert(delta_file_size() == RADIO_DELTA_RECORD_SIZE);
+    assert(slurp(active_main_path(), blob[1]) == main_bytes &&
+           memcmp(blob[0], blob[1], main_bytes) == 0);
+    assert(slurp(RADIO_DELTA_LOG, blob[1]) == RADIO_DELTA_RECORD_SIZE);
+    assert(memcmp(blob[1], "OMNIADL1", 8U) == 0);
+    assert(get_le32(&blob[1][8]) == 1U);                    /* base_generation */
+    assert(blob[1][12] == RADIO_DELTA_OP_ADD);
+    assert(get_le16(&blob[1][16]) == RADIO_DELTA_PAYLOAD_SIZE);
+    assert(delta_record_crc(blob[1]) == get_le32(&blob[1][20]));
+    assert(get_le16(&blob[1][24]) == 5U);                   /* name_len "Delta" */
+    reboot();
+    assert(s_favorites.count == 4U && s_journal_ops == 1U);
+    assert(strcmp(s_favorites.items[3].name, "Delta") == 0);
+
+    /* UPDATE (rename) и UPDATE (star): по записи, слот цел, переживают reboot. */
+    assert(omnia_radio_favorites_store_rename(
+               "https://delta.example/stream", "Delta FM") == ESP_OK);
+    assert(s_journal_ops == 2U && delta_file_size() == 2U * RADIO_DELTA_RECORD_SIZE);
+    assert(slurp(active_main_path(), blob[1]) == main_bytes &&
+           memcmp(blob[0], blob[1], main_bytes) == 0);
+    reboot();
+    assert(strcmp(s_favorites.items[3].name, "Delta FM") == 0);
+
+    assert(omnia_radio_favorites_store_set_star(
+               "https://alpha.example/stream", true) == ESP_OK);
+    reboot();
+    assert(s_favorites.items[0].starred && s_journal_ops == 3U);
+    assert(omnia_radio_favorites_store_set_star(
+               "https://missing.example/x", true) == ESP_ERR_NOT_FOUND);
+    assert(s_journal_ops == 3U);
+
+    /* DELETE: запись в журнал, остаток списка и порядок целы после reboot. */
+    assert(omnia_radio_favorites_store_remove(
+               "https://bravo.example/stream") == ESP_OK);
+    assert(s_journal_ops == 4U);
+    assert(slurp(active_main_path(), blob[1]) == main_bytes &&
+           memcmp(blob[0], blob[1], main_bytes) == 0);
+    reboot();
+    assert(s_favorites.count == 3U);
+    assert(journal_index_of("https://bravo.example/stream") < 0);
+    assert(strcmp(s_favorites.items[0].name, "Alpha") == 0 &&
+           strcmp(s_favorites.items[1].name, "Charlie") == 0 &&
+           strcmp(s_favorites.items[2].name, "Delta FM") == 0);
+
+    /* Битый CRC последней записи: накат останавливается, хвост отброшен,
+     * применённые до него правки (add/rename/star) на месте. */
+    FILE *file = fopen(RADIO_DELTA_LOG, "r+b");
+    assert(file && fseek(file, 3L * RADIO_DELTA_RECORD_SIZE +
+                               RADIO_DELTA_HEADER_SIZE + 10L, SEEK_SET) == 0);
+    assert(fputc(0x5A, file) != EOF && fclose(file) == 0);
+    reboot();
+    assert(s_favorites.count == 4U);   /* delete Bravo не применился */
+    assert(journal_index_of("https://bravo.example/stream") >= 0);
+    assert(s_journal_ops == 3U);
+    /* Компакция текущим RAM-состоянием чинит журнал (сброс + новый слот). */
+    assert(omnia_radio_favorites_store_save(
+               omnia_radio_favorites_store_get()) == ESP_OK);
+    assert(s_journal_ops == 0U && delta_file_size() == 0U);
+
+    /* Оборванный хвост (частичная запись): применённые записи целы. */
+    dup = true;
+    assert(omnia_radio_favorites_store_add(
+               "Epsilon", "https://epsilon.example/stream", &dup) == ESP_OK && !dup);
+    file = fopen(RADIO_DELTA_LOG, "ab");
+    assert(file && fwrite(blob[0], 1U, 100U, file) == 100U && fclose(file) == 0);
+    reboot();
+    assert(journal_index_of("https://epsilon.example/stream") >= 0);
+    assert(s_journal_ops == 1U);
+    assert(omnia_radio_favorites_store_save(
+               omnia_radio_favorites_store_get()) == ESP_OK);
+
+    /* Чужая base_generation: запись пропущена, следующая валидная — нет. */
+    craft_delta_record(s_generation + 999U, RADIO_DELTA_OP_ADD, "Foreign",
+                       "https://foreign.example/stream", false);
+    craft_delta_record(s_generation, RADIO_DELTA_OP_ADD, "After Foreign",
+                       "https://after.example/stream", false);
+    reboot();
+    assert(journal_index_of("https://foreign.example/stream") < 0);
+    assert(journal_index_of("https://after.example/stream") >= 0);
+    assert(s_journal_ops == 1U);
+    assert(omnia_radio_favorites_store_save(
+               omnia_radio_favorites_store_get()) == ESP_OK);
+    assert(delta_file_size() == 0U);
+
+    /* Порядок + журнал: move уходит индексом, add — журналом; после reboot
+     * и то и другое на месте (порядок применяется к основному слоту,
+     * журнал накатывается в пространстве показа). */
+    const int after_at = journal_index_of("https://after.example/stream");
+    assert(after_at > 0);
+    assert(omnia_radio_favorites_store_move(
+               "https://after.example/stream",
+               s_favorites.items[0].url) == ESP_OK);
+    favorites_flush_now();   /* только radio-order-N.bin */
+    dup = true;
+    assert(omnia_radio_favorites_store_add(
+               "Zulu", "https://zulu.example/stream", &dup) == ESP_OK && !dup);
+    reboot();
+    assert(strcmp(s_favorites.items[0].url, "https://after.example/stream") == 0);
+    assert(strcmp(s_favorites.items[s_favorites.count - 1U].url,
+                  "https://zulu.example/stream") == 0);
+    /* Move при открытом журнале — UPDATE-запись с позицией; слот цел. */
+    const size_t compacted_bytes = slurp(active_main_path(), blob[0]);
+    assert(omnia_radio_favorites_store_move(
+               "https://zulu.example/stream",
+               "https://after.example/stream") == ESP_OK);
+    assert(s_journal_ops == 2U);
+    favorites_flush_now();
+    assert(slurp(active_main_path(), blob[1]) == compacted_bytes &&
+           memcmp(blob[0], blob[1], compacted_bytes) == 0);
+    reboot();
+    assert(strcmp(s_favorites.items[0].url, "https://zulu.example/stream") == 0);
+    assert(strcmp(s_favorites.items[1].url, "https://after.example/stream") == 0);
+
+    /* Компакция ровно на 32-й записи: журнал сброшен, поколение выросло,
+     * все станции на месте после reboot. Сейчас в журнале 2 записи. */
+    const uint32_t generation_before = s_generation;
+    const size_t count_before = s_favorites.count;
+    for (size_t i = 0U; i < 30U; ++i) {
+        char name[32], url[64];
+        (void)snprintf(name, sizeof(name), "Filler %zu", i);
+        (void)snprintf(url, sizeof(url), "https://filler%zu.example/s", i);
+        dup = true;
+        assert(omnia_radio_favorites_store_add(name, url, &dup) == ESP_OK && !dup);
+    }
+    assert(s_journal_ops == 0U && delta_file_size() == 0U);
+    assert(s_generation == generation_before + 1U);
+    reboot();
+    assert(s_favorites.count == count_before + 30U);
+    assert(strcmp(s_favorites.items[0].url, "https://zulu.example/stream") == 0);
+
+    /* Полная очистка (путь веба: memset + mark_dirty) — компакция. */
+    omnia_radio_favorites_store_lock();
+    memset(&s_favorites, 0, sizeof(s_favorites));
+    omnia_radio_favorites_store_unlock();
+    omnia_radio_favorites_store_mark_dirty();
+    favorites_flush_now();
+    assert(s_favorites.count == 0U && s_journal_ops == 0U);
+    assert(omnia_radio_favorites_store_get()->count == 0U);
+    reboot();
+    assert(omnia_radio_favorites_store_get()->count == 0U);
+    (void)remove(RADIO_DELTA_LOG);
+    puts("[OK] radio-delta.log: add/update/delete одной записью 512 Б без "
+         "rewrite слота, битый CRC/хвост отброшены, чужой base_generation "
+         "пропущен, порядок+журнал, компакция на 32 записях и на очистке");
 }
 
 int main(void)
@@ -441,7 +661,7 @@ int main(void)
     assert(file && fputc('O', file) != EOF && fclose(file) == 0);
     assert(!load_slot(RADIO_FAVORITES_SLOT1, &loaded, &generation));
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
-    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
     puts("[OK] v1 migration, v2 star persistence/checksum, dual-slot corruption fallback");
 
     /* ---- LUFS sidecar: компактный trim-файл (список остаётся v2) ---- */
@@ -521,7 +741,7 @@ int main(void)
 
     /* Слоты чередуются (активный переключается при каждой записи). */
     assert(s_lufs_active_slot == 0U || s_lufs_active_slot == 1U);
-    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
     puts("[OK] LUFS sidecar: 9 B/запись, перезагрузка по hash, overlay после save");
 
@@ -549,7 +769,7 @@ int main(void)
     test_order_fallbacks();
     test_order_with_content_changes();
     puts("[OK] radio-order: move пишет только индекс 2072 Б, fallback на битый "
-         "CRC/count/поколение, состав — куски 512 Б + 65 мс");
+         "CRC/count/поколение, состав — крупный буфер 32 КиБ без пауз");
 
     /* ---- Единая дедупликация URL при добавлении (store_add, п.5) ---- */
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
@@ -599,7 +819,7 @@ int main(void)
 
     /* ---- П.5: массовый сброс LUFS-замеров (маркер 127, sidecar в фоне) ---- */
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
-    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
     reboot();
     size_t reset = 99;
     /* Пусто — сбрасывать нечего. */
@@ -636,7 +856,9 @@ int main(void)
     assert(s_favorites.items[0].lufs_trim_half_db == INT8_MAX);
     assert(s_favorites.items[1].lufs_trim_half_db == INT8_MAX);
     (void)remove(RADIO_FAVORITES_SLOT0); (void)remove(RADIO_FAVORITES_SLOT1);
-    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1);
+    (void)remove(RADIO_LUFS_SLOT0); (void)remove(RADIO_LUFS_SLOT1); (void)remove(RADIO_DELTA_LOG);
     puts("[OK] lufs_reset_all: маркер 127 всем, счётчик, main не тронут, "
          "сторонний sidecar переживает сброс");
+
+    test_delta_journal();
 }

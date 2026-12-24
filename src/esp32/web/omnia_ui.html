@@ -50,8 +50,7 @@
   .lufs-chip{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
     font-size:10px;color:var(--dim);border:1px solid var(--line);
     border-radius:6px;padding:1px 5px;white-space:nowrap;flex:0 0 auto;
-    letter-spacing:.02em;font-variant-numeric:tabular-nums;
-    margin-left:6px;vertical-align:1px}   /* §ревизия: chip живёт в small */
+    letter-spacing:.02em;font-variant-numeric:tabular-nums}  /* §ревизия: chip живёт в small; отступ — gap строки */
   /* Метка недоступной станции после скана доступности: аккуратный ×,
    * trim не перезаписывается — станцию можно перепроверить позже. */
   .dead-x{color:var(--err);font-size:13px;font-weight:600;line-height:1;
@@ -195,15 +194,37 @@
   .radio-scroll{height:clamp(320px,55vh,540px);overflow-y:auto;overflow-x:hidden;
     overscroll-behavior-y:contain;scroll-behavior:smooth;-webkit-overflow-scrolling:touch;touch-action:pan-y}
   .radio-scroll:empty{display:block}
+  /* Быстрый скролл одним пальцем по правому краю (§Часть4): дорожка во всю
+   * высоту контейнера; видимый бегунок всего 6px, но зона захвата 26px и
+   * touch-action:none — палец не уходит в нативный скролл строк. */
+  .radio-scroll-wrap{position:relative}
+  .fastscroll{position:absolute;top:0;right:0;width:26px;height:100%;z-index:6;
+    touch-action:none;cursor:pointer;-webkit-tap-highlight-color:transparent}
+  .fastscroll[hidden]{display:none}
+  .fastscroll::before{content:"";position:absolute;top:8px;bottom:8px;right:4px;
+    width:2px;border-radius:1px;background:rgba(255,255,255,.18)}
+  .fastscroll-thumb{position:absolute;right:2px;width:6px;border-radius:3px;
+    background:var(--acc);opacity:.9}
+  /* Страничный бегунок: только узкий экран; дорожка тянется от верха экрана
+   * до кнопки «Вверх» (bottom:86px — выше #toTop), чтобы не перекрываться. */
+  .fastscroll-page{position:fixed;top:8px;right:0;bottom:86px;height:auto;z-index:9;display:none}
+  @media (max-width:640px){.fastscroll-page{display:block}
+    .fastscroll-page[hidden]{display:none}}
   .radio-entry{cursor:pointer;min-width:0;gap:4px;padding:6px}
   .radio-entry.is-selected{border-color:var(--warn);background:var(--card2)}
   .radio-entry.is-playing{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,var(--card2))}
   .radio-entry button{flex:0 0 36px;width:36px;min-width:36px;height:40px;padding:4px;font-size:18px}
   .radio-entry button.radio-entry-info{display:flex;flex:1 1 0;min-width:0;width:0;height:auto;
     flex-direction:column;gap:2px;text-align:left;border:0;background:transparent;color:inherit;font-size:14px;padding:6px}
-  .radio-entry-info b,.radio-entry-info small{display:block;max-width:100%;overflow:hidden;
+  .radio-entry-info b{display:block;max-width:100%;overflow:hidden;
     text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
-  .radio-entry-info small{font-size:11px;color:var(--dim)}
+  /* Подстрока: сам текст URL — flex-элемент со сжатием и многоточием,
+   * LUFS-бейдж (.lufs-chip) и метка недоступности (.dead-x) имеют
+   * flex:0 0 auto и видны при любой длине URL. */
+  .radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0;
+    font-size:11px;color:var(--dim);line-height:1.4}
+  .radio-entry-url{flex:1 1 auto;min-width:0;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
   .radio-entry button[aria-pressed="true"]{color:var(--acc)}
   /* Нумерация строк: моноширинный префикс «1.» перед названием станции. */
   .pl-num{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
@@ -687,7 +708,7 @@
         <div class="note" id="srcNote">Web-радио и DLNA</div>
         <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
           <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
-          <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
+          <button type="button" data-net-mode="dlna" aria-pressed="false" title="DLNA-рендерер OMNIA V-CORE: виден BubbleUPnP / Hi-Fi Cast / Symfonium">DLNA</button>
         </div>
       </div>
     </div>
@@ -1461,6 +1482,29 @@ const SRC_DESC = {
   bt:    "Приёмник BT LDAC / aptX HD"
 };
 let netMode = "radio";
+/* Единый путь ручного выбора и серверного soft-switch: подсветка кнопки
+ * и строка свёрнутой панели «NETWORK · …». */
+function applyNetMode(mode){
+  netMode = mode === "dlna" ? "dlna" : "radio";
+  document.querySelectorAll("#netModeBtns button").forEach(x => {
+    const active = x.dataset.netMode === netMode;
+    x.classList.toggle("sel", active);
+    x.setAttribute("aria-pressed", String(active));
+  });
+  updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
+}
+/* Серверный net_mode (/api/state: "dlna" — DLNA-трек в эфире) применяем
+ * только на переходе radio<->dlna: иначе кадр 1 Гц забивал бы ручной
+ * выбор кнопки. DLNA Play переключает источник сам (soft-switch). */
+let serverNetMode = null;
+function syncNetModeFromState(){
+  const mode = state ? state.net_mode : null;
+  if (mode !== "dlna" && mode !== "radio") return;
+  const was = serverNetMode;
+  serverNetMode = mode;
+  if (was === mode) return;   /* сервер не менялся: ручной выбор не трогаем */
+  applyNetMode(mode);         /* переход: DLNA Play -> dlna, веб-радио -> radio */
+}
 
 function updateSourceNote(srcId){
   const active = SRC_DESC[srcId] ? srcId : "esp32";
@@ -1508,15 +1552,7 @@ function renderSrc(){
   });
   document.querySelectorAll("#netModeBtns button").forEach(b => {
     if (b.disabled) return;
-    b.onclick = () => {
-      netMode = b.dataset.netMode || "radio";
-      document.querySelectorAll("#netModeBtns button").forEach(x => {
-        const active = x.dataset.netMode === netMode;
-        x.classList.toggle("sel", active);
-        x.setAttribute("aria-pressed", String(active));
-      });
-      updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
-    };
+    b.onclick = () => applyNetMode(b.dataset.netMode || "radio");
   });
   updateSourceNote(state ? state.source : "esp32");
 }
@@ -1563,6 +1599,7 @@ function fmtTemp(c10){
 
 function render(){
   if (!state) return;
+  syncNetModeFromState();   /* DLNA Play мог переключить NETWORK·DLNA */
   const on = state.online;
   renderHeader();
 
@@ -2323,7 +2360,12 @@ function radioMakeEntry(name, detail, url, ctx){
   title.textContent = name || "Интернет-радио";
   title._mqPlain = title.textContent;   /* §ревизия: база для syncMarquee */
   const meta = document.createElement("small");
-  meta.textContent = detail || "";
+  /* Текст URL — отдельный flex-элемент (.radio-entry-url): сжимается с
+   * многоточием, а LUFS-бейдж и × недоступности не вытесняются. */
+  const metaText = document.createElement("span");
+  metaText.className = "radio-entry-url";
+  metaText.textContent = detail || "";
+  meta.appendChild(metaText);
   info.append(title, meta);
   row.appendChild(info);
   return row;
@@ -4723,6 +4765,111 @@ for (const helpPair of [["lufsHelpBtn", "lufsHelp"],
   }
 }
 
+/* ---------- Быстрые полосы прокрутки: палец по правому краю ---------- */
+/* Дорожка во всю высоту контейнера, акцентный бегунок 6px внутри невидимой
+ * 26px зоны захвата (touch-action:none в CSS). Один палец тянет ВЕСЬ список
+ * (500–1000 станций) — нативный скролл у края недоступен из-за drag-строк.
+ * hooks.begin/end: на время драга отключаем scroll-behavior:smooth у
+ * контейнера плейлиста, иначе бегунок отставал бы от пальца. */
+function makeFastScroll(getMetrics, setScroll, hooks){
+  const bar = document.createElement("div");
+  bar.className = "fastscroll";
+  bar.hidden = true;
+  const thumb = document.createElement("i");
+  thumb.className = "fastscroll-thumb";
+  bar.appendChild(thumb);
+  let drag = null;
+  function update(){
+    const m = getMetrics();
+    if (!m || m.scrollHeight <= m.clientHeight + 1){ bar.hidden = true; return; }
+    bar.hidden = false;
+    const th = Math.max(24,
+      Math.floor(m.clientHeight * m.clientHeight / m.scrollHeight));
+    const range = m.scrollHeight - m.clientHeight;
+    const top = range > 0
+      ? Math.round((m.clientHeight - th) * m.scrollTop / range) : 0;
+    thumb.style.height = th + "px";
+    thumb.style.top = top + "px";
+  }
+  bar.addEventListener("pointerdown", e => {
+    const m = getMetrics();
+    if (!m) return;
+    const rect = bar.getBoundingClientRect
+      ? bar.getBoundingClientRect() : {top:0, height:m.clientHeight};
+    const y = e.clientY - rect.top;
+    const th = thumb.offsetHeight || 24;
+    const thumbTop = parseInt(thumb.style.top || "0", 10) || 0;
+    if (y < thumbTop || y > thumbTop + th){
+      /* Клик по дорожке вне бегунка — страница вверх/вниз. */
+      setScroll(m.scrollTop + (y < thumbTop ? -1 : 1) * m.clientHeight * 0.9);
+      update();
+      return;
+    }
+    drag = {startY: e.clientY, startTop: m.scrollTop,
+            ratio: m.scrollHeight / Math.max(1, rect.height)};
+    if (hooks && hooks.begin) hooks.begin();
+    if (bar.setPointerCapture && e.pointerId !== undefined){
+      try { bar.setPointerCapture(e.pointerId); } catch(_){ /* no-op */ }
+    }
+    if (e.preventDefault) e.preventDefault();
+  });
+  bar.addEventListener("pointermove", e => {
+    if (!drag) return;
+    setScroll(drag.startTop + (e.clientY - drag.startY) * drag.ratio);
+    update();
+  });
+  const endDrag = () => {
+    if (drag && hooks && hooks.end) hooks.end();
+    drag = null;
+  };
+  bar.addEventListener("pointerup", endDrag);
+  bar.addEventListener("pointercancel", endDrag);
+  return {bar, update};
+}
+function enhanceFastScrolls(){
+  if (typeof document === "undefined" || !document.createElement) return;
+  document.querySelectorAll(".radio-scroll").forEach(el => {
+    if (!el.parentNode || typeof el.parentNode.insertBefore !== "function") return;
+    if (el._fastScroll) return;
+    const wrap = document.createElement("div");
+    wrap.className = "radio-scroll-wrap";
+    el.parentNode.insertBefore(wrap, el);
+    wrap.appendChild(el);
+    const fs = makeFastScroll(
+      () => ({scrollTop: el.scrollTop, scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight}),
+      v => { el.scrollTop = v; },
+      {begin: () => { el.style.scrollBehavior = "auto"; },
+       end:   () => { el.style.scrollBehavior = ""; }});
+    wrap.appendChild(fs.bar);
+    el._fastScroll = fs;
+    el.addEventListener("scroll", () => fs.update(), {passive:true});
+    if (typeof MutationObserver !== "undefined"){
+      new MutationObserver(() => fs.update())
+        .observe(el, {childList:true, subtree:true});
+    }
+    fs.update();
+  });
+  /* Страница целиком (document scrollingElement): правый край экрана,
+   * видна только на узких экранах (CSS @media), дорожка — до кнопки ↑. */
+  if (document.body && document.body.appendChild){
+    const page = makeFastScroll(
+      () => {
+        const se = document.scrollingElement || document.documentElement;
+        return {scrollTop: se ? se.scrollTop : 0,
+                scrollHeight: se ? se.scrollHeight : 0,
+                clientHeight: se ? se.clientHeight : 0};
+      },
+      v => { window.scrollTo(0, v); });
+    page.bar.classList.add("fastscroll-page");
+    page.bar.id = "pageFastScroll";
+    document.body.appendChild(page.bar);
+    window.addEventListener("scroll", () => page.update(), {passive:true});
+    window.addEventListener("resize", () => page.update());
+    page.update();
+  }
+}
+
 /* Панель диагностики: применить сохранённое состояние тумблера (по
  * умолчанию выключена — секция остаётся свёрнутой). */
 diagPanelApply();
@@ -4737,6 +4884,7 @@ try {
 } catch(e){ applyPersona("obsidian", false); applyRing("music", false); }
 
 renderSrc();
+enhanceFastScrolls();   /* быстрые полосы: плейлист + страница (§Часть4) */
 /* П.2: восстановление клиентских предпочтений — открытая панель «Источник»
  * и последний выбранный источник (до первого кадра состояния). */
 try {
