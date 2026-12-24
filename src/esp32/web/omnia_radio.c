@@ -271,6 +271,9 @@ EXT_RAM_BSS_ATTR static bool    s_lufs_measuring; /* сбор трёх окон 
 EXT_RAM_BSS_ATTR static uint8_t s_lufs_windows;   /* валидных окон (0..3) */
 EXT_RAM_BSS_ATTR static float   s_lufs_values[3];
 EXT_RAM_BSS_ATTR static int8_t  s_lufs_trim;      /* trim станции (половины дБ) */
+/* true — станция сессии ОТКАЛИБРОВАНА (trim из плейлиста либо замер готов).
+ * Отделяет легальный 0.0 дБ от маркера 127 «не откалибрована» в кадре статуса. */
+EXT_RAM_BSS_ATTR static bool    s_lufs_calibrated;
 /* Отложенный слот LUFS-trim (§Часть1.1, LUFS Flash Crash): калибровка
  * завершается в radio_decoder_task, чей стек лежит в Octal PSRAM — при
  * выключенном кэше Flash прямой fopen() из него падает на assert
@@ -529,6 +532,13 @@ int8_t omnia_radio_lufs_trim_half_db(void)
     return s_lufs_session ? s_lufs_trim : 0;
 }
 
+int8_t omnia_radio_lufs_report_half_db(void)
+{
+    /* Кадр статуса: поправка только у откалиброванной станции сессии; иначе
+     * маркер 127 (INT8_MAX). Точные 0.0 дБ уходят как 0 — это валидный замер. */
+    return (s_lufs_session && s_lufs_calibrated) ? s_lufs_trim : (int8_t)INT8_MAX;
+}
+
 void omnia_radio_lufs_refresh(void)
 {
     /* Сброс trim из веба: перечитываем значение текущей станции и шлём
@@ -551,6 +561,7 @@ void omnia_radio_lufs_refresh(void)
          * замер стартует при следующем старте станции (lufs_session_start).
          * Легальный 0.0 дБ — тоже гасит замер (откалибрована). */
         s_lufs_trim = (trim == INT8_MAX) ? 0 : trim;
+        s_lufs_calibrated = (trim != INT8_MAX);
         if (trim != INT8_MAX) s_lufs_measuring = false;
     }
     omnia_radio_lufs_apply();
@@ -565,6 +576,7 @@ static void lufs_deactivate(void)
     s_lufs_measuring = false;
     s_lufs_windows = 0;
     s_lufs_trim = 0;
+    s_lufs_calibrated = false;
     s_lufs_url[0] = '\0';
     if (was_active) omnia_radio_lufs_apply(); /* volume=ползунок, rg=0 */
 }
@@ -634,6 +646,7 @@ static void lufs_finish_calibration(void)
     s_lufs_measuring = false;
     s_lufs_windows = 0;
     s_lufs_trim = trim;
+    s_lufs_calibrated = true;
     /* Сохранение — компактный sidecar (≤18 КиБ): переживает стриминг,
      * в отличие от полного перезаписа плейлиста на 2048 станций. Пишем
      * только в отложенный слот (см. lufs_pending_t): стек декодера в Octal
@@ -687,6 +700,7 @@ static void lufs_session_start(uint32_t native_hz)
     /* INT8_MAX — маркер «ещё не откалибрована» (§Часть2): в тракт не идёт,
      * стартует замер; 0 — легальная калибровка 0.0 дБ, замер не нужен. */
     s_lufs_trim = (raw == INT8_MAX) ? 0 : raw;
+    s_lufs_calibrated = found && (raw != INT8_MAX);
     s_lufs_session = found;
     s_lufs_measuring = false;
     s_lufs_windows = 0;

@@ -24,6 +24,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
@@ -724,6 +725,20 @@ esp_err_t omnia_wifi_start(void)
         ESP_ERROR_CHECK(esp_event_loop_create_default());
         g_ap_netif  = esp_netif_create_default_wifi_ap();
         g_sta_netif = esp_netif_create_default_wifi_sta();
+        /* DHCP-имя STA — «omnia» до первого esp_wifi_connect(): в списке
+         * клиентов роутера вместо esp32s3-D01F94, совпадает с omnia.local. */
+        if (esp_netif_set_hostname(g_sta_netif, OMNIA_WIFI_MDNS_HOST) != ESP_OK) {
+            ESP_LOGW(TAG, "не удалось выставить hostname STA=%s", OMNIA_WIFI_MDNS_HOST);
+        }
+        /* Стартовая диагностика lwIP: фактические окно приёма и масштаб. */
+#if defined(CONFIG_LWIP_TCP_RCV_SCALE)
+        ESP_LOGI(TAG, "lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d",
+                 (int)CONFIG_LWIP_TCP_WND_DEFAULT, (int)CONFIG_LWIP_TCP_RCV_SCALE,
+                 (int)CONFIG_LWIP_TCPIP_RECVMBOX_SIZE);
+#else
+        ESP_LOGI(TAG, "lwIP: tcp rx win %d, window scale OFF, tcpip mbox %d",
+                 (int)CONFIG_LWIP_TCP_WND_DEFAULT, (int)CONFIG_LWIP_TCPIP_RECVMBOX_SIZE);
+#endif
     
         wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
