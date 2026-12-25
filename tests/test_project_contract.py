@@ -454,9 +454,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('OMNIA_LUFS_TRIM_MAX_HALF', lufs_h)
         self.assertIn('omnia_lufs_median3', lufs_h)
         self.assertIn('omnia_lufs_replaygain_db', lufs_h)
-        self.assertIn('s_lufs_windows >= 3U', radio)
+        self.assertIn('win_count >= 3U', radio)
         self.assertIn('omnia_lufs_median3(s_lufs_values[0]', radio)
-        self.assertIn('lufs_session_start(native_hz)', radio)
+        self.assertIn('lufs_session_start(native_hz, generation)', radio)
         self.assertIn('lufs_deactivate()', radio)
         self.assertIn('RADIO_NVS_LUFS_EN', radio)
         self.assertIn('int8_t lufs_trim_half_db', favorites_h)
@@ -686,9 +686,13 @@ class ProjectContract(unittest.TestCase):
         pcm_header = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text()
 
         # Гонку двойного free убрали насовсем: никаких cancel/close из чужих
-        # потоков и никаких ссылок на активный клиент.
+        # потоков и никаких ссылок на активный клиент. Единственный вызов
+        # esp_http_client_close(client) разрешён внутри самой сетевой задачи
+        # (radio_http_get) перед cleanup() при 10-с live REBUF stall.
         self.assertNotIn('esp_http_client_cancel_request', radio)
-        self.assertNotIn('esp_http_client_close(', radio)
+        self.assertEqual(radio.count('esp_http_client_close('), 1)
+        self.assertIn('if (rebuf_stuck_reconnect) {', radio)
+        self.assertIn('(void)esp_http_client_close(client);', radio)
         self.assertNotIn('cancel_active_http_client', radio)
         self.assertNotIn('s_http_cancel_users', radio)
         self.assertNotIn('s_active_http_client', radio)
@@ -721,7 +725,8 @@ class ProjectContract(unittest.TestCase):
         decoder = radio[radio.index('static void radio_decoder_task('):
                        radio.index('static bool audio_bytes(')]
         self.assertNotIn('esp_http_client', decoder)
-        self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
+        self.assertIn('RADIO_HTTP_SOCKET_RCVTIMEO_MS  OMNIA_RADIO_SOCKET_RCVTIMEO_MAX_MS', radio)
+        self.assertIn('RADIO_HTTP_TIMEOUT_MS          RADIO_HTTP_SOCKET_RCVTIMEO_MS', radio)
         self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
         self.assertIn('if (content_type_is_unsupported(s_parser.content_type, s_worker.url))', radio)
         # Gate пропускает FLAC/AAC/Opus/Vorbis/Ogg и прогрессивные M4A/MP4, режет прочее video/.
@@ -733,7 +738,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('text_contains_ci(content_type, "m4a")', radio)
         self.assertIn('text_starts_ci(content_type, "video/")', radio)
         self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
-        self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
+        self.assertIn('.timeout_ms = (int)RADIO_HTTP_SOCKET_RCVTIMEO_MS', radio)
         self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
         self.assertIn('omnia_audio_pcm_stream_reset(false)', queue)
         pcm_writer = radio[radio.index('static void write_decoded_pcm('):
@@ -1181,8 +1186,8 @@ class ProjectContract(unittest.TestCase):
                         web.index('static esp_err_t h_radio_favorites_get(')]
         self.assertIn('requested_url\\":\\"%s\\",\\"station_id\\":\\"%s', radio_get)
         self.assertIn('station_id', radio_get)
-        self.assertIn('omnia_radio_get_identity(radio_requested_raw', web)
-        self.assertIn('radio\\":{\\"station_id\\":\\"%s\\",\\"url\\":\\"%s', web)
+        self.assertIn('omnia_radio_get_web_snapshot(&radio_snap);', web)
+        self.assertIn('omnia_web_format_radio_json(&radio_snap', web)
         # Лёгкий срез (жест громкости) radio-поля не собирает.
         light = web[web.index('static esp_err_t h_state_light'):
                     web.index('static esp_err_t h_state(')]
@@ -2043,8 +2048,9 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('uint8_t  bits_per_sample;', radio_h)
         self.assertIn('s_plugin_format.valid_bits', radio)
         self.assertIn('s_state.bits_per_sample = 16U', radio)      # MP3
-        self.assertIn('radio_status.bits_per_sample', web)         # /api/state
-        self.assertIn('\\"bits_per_sample\\":%u', web)             # /api/radio
+        self.assertIn('omnia_web_format_radio_json(&radio_snap', web)  # /api/state (через снимок)
+        web_api = (ROOT / 'src/esp32/web/omnia_web_api.c').read_text()
+        self.assertIn('\\"bits_per_sample\\":', web_api)            # /api/state и /api/radio
         self.assertIn('icy-br', parser)
         self.assertIn('bits_per_sample', ui)
         self.assertIn('FLAC|ALAC|WAV|AIFF|APE', ui)
@@ -2324,8 +2330,8 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(f'"{name}"', src)
 
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
-        self.assertIn('static EXT_RAM_BSS_ATTR omnia_radio_status_t radio_status;', web)
-        self.assertIn('static EXT_RAM_BSS_ATTR omnia_radio_status_t radio;', web)
+        self.assertIn('static EXT_RAM_BSS_ATTR omnia_web_radio_snapshot_t radio_snap;', web)
+        self.assertIn('EXT_RAM_BSS_ATTR static radio_get_workspace_t s_radio_get_workspace;', web)
 
         audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
         self.assertNotIn('DMA=80 КБ', audio)
@@ -2689,7 +2695,7 @@ class ProjectContract(unittest.TestCase):
         # --- 1.1 LUFS Flash Crash: отложенный слот + запись из app_main. ---
         self.assertIn('EXT_RAM_BSS_ATTR static lufs_pending_t s_lufs_pending;',
                       radio)
-        self.assertIn('lufs_queue_trim_save(s_lufs_url, trim);', radio)
+        self.assertIn('lufs_queue_trim_save(lufs_url, trim);', radio)
         # Прямой Flash-вызов из задачи декодера (PSRAM-стек) убран.
         self.assertNotIn('omnia_radio_favorites_store_set_trim(s_lufs_url',
                          radio)
@@ -3306,8 +3312,8 @@ class ProjectContract(unittest.TestCase):
         # --- 4) Состояние эфира — в JSON состояния (WebSocket и /api/state). ---
         build = web[web.index('esp_err_t omnia_web_build_state('):
                     web.index('static esp_err_t h_index(')]
-        self.assertIn('\\"bitrate_kbps\\":%u,\\"state\\":\\"%s\\",\\"lufs\\":%d},"', build)
-        self.assertIn('radio_state_name(radio_status.state)', build)
+        self.assertIn('omnia_web_format_radio_json(&radio_snap', build)
+        self.assertIn('omnia_radio_get_web_snapshot(&radio_snap);', build)
         apply = ui[ui.index('function applyState(s){'):ui.index('function wsConnect(){')]
         self.assertIn('radioApplyFrame(s);', apply)
         onopen = ui[ui.index('sock.onopen = () => {'):ui.index('sock.onmessage')]
@@ -3455,18 +3461,22 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('esp_netif_set_hostname(g_sta_netif, OMNIA_WIFI_MDNS_HOST)', wifi)
         self.assertIn('OMNIA_WIFI_MDNS_HOST', wifi)
 
-        # 3) Кадр статуса несёт поправку станции (WS и HTTP — один builder).
-        self.assertIn('\\"lufs\\":%d},', web)
-        self.assertIn('omnia_radio_lufs_report_half_db()', web)
+        # 3) Кадр статуса несёт поправку станции и lufs_url (WS и HTTP — один builder).
+        web_api = (ROOT / 'src/esp32/web/omnia_web_api.c').read_text()
+        self.assertIn('jw_append_str(&w, ",\\"lufs_url\\":\\"");', web_api)
+        self.assertIn('omnia_web_radio_lufs_report(', web_api)
+        self.assertIn('omnia_radio_get_web_snapshot(&radio_snap);', web)
         self.assertIn('int8_t omnia_radio_lufs_report_half_db(void);', radio_h)
-        self.assertIn('return (s_lufs_session && s_lufs_calibrated) ? s_lufs_trim : (int8_t)INT8_MAX;', radio)
+        self.assertIn('void omnia_radio_lufs_report_url(char *out, size_t cap);', radio_h)
+        self.assertIn('omnia_web_radio_lufs_report(session, calibrated, trim,', radio)
 
-        # 4) Мгновенная запись из кадра: нормализованный ключ, бейдж, N, 0.0 дБ.
+        # 4) Мгновенная запись из кадра: нормализованный lufs_url + playing, бейдж, N, 0.0 дБ.
         self.assertIn('function radioLufsKey(url)', ui)
         self.assertIn('function radioApplyLufsFrame(live)', ui)
-        self.assertIn('if (live) radioApplyLufsFrame(live);', ui)
+        self.assertIn('radioApplyLufsFrame(live);', ui)
         self.assertIn('const lufsFav = url ? radioLufsFind(url) : null;', ui)
-        self.assertIn('if (typeof trim !== \"number\" || trim === LUFS_UNCAL', ui)
+        self.assertIn('if (typeof trim !== \"number\" || !isFinite(trim) || trim === LUFS_UNCAL) return;', ui)
+        self.assertIn('const lufsUrl = typeof live.lufs_url === \"string\"', ui)
 
         # 5) Этапы сканера: отдельные часы подключения и окон замера.
         self.assertIn('const LUFS_MEASURE_MS = 8000;', ui)
@@ -3786,6 +3796,56 @@ class ProjectContract(unittest.TestCase):
                  str(ROOT / 'sdkconfig.defaults'), '--check', stale],
                 capture_output=True, text=True)
             self.assertEqual(chk_after.returncode, 0)
+
+    def test_dlna_finite_stall_lufs_binding_and_live_rebuf_watchdog(self):
+        """Регрессии стенда:
+        1) Конечные треки (DLNA/.m4a/.mp4) и PAUSED не рвутся 8-с HTTP stall
+           при бэкпрешере/WAIT/буферизованном PCM.
+        2) LUFS сбрасывается немедленно на PLAY/STOP, привязан к s_lufs_url и
+           нормализованному URL в lufs_trim_lookup(), radio.lufs_url и UI.
+        3) Живой эфир: 10-с watchdog REBUF (PCM==0) + 0 байт из сокета ->
+           закрытие сокета и Auto-Heal; SO_RCVTIMEO <= 4 с; неблокирующий
+           снимок радио для /api/state и WS-кадра статуса.
+        """
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
+        pacing = (ROOT / 'src/esp32/web/omnia_radio_pacing.h').read_text()
+        web_api = (ROOT / 'src/esp32/web/omnia_web_api.c').read_text()
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ws = (ROOT / 'src/esp32/web/omnia_ws.c').read_text()
+        audio = (ROOT / 'src/esp32/audio_i2s_slave.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
+
+        # 1) Пауза 8-с таймера простоя для конечных треков (DLNA/.m4a/.mp4) и PAUSED.
+        self.assertIn('omnia_radio_stall_timer_should_pause(', pacing)
+        self.assertIn('omnia_radio_stall_timer_should_pause(', radio)
+        self.assertIn('if (s_paused)', radio)
+
+        # 2) Сброс LUFS на каждом PLAY и STOP, привязка s_lufs_url, нормализованный lookup.
+        self.assertIn('lufs_reset_immediate()', radio)
+        self.assertIn('omnia_radio_lufs_report_url(', radio)
+        self.assertIn('omnia_radio_favorites_url_key(url, want, sizeof(want))', radio)
+        self.assertIn('omnia_web_radio_lufs_report(', radio)
+        self.assertIn('jw_append_str(&w, ",\\"lufs_url\\":\\"");', web_api)
+        self.assertIn('const lufsUrl = typeof live.lufs_url === \"string\"', ui)
+        self.assertIn('if (!enteredPlaying) return;', ui)
+
+        # 3A) 10-с watchdog живого эфира в REBUF (PCM==0) + SO_RCVTIMEO <= 4 с.
+        self.assertIn('OMNIA_RADIO_SOCKET_RCVTIMEO_MAX_MS          4000U', pacing)
+        self.assertIn('OMNIA_RADIO_LIVE_REBUF_STALL_TIMEOUT_US     (10LL * 1000000LL)', pacing)
+        self.assertIn('omnia_radio_rebuf_wd_step(', pacing)
+        self.assertIn('omnia_radio_rebuf_wd_step(', radio)
+        self.assertIn('RADIO_HTTP_SOCKET_RCVTIMEO_MS', radio)
+        self.assertIn('_Static_assert(RADIO_HTTP_SOCKET_RCVTIMEO_MS <= 4000U', radio)
+        self.assertIn('esp_http_client_close(client);', radio)
+        self.assertIn('REBUF (PCM=0) + NET 0 Б/с > 10 с', radio)
+
+        # 3B) Неблокирующий снимок состояния радио для /api/state и WS.
+        self.assertIn('omnia_audio_pcm_is_buffering_try(', audio)
+        self.assertIn('omnia_radio_get_web_snapshot(', radio)
+        self.assertIn('omnia_radio_get_web_snapshot(&radio_snap);', web)
+        self.assertIn('omnia_web_format_radio_json(&radio_snap', web)
+        self.assertIn('omnia_web_build_state(json, sizeof(s_state_json))', ws)
+        self.assertIn('pdMS_TO_TICKS(5)', ws)
 
 
 if __name__ == '__main__':

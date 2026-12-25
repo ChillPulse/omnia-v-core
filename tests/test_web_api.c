@@ -212,6 +212,84 @@ static void test_ssid_with_comma(void)
     printf("[OK] SSID с запятой и пробелом разбирается без искажений\n");
 }
 
+static void test_radio_snapshot_and_lufs_json(void)
+{
+    omnia_web_radio_snapshot_t snap;
+    omnia_web_radio_snapshot_init(&snap);
+    assert(strcmp(snap.state_name, "stopped") == 0);
+    assert(snap.lufs_half_db == (int8_t)OMNIA_WEB_LUFS_UNCAL);
+    assert(snap.lufs_url[0] == '\0');
+
+    char json[1280];
+    /* 1) Начальный / сброшенный снимок: lufs=127, lufs_url="". */
+    int n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0);
+    assert(strstr(json, "\"state\":\"stopped\",\"lufs\":127,\"lufs_url\":\"\"") != NULL);
+
+    /* 2) Активная откалиброванная станция: http/https + верхний регистр хоста + '/' + порт по умолчанию. */
+    assert(omnia_web_url_keys_equal("http://RADIO.EXAMPLE:80/live/",
+                                   "https://radio.example:443/live"));
+    assert(!omnia_web_url_keys_equal("https://radio.example:8443/live",
+                                     "https://radio.example/live"));
+    snprintf(snap.station_id, sizeof(snap.station_id), "0123456789abcdef");
+    snprintf(snap.url, sizeof(snap.url), "https://radio.example:443/live/");
+    snprintf(snap.requested_url, sizeof(snap.requested_url), "https://radio.example:443/live/");
+    snprintf(snap.lufs_url, sizeof(snap.lufs_url), "http://RADIO.EXAMPLE:80/live");
+    snprintf(snap.state_name, sizeof(snap.state_name), "playing");
+    snap.bits_per_sample = 24U;
+    snap.bitrate_kbps = 900U;
+    snap.lufs_half_db = -6;
+    n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0);
+    assert(strstr(json, "\"station_id\":\"0123456789abcdef\"") != NULL);
+    assert(strstr(json, "\"bits_per_sample\":24,\"bitrate_kbps\":900,\"state\":\"playing\",\"lufs\":-6,\"lufs_url\":\"http://RADIO.EXAMPLE:80/live\"") != NULL);
+
+    /* 3) Точные 0.0 дБ — валидная поправка. */
+    snap.lufs_half_db = 0;
+    n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0);
+    assert(strstr(json, "\"lufs\":0,\"lufs_url\":\"http://RADIO.EXAMPLE:80/live\"") != NULL);
+
+    /* 4) Чужой lufs_url не должен утекать в JSON — принудительно 127 и "". */
+    snprintf(snap.lufs_url, sizeof(snap.lufs_url), "https://foreign.example/live/");
+    snap.lufs_half_db = -8;
+    n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0);
+    assert(strstr(json, "\"lufs\":127,\"lufs_url\":\"\"") != NULL);
+    assert(strstr(json, "foreign.example") == NULL);
+
+    /* 5) Экранирование кавычек/слэшей в lufs_url не ломает JSON. */
+    snprintf(snap.requested_url, sizeof(snap.requested_url), "https://radio.example/a\"b");
+    snprintf(snap.lufs_url, sizeof(snap.lufs_url), "https://radio.example/a\"b");
+    snap.lufs_half_db = -4;
+    n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0);
+    assert(strstr(json, "\"lufs_url\":\"https://radio.example/a\\\"b\"") != NULL);
+
+    /* 6) Проверка укладки в 2304-байтовый бюджет /api/state и WS-кадра. */
+    omnia_web_radio_snapshot_init(&snap);
+    snprintf(snap.station_id, sizeof(snap.station_id), "fedcba9876543210");
+    snprintf(snap.url, sizeof(snap.url),
+             "https://very-long-stream-host.example.org:8443/listen/ambient-flac-hi-res-24bit/stream");
+    snprintf(snap.requested_url, sizeof(snap.requested_url), "%s", snap.url);
+    snprintf(snap.lufs_url, sizeof(snap.lufs_url), "%s", snap.url);
+    snprintf(snap.state_name, sizeof(snap.state_name), "playing");
+    snap.bits_per_sample = 24U;
+    snap.bitrate_kbps = 1411U;
+    snap.lufs_half_db = -7;
+    n = omnia_web_format_radio_json(&snap, json, sizeof(json));
+    assert(n > 0 && (size_t)n < 700U);
+
+    /* 7) Защита границ при обрезке буфера и NULL. */
+    char tiny[16];
+    assert(omnia_web_format_radio_json(&snap, tiny, sizeof(tiny)) == -1);
+    assert(tiny[0] == '\0');
+    assert(omnia_web_format_radio_json(&snap, json, 0U) == -1);
+    assert(omnia_web_format_radio_json(NULL, json, sizeof(json)) == -1);
+    assert(omnia_web_format_radio_json(&snap, NULL, sizeof(json)) == -1);
+    printf("[OK] Неблокируемый снимок радио, URL-нормализация и JSON с lufs_url\n");
+}
+
 int main(void)
 {
     printf("=== Web-API: чистая логика (без ESP-IDF) ===\n");
@@ -222,6 +300,7 @@ int main(void)
     test_source_and_tone();
     test_error_mapping();
     test_ssid_with_comma();
+    test_radio_snapshot_and_lufs_json();
     printf("=== ВСЕ ТЕСТЫ WEB-API ПРОЙДЕНЫ ===\n");
     return 0;
 }

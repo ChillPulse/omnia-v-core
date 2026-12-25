@@ -74,12 +74,25 @@ static const char *TAG = "omnia_radio";
  * идёт подряд, без искусственных пауз, пока в сжатом кольце 1.5 МиБ есть
  * место (backpressure даёт сам compressed_ring_write). */
 #define RADIO_HTTP_READ_BYTES          16384U
-#define RADIO_HTTP_TIMEOUT_MS          12000U
+/* Жёсткий потолок таймаута сокета lwIP (SO_RCVTIMEO <= 4 с):
+ * config.timeout_ms передаётся в esp_tls_set_socket_options() при
+ * esp_http_client_open() (выставляет SO_RCVTIMEO и SO_SNDTIMEO = 4 с),
+ * а esp_http_client_set_timeout_ms() сразу после open() ограничивает
+ * каждое чтение 1000 мс (<= 4 с). */
+#define RADIO_HTTP_SOCKET_RCVTIMEO_MS  OMNIA_RADIO_SOCKET_RCVTIMEO_MAX_MS
+#define RADIO_HTTP_TIMEOUT_MS          RADIO_HTTP_SOCKET_RCVTIMEO_MS
+#define RADIO_HTTP_KEEPALIVE_IDLE_S    4
+#define RADIO_HTTP_KEEPALIVE_INTVL_S   2
+#define RADIO_HTTP_KEEPALIVE_CNT       2
 /* Poll slice of the non-blocking open/fetch/read loop in run_station(): every
  * blocking esp_http_client call is bounded by this timeout, so Play/Stop and
  * station switches are observed within one slice without ever calling the
  * client API from a foreign task. */
 #define RADIO_HTTP_READ_TIMEOUT_MS     1000U
+_Static_assert(RADIO_HTTP_READ_TIMEOUT_MS <= RADIO_HTTP_SOCKET_RCVTIMEO_MS,
+               "HTTP read timeout must not exceed SO_RCVTIMEO");
+_Static_assert(RADIO_HTTP_SOCKET_RCVTIMEO_MS <= 4000U,
+               "SO_RCVTIMEO must be <= 4 s");
 #define RADIO_HTTP_BUFFER_BYTES        16384
 #define RADIO_AT32_STATUS_MAX_AGE_MS    2500U
 /* Stage-2 (§5.4): жёсткий потолок старта (функция цели буфера —
@@ -188,7 +201,11 @@ EXT_RAM_BSS_ATTR static radio_cmd_t s_submit_command;
 static uint32_t s_submit_generation;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_stream_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_lufs_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_snapshot_mux = portMUX_INITIALIZER_UNLOCKED;
 EXT_RAM_BSS_ATTR static omnia_radio_status_t s_state;
+EXT_RAM_BSS_ATTR static omnia_web_radio_snapshot_t s_web_snapshot;
+static volatile bool s_last_pcm_buffering = true;
 static volatile bool s_paused;
 static volatile bool s_stop_requested;
 static volatile uint16_t s_icy_bitrate_kbps;
@@ -348,6 +365,101 @@ static size_t bounded_strlen(const char *text, size_t cap)
 static void copy_text(char *dst, size_t cap, const char *src)
 {
     omnia_radio_copy_text(dst, cap, src);
+}
+
+static const char *radio_state_name(omnia_radio_state_t st)
+{
+    switch (st) {
+    case OMNIA_RADIO_STOPPED:    return "stopped";
+    case OMNIA_RADIO_CONNECTING: return "connecting";
+    case OMNIA_RADIO_BUFFERING:  return "buffering";
+    case OMNIA_RADIO_PLAYING:    return "playing";
+    case OMNIA_RADIO_PAUSED:     return "paused";
+    case OMNIA_RADIO_ERROR:      return "error";
+    default:                     return "stopped";
+    }
+}
+
+/* Неблокирующая синхронизация кэшированного web-снимка s_web_snapshot из
+ * s_state. Строгий порядок спинлоков: s_snapshot_mux -> s_state_mux (обратный
+ * порядок нигде не используется, взаимоблокировка исключена). */
+static void web_snapshot_sync_from_state(bool include_identity)
+{
+    portENTER_CRITICAL(&s_snapshot_mux);
+    portENTER_CRITICAL(&s_state_mux);
+    copy_text(s_web_snapshot.state_name, sizeof(s_web_snapshot.state_name),
+              radio_state_name(s_state.state));
+    s_web_snapshot.bitrate_kbps = s_state.bitrate_kbps;
+    s_web_snapshot.bits_per_sample = s_state.bits_per_sample;
+    if (include_identity) {
+        copy_text(s_web_snapshot.station_id, sizeof(s_web_snapshot.station_id),
+                  s_state.station_id);
+        copy_text(s_web_snapshot.url, sizeof(s_web_snapshot.url),
+                  s_state.requested_url[0] ? s_state.requested_url : s_state.url);
+        copy_text(s_web_snapshot.requested_url, sizeof(s_web_snapshot.requested_url),
+                  s_state.requested_url);
+    }
+    portEXIT_CRITICAL(&s_state_mux);
+    portEXIT_CRITICAL(&s_snapshot_mux);
+}
+
+/* Синхронизация LUFS-полей в s_web_snapshot (s_lufs_mux и s_snapshot_mux
+ * никогда не вкладываются друг в друга). */
+static void web_snapshot_sync_lufs(void)
+{
+    bool session = false;
+    bool calibrated = false;
+    int8_t trim = 0;
+    char lufs_url[OMNIA_RADIO_URL_CAP];
+    portENTER_CRITICAL(&s_lufs_mux);
+    session = s_lufs_session;
+    calibrated = s_lufs_calibrated;
+    trim = s_lufs_trim;
+    copy_text(lufs_url, sizeof(lufs_url), s_lufs_url);
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    char requested_url[OMNIA_WEB_STATE_URL_CAP];
+    portENTER_CRITICAL(&s_snapshot_mux);
+    copy_text(requested_url, sizeof(requested_url), s_web_snapshot.requested_url);
+    const int8_t report = omnia_web_radio_lufs_report(
+        session, calibrated, trim, lufs_url, requested_url);
+    s_web_snapshot.lufs_half_db = report;
+    if (report != (int8_t)OMNIA_WEB_LUFS_UNCAL && lufs_url[0] != '\0') {
+        copy_text(s_web_snapshot.lufs_url, sizeof(s_web_snapshot.lufs_url), lufs_url);
+    } else {
+        s_web_snapshot.lufs_url[0] = '\0';
+    }
+    portEXIT_CRITICAL(&s_snapshot_mux);
+}
+
+/* Немедленный сброс LUFS-сессии (PLAY/STOP/обрыв): обнуляет активность,
+ * замер, счётчик окон, trim, calibrated и s_lufs_url, а также сбрасывает
+ * кэшированный отчёт в s_web_snapshot (s_lufs_pending сохраняется для flush). */
+static bool lufs_reset_immediate(void)
+{
+    portENTER_CRITICAL(&s_lufs_mux);
+    const bool was_active = s_lufs_session || s_lufs_measuring || s_lufs_calibrated;
+    s_lufs_session = false;
+    s_lufs_measuring = false;
+    s_lufs_windows = 0U;
+    s_lufs_trim = 0;
+    s_lufs_calibrated = false;
+    s_lufs_url[0] = '\0';
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    portENTER_CRITICAL(&s_snapshot_mux);
+    s_web_snapshot.lufs_half_db = (int8_t)OMNIA_WEB_LUFS_UNCAL;
+    s_web_snapshot.lufs_url[0] = '\0';
+    portEXIT_CRITICAL(&s_snapshot_mux);
+    return was_active;
+}
+
+static bool lufs_is_measuring(void)
+{
+    portENTER_CRITICAL(&s_lufs_mux);
+    const bool m = s_lufs_measuring;
+    portEXIT_CRITICAL(&s_lufs_mux);
+    return m;
 }
 
 static bool radio_active(void)
@@ -542,13 +654,27 @@ static int8_t lufs_trim_lookup(const char *url, bool *found)
     if (found) *found = false;
     const omnia_radio_favorites_t *favorites = omnia_radio_favorites_store_get();
     if (!favorites || !url || !url[0]) return 0;
+    /* Нормализованный ключ URL: http/https эквивалентны, хост в нижнем
+     * регистре, без хвостового '/' — та же нормализация, что и в хранении
+     * плейлиста (omnia_radio_favorites_url_key). */
+    char want[OMNIA_RADIO_FAV_URL_CAP];
+    if (omnia_radio_favorites_url_key(url, want, sizeof(want)) != 0 ||
+        want[0] == '\0') {
+        return 0;
+    }
     /* Под мьютексом store: httpd-задача может memmove-ать список
      * (remove/move) прямо во время итерации. Лок рекурсивный — вызов из
      * обработчика, уже держащего лок, безопасен. */
     omnia_radio_favorites_store_lock();
     int8_t trim = 0;
     for (size_t i = 0U; i < favorites->count; ++i) {
-        if (strcmp(favorites->items[i].url, url) == 0) {
+        if (favorites->items[i].url[0] == '\0') continue;
+        char have[OMNIA_RADIO_FAV_URL_CAP];
+        if (omnia_radio_favorites_url_key(favorites->items[i].url,
+                                          have, sizeof(have)) != 0) {
+            continue;
+        }
+        if (strcmp(have, want) == 0) {
             if (found) *found = true;
             trim = favorites->items[i].lufs_trim_half_db;
             break;
@@ -560,22 +686,65 @@ static int8_t lufs_trim_lookup(const char *url, bool *found)
 
 void omnia_radio_lufs_apply(void)
 {
+    portENTER_CRITICAL(&s_lufs_mux);
+    const bool active = s_lufs_session;
+    const int8_t trim = s_lufs_trim;
+    portEXIT_CRITICAL(&s_lufs_mux);
     const float user_db = omnia_web_volume_db();
-    const float rg = omnia_lufs_replaygain_db(
-        user_db, s_lufs_session ? s_lufs_trim : 0);
+    const float rg = omnia_lufs_replaygain_db(user_db, active ? trim : 0);
     (void)omnia_at32_set_volume(user_db, rg, 0.0f, 40U);
 }
 
 int8_t omnia_radio_lufs_trim_half_db(void)
 {
-    return s_lufs_session ? s_lufs_trim : 0;
+    portENTER_CRITICAL(&s_lufs_mux);
+    const int8_t trim = s_lufs_session ? s_lufs_trim : 0;
+    portEXIT_CRITICAL(&s_lufs_mux);
+    return trim;
 }
 
 int8_t omnia_radio_lufs_report_half_db(void)
 {
-    /* Кадр статуса: поправка только у откалиброванной станции сессии; иначе
-     * маркер 127 (INT8_MAX). Точные 0.0 дБ уходят как 0 — это валидный замер. */
-    return (s_lufs_session && s_lufs_calibrated) ? s_lufs_trim : (int8_t)INT8_MAX;
+    /* Кадр статуса: поправка отдаётся ТОЛЬКО у активной откалиброванной
+     * LUFS-сессии, чей нормализованный s_lufs_url совпадает с нормализованным
+     * s_state.requested_url текущей станции. Иначе — маркер 127 (INT8_MAX). */
+    bool session = false;
+    bool calibrated = false;
+    int8_t trim = 0;
+    char lufs_url[OMNIA_RADIO_URL_CAP];
+    portENTER_CRITICAL(&s_lufs_mux);
+    session = s_lufs_session;
+    calibrated = s_lufs_calibrated;
+    trim = s_lufs_trim;
+    copy_text(lufs_url, sizeof(lufs_url), s_lufs_url);
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    char requested_url[OMNIA_WEB_STATE_URL_CAP];
+    portENTER_CRITICAL(&s_snapshot_mux);
+    copy_text(requested_url, sizeof(requested_url), s_web_snapshot.requested_url);
+    portEXIT_CRITICAL(&s_snapshot_mux);
+
+    return omnia_web_radio_lufs_report(session, calibrated, trim,
+                                       lufs_url, requested_url);
+}
+
+void omnia_radio_lufs_report_url(char *out, size_t cap)
+{
+    if (!out || cap == 0U) return;
+    out[0] = '\0';
+    portENTER_CRITICAL(&s_lufs_mux);
+    const bool active = s_lufs_session && s_lufs_calibrated && s_lufs_url[0] != '\0';
+    if (active) copy_text(out, cap, s_lufs_url);
+    portEXIT_CRITICAL(&s_lufs_mux);
+    if (out[0] != '\0') {
+        char requested_url[OMNIA_WEB_STATE_URL_CAP];
+        portENTER_CRITICAL(&s_snapshot_mux);
+        copy_text(requested_url, sizeof(requested_url), s_web_snapshot.requested_url);
+        portEXIT_CRITICAL(&s_snapshot_mux);
+        if (!omnia_web_url_keys_equal(out, requested_url)) {
+            out[0] = '\0';
+        }
+    }
 }
 
 void omnia_radio_lufs_refresh(void)
@@ -584,24 +753,30 @@ void omnia_radio_lufs_refresh(void)
      * SET_VOLUME заново. Повторный замер не стартуем здесь (общий мерж
      * состояния с декодером) — после сброса станция измерится при СЛЕДУЮЩЕМ
      * запуске (trim снова 0). */
-    if (s_lufs_session && s_lufs_url[0]) {
+    char url[OMNIA_RADIO_URL_CAP];
+    portENTER_CRITICAL(&s_lufs_mux);
+    const bool active = s_lufs_session && s_lufs_url[0] != '\0';
+    if (active) copy_text(url, sizeof(url), s_lufs_url);
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    if (active) {
         bool found = false;
-        const int8_t trim = lufs_trim_lookup(s_lufs_url, &found);
+        const int8_t trim = lufs_trim_lookup(url, &found);
         if (!found) {
             /* Станцию удалили из плейлиста во время эфира — поправка гаснет. */
-            s_lufs_session = false;
-            s_lufs_measuring = false;
-            s_lufs_trim = 0;
-            s_lufs_url[0] = '\0';
+            (void)lufs_reset_immediate();
             omnia_radio_lufs_apply();
             return;
         }
         /* Маркер INT8_MAX = калибровка забыта/сброшена: поправка гаснет,
          * замер стартует при следующем старте станции (lufs_session_start).
          * Легальный 0.0 дБ — тоже гасит замер (откалибрована). */
+        portENTER_CRITICAL(&s_lufs_mux);
         s_lufs_trim = (trim == INT8_MAX) ? 0 : trim;
         s_lufs_calibrated = (trim != INT8_MAX);
         if (trim != INT8_MAX) s_lufs_measuring = false;
+        portEXIT_CRITICAL(&s_lufs_mux);
+        web_snapshot_sync_lufs();
     }
     omnia_radio_lufs_apply();
 }
@@ -610,13 +785,7 @@ void omnia_radio_lufs_refresh(void)
  * не влияла на другие источники (USB/тон/локальный файл). */
 static void lufs_deactivate(void)
 {
-    const bool was_active = s_lufs_session;
-    s_lufs_session = false;
-    s_lufs_measuring = false;
-    s_lufs_windows = 0;
-    s_lufs_trim = 0;
-    s_lufs_calibrated = false;
-    s_lufs_url[0] = '\0';
+    const bool was_active = lufs_reset_immediate();
     if (was_active) omnia_radio_lufs_apply(); /* volume=ползунок, rg=0 */
 }
 
@@ -676,22 +845,39 @@ void omnia_radio_lufs_flush_pending(void)
 }
 
 /* Три окна → медиана → trim; вызывается из декодера. */
-static void lufs_finish_calibration(void)
+static void lufs_finish_calibration(uint32_t generation)
 {
+    if (!stream_active(generation)) return;
     const float median = omnia_lufs_median3(s_lufs_values[0],
                                             s_lufs_values[1],
                                             s_lufs_values[2]);
     const int8_t trim = omnia_lufs_trim_half_db(OMNIA_LUFS_TARGET_DB, median);
+    char lufs_url[OMNIA_RADIO_URL_CAP];
+    portENTER_CRITICAL(&s_lufs_mux);
+    if (!s_lufs_session || !s_lufs_measuring) {
+        portEXIT_CRITICAL(&s_lufs_mux);
+        return;
+    }
     s_lufs_measuring = false;
-    s_lufs_windows = 0;
+    s_lufs_windows = 0U;
     s_lufs_trim = trim;
     s_lufs_calibrated = true;
+    copy_text(lufs_url, sizeof(lufs_url), s_lufs_url);
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    if (!stream_active(generation)) {
+        (void)lufs_reset_immediate();
+        return;
+    }
+
+    web_snapshot_sync_lufs();
+
     /* Сохранение — компактный sidecar (≤18 КиБ): переживает стриминг,
      * в отличие от полного перезаписа плейлиста на 2048 станций. Пишем
      * только в отложенный слот (см. lufs_pending_t): стек декодера в Octal
      * PSRAM, Flash-вызов отсюда — краш. Фактическую запись выполняет
      * app_main() (стек во внутренней SRAM) из главного цикла. */
-    lufs_queue_trim_save(s_lufs_url, trim);
+    lufs_queue_trim_save(lufs_url, trim);
     const int tenths = (int)trim * 5;
     ESP_LOGI(TAG, "LUFS: медиана %.1f LUFS -> trim %d.%d дБ (запись — из app_main)",
              (double)median, tenths / 10,
@@ -703,14 +889,17 @@ static void lufs_finish_calibration(void)
 
 /* Подача PCM в замер (стерео int32 до ресампера). Окно тишины обнуляет
  * серию — мёртвый поток не должен выставлять +12 дБ. */
-static void lufs_meter_step(const int32_t *pcm, size_t frames, uint32_t hz)
+static void lufs_meter_step(const int32_t *pcm, size_t frames, uint32_t hz,
+                            uint32_t generation)
 {
     if (s_lufs_meter.fs != (float)hz) {
         omnia_lufs_meter_reset(&s_lufs_meter, (float)hz);
-        s_lufs_windows = 0;
+        portENTER_CRITICAL(&s_lufs_mux);
+        s_lufs_windows = 0U;
+        portEXIT_CRITICAL(&s_lufs_mux);
     }
     size_t off = 0U;
-    while (s_lufs_measuring && off < frames) {
+    while (stream_active(generation) && lufs_is_measuring() && off < frames) {
         const uint32_t before = s_lufs_meter.fed_frames;
         omnia_lufs_meter_feed(&s_lufs_meter, pcm + off * 2U, frames - off, 2U);
         const uint32_t after = s_lufs_meter.fed_frames;
@@ -719,33 +908,59 @@ static void lufs_meter_step(const int32_t *pcm, size_t frames, uint32_t hz)
         const float lufs = omnia_lufs_meter_lufs(&s_lufs_meter);
         omnia_lufs_meter_restart_window(&s_lufs_meter);
         if (!(lufs > OMNIA_LUFS_SILENCE_FLOOR)) {
-            s_lufs_windows = 0; /* тишина — серия заново */
+            portENTER_CRITICAL(&s_lufs_mux);
+            s_lufs_windows = 0U; /* тишина — серия заново */
+            portEXIT_CRITICAL(&s_lufs_mux);
             continue;
         }
-        s_lufs_values[s_lufs_windows++] = lufs;
-        if (s_lufs_windows >= 3U) lufs_finish_calibration();
+        uint8_t win_count = 0U;
+        portENTER_CRITICAL(&s_lufs_mux);
+        if (s_lufs_windows < 3U) {
+            s_lufs_values[s_lufs_windows++] = lufs;
+        }
+        win_count = s_lufs_windows;
+        portEXIT_CRITICAL(&s_lufs_mux);
+        if (win_count >= 3U) lufs_finish_calibration(generation);
     }
 }
 
 /* Первый PCM сессии: станция, trim, замер (если авто-уровень включён) и
  * ОБЯЗАТЕЛЬНОЕ применение громкости — чистит поправку прошлой станции. */
-static void lufs_session_start(uint32_t native_hz)
+static void lufs_session_start(uint32_t native_hz, uint32_t generation)
 {
+    if (!stream_active(generation)) return;
+    char req_url[OMNIA_RADIO_URL_CAP];
     portENTER_CRITICAL(&s_state_mux);
-    copy_text(s_lufs_url, sizeof(s_lufs_url), s_state.requested_url);
+    copy_text(req_url, sizeof(req_url), s_state.requested_url);
     portEXIT_CRITICAL(&s_state_mux);
+
     bool found = false;
-    const int8_t raw = lufs_trim_lookup(s_lufs_url, &found);
+    const int8_t raw = lufs_trim_lookup(req_url, &found);
+    if (!stream_active(generation)) return;
     /* INT8_MAX — маркер «ещё не откалибрована» (§Часть2): в тракт не идёт,
      * стартует замер; 0 — легальная калибровка 0.0 дБ, замер не нужен. */
-    s_lufs_trim = (raw == INT8_MAX) ? 0 : raw;
-    s_lufs_calibrated = found && (raw != INT8_MAX);
+    const int8_t trim_val = (raw == INT8_MAX) ? 0 : raw;
+    const bool calibrated = found && (raw != INT8_MAX);
+    const bool start_measure = s_lufs_en && found && (raw == INT8_MAX);
+
+    portENTER_CRITICAL(&s_lufs_mux);
+    copy_text(s_lufs_url, sizeof(s_lufs_url), req_url);
+    s_lufs_trim = trim_val;
+    s_lufs_calibrated = calibrated;
     s_lufs_session = found;
-    s_lufs_measuring = false;
-    s_lufs_windows = 0;
-    if (s_lufs_en && found && raw == INT8_MAX) {
+    s_lufs_measuring = start_measure;
+    s_lufs_windows = 0U;
+    portEXIT_CRITICAL(&s_lufs_mux);
+
+    if (!stream_active(generation)) {
+        (void)lufs_reset_immediate();
+        return;
+    }
+
+    web_snapshot_sync_lufs();
+
+    if (start_measure) {
         omnia_lufs_meter_reset(&s_lufs_meter, (float)native_hz);
-        s_lufs_measuring = true;
         ESP_LOGI(TAG, "LUFS: старт авто-калибровки станции (3 окна по 1.5 с)");
     }
     omnia_radio_lufs_apply();
@@ -757,6 +972,7 @@ static void set_state(omnia_radio_state_t state, const char *error)
     s_state.state = state;
     copy_text(s_state.error, sizeof(s_state.error), error);
     portEXIT_CRITICAL(&s_state_mux);
+    web_snapshot_sync_from_state(false);
 }
 
 static bool record_stream_error(uint32_t generation, const char *message)
@@ -774,6 +990,7 @@ static bool record_stream_error(uint32_t generation, const char *message)
     }
     portEXIT_CRITICAL(&s_stream_mux);
     if (!current) return false;
+    web_snapshot_sync_from_state(false);
 
     /* The ring mutex serializes this flush with a write already in flight;
      * subsequent decoder writes see the stopped stream epoch. */
@@ -853,6 +1070,12 @@ static esp_err_t queue_command_ex(radio_cmd_kind_t kind,
     omnia_audio_pcm_stream_reset(false);
     compressed_ring_reset(s_submit_generation);
 
+    /* Немедленный сброс LUFS-сессии на каждом PLAY и STOP ДО смены
+     * s_state.requested_url: старый trim и s_lufs_url не могут просочиться
+     * в новую станцию или в кадр статуса сразу после STOP. s_lufs_pending
+     * при этом сохраняется для flush. */
+    const bool lufs_was_active = lufs_reset_immediate();
+
     /* Аудит §7.2: идентичность станции — детерминированная от ИСХОДНОГО
      * запрошенного URL (FNV-1a 64). Редиректы меняют только рабочий
      * s_worker.url; эти поля не перезаписываются никогда. */
@@ -887,8 +1110,13 @@ static esp_err_t queue_command_ex(radio_cmd_kind_t kind,
     }
     portEXIT_CRITICAL(&s_state_mux);
 
+    web_snapshot_sync_from_state(kind == RADIO_CMD_PLAY);
+
     const BaseType_t queued = xQueueOverwrite(s_queue, &s_submit_command);
     xSemaphoreGive(s_submit_lock);
+    if (lufs_was_active) {
+        omnia_radio_lufs_apply(); /* volume=ползунок, rg=0 вне критических секций */
+    }
     return queued == pdPASS ? ESP_OK : ESP_FAIL;
 }
 
@@ -926,6 +1154,7 @@ static void update_mp3_format(uint32_t bitrate_kbps, uint32_t sample_rate_hz)
     s_state.bits_per_sample = 16U;
     s_state.sample_rate_hz = sample_rate_hz;
     portEXIT_CRITICAL(&s_state_mux);
+    web_snapshot_sync_from_state(false);
 }
 
 static bool text_contains_ci(const char *text, const char *needle)
@@ -1154,7 +1383,7 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
                      (unsigned long)native_hz, (unsigned long)hz);
             /* LUFS: станция сессии, её trim на тракт и, при включённом
              * авто-уровне, старт замера (3 окна по 1.5 с). */
-            lufs_session_start(native_hz);
+            lufs_session_start(native_hz, generation);
         }
     }
     /* Авто-пресет буфера: кодек/битрейт потока уже в s_state (update_mp3_format
@@ -1162,7 +1391,7 @@ static void write_pcm_s32(const int32_t *pcm, size_t frames, uint32_t native_hz,
     radio_auto_prebuffer_sync();
     if (s_paused || !stream_active(generation)) return;
     /* LUFS-замер копит PCM до ресампера (нативная частота потока). */
-    if (s_lufs_measuring) lufs_meter_step(pcm, frames, native_hz);
+    if (lufs_is_measuring()) lufs_meter_step(pcm, frames, native_hz, generation);
     /* Этап 2.1: снятие стартового капа переехало в radio_decoder_task —
      * здесь (первый PCM-кадр) звук ещё НЕ пошёл: adaptive prebuffer-гейт
      * не пропустил кольцо в I2S. Ранний снимок капа на первом кадре как раз
@@ -1382,6 +1611,12 @@ static void radio_decoder_task(void *arg)
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
+        if (s_paused) {
+            /* Пользовательская пауза: не расходуем сжатый буфер и не двигаем
+             * стартовый watchdog/I2S пока эфир на паузе. */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
 
         /* Этап 2.1-хотфикс (защита task_wdt без потери производительности):
          * сплошная работа не должна держать ядро занятой дольше 250 мс —
@@ -1438,7 +1673,7 @@ static void radio_decoder_task(void *arg)
             omnia_start_wd_set_target(&s_start_wd, omnia_audio_get_prebuffer_ms());
             omnia_start_wd_progress(&s_start_wd, omnia_audio_pcm_filled_frames(),
                                     compressed_ring_used(), now_wd);
-            if (!(s_finite_track && eof)) switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
+            if (!s_paused && !(s_finite_track && eof)) switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
             case OMNIA_WD_EXPIRED:
                 if (s_session_codec == SESSION_UNKNOWN) {
                     fail_stream(generation,
@@ -1545,6 +1780,7 @@ static void radio_decoder_task(void *arg)
                     s_state.bits_per_sample = (uint8_t)s_plugin_format.valid_bits;
                     copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
                     portEXIT_CRITICAL(&s_state_mux);
+                    web_snapshot_sync_from_state(false);
                     continue;
                 }
                 if (produced > 0U) {
@@ -1694,6 +1930,7 @@ static void radio_decoder_task(void *arg)
                 s_state.bits_per_sample = (uint8_t)s_plugin_format.valid_bits;
                 copy_text(s_state.codec, sizeof(s_state.codec), s_plugin_ops->name);
                 portEXIT_CRITICAL(&s_state_mux);
+                web_snapshot_sync_from_state(false);
             }
             /* Стабильный KBPS: AAC/Opus/Vorbis берут точный icy-br (без шума),
              * FLAC и потоки без icy-br — скользящее 5-с окно по длительности PCM
@@ -1709,6 +1946,7 @@ static void radio_decoder_task(void *arg)
                 portENTER_CRITICAL(&s_state_mux);
                 s_state.bitrate_kbps = est_kbps;
                 portEXIT_CRITICAL(&s_state_mux);
+                web_snapshot_sync_from_state(false);
             }
             if (produced > 0U) {
                 s_decoded_any = true;
@@ -2059,6 +2297,7 @@ static void mp4_prog_sync_codec_and_log(uint32_t generation)
                 s_state.bits_per_sample = bits;
                 copy_text(s_state.codec, sizeof(s_state.codec), "FLAC");
                 portEXIT_CRITICAL(&s_state_mux);
+                web_snapshot_sync_from_state(false);
                 ESP_LOGI("radio", "MP4/M4A: кодек FLAC (STREAMINFO %lu Гц, %u бит, %u ch)",
                          (unsigned long)hz, (unsigned)bits, (unsigned)ch);
             } else {
@@ -2291,6 +2530,7 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
                 if (s_state.bitrate_kbps == 0U)
                     s_state.bitrate_kbps = s_parser.bitrate_kbps;
                 portEXIT_CRITICAL(&s_state_mux);
+                web_snapshot_sync_from_state(false);
             }
             /* ICY-имя заполняет пустое/неавторитетное имя: человекочитаемое
              * имя из запроса Play (name/title) не перезаписываем — иначе в
@@ -2698,13 +2938,16 @@ static esp_http_client_handle_t hls_client_acquire(const char *url)
     esp_http_client_config_t config = {
         .url = url,
         .event_handler = hls_http_event,
-        .timeout_ms = RADIO_HTTP_TIMEOUT_MS,
+        .timeout_ms = (int)RADIO_HTTP_SOCKET_RCVTIMEO_MS,
         .buffer_size = RADIO_HTTP_BUFFER_BYTES,
         .buffer_size_tx = 512,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .user_agent = "Lavf/60.16.100",
         .disable_auto_redirect = true,
         .keep_alive_enable = true,
+        .keep_alive_idle = RADIO_HTTP_KEEPALIVE_IDLE_S,
+        .keep_alive_interval = RADIO_HTTP_KEEPALIVE_INTVL_S,
+        .keep_alive_count = RADIO_HTTP_KEEPALIVE_CNT,
     };
     s_hls_client = esp_http_client_init(&config);
     if (!s_hls_client) return NULL;
@@ -2736,17 +2979,66 @@ static bool hls_http_get(const char *url, uint32_t generation,
             const int status = esp_http_client_get_status_code(client);
             if (status >= 200 && status < 300) {
                 int64_t last_data = esp_timer_get_time();
+                bool rebuf_stuck = false;
+                omnia_radio_rebuf_wd_t rebuf_wd;
+                omnia_radio_rebuf_wd_init(&rebuf_wd, last_data);
                 for (;;) {
                     if (!stream_active(generation)) break;
+                    if (s_paused) {
+                        s_diag_sock_state = "WAIT";
+                        last_data = esp_timer_get_time();
+                        omnia_radio_rebuf_wd_note_bytes(&rebuf_wd, last_data);
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                        continue;
+                    }
+                    const bool finite = s_finite_track || s_mp4_stream.active;
+                    const size_t pcm_frames = omnia_audio_pcm_filled_frames();
+                    const bool pcm_buf = omnia_audio_pcm_is_buffering();
+                    const int64_t now_us = esp_timer_get_time();
+                    if (omnia_radio_rebuf_wd_step(&rebuf_wd, s_paused, finite,
+                                                  s_start_wd.start_completed,
+                                                  pcm_buf, pcm_frames,
+                                                  false, now_us)) {
+                        ESP_LOGW(TAG, "Radio HLS: живой эфир в REBUF (PCM=0) и 0 байт "
+                                 "из сокета > 10 с — закрытие соединения");
+                        omnia_diag_event("REBUF (PCM=0) + NET 0 Б/с > 10 с — обрыв HLS");
+                        rebuf_stuck = true;
+                        break;
+                    }
                     s_diag_sock_state = "READ";
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
                         (int)sizeof(s_worker.http_read_scratch));
                     if (n == -ESP_ERR_HTTP_EAGAIN) {
                         /* read-timeout 1 с: сервер молчит — ждём дальше,
-                         * но не дольше stall-таймаута потока. */
+                         * но не дольше stall-таймаута потока (на паузе или
+                         * конечном треке при бэкпрешере/буфере таймер паузируется). */
                         s_diag_sock_state = "WAIT";
-                        if (esp_timer_get_time() - last_data >=
+                        const int64_t now_eagain = esp_timer_get_time();
+                        size_t ring_free = 0U;
+                        size_t ring_used = 0U;
+                        (void)compressed_ring_stats(generation, &ring_free, NULL, NULL, &ring_used);
+                        const bool ring_full_or_wait =
+                            (ring_free < OMNIA_RADIO_PACE_MIN_BYTES) ||
+                            (finite && ring_used > 0U);
+                        if (omnia_radio_stall_timer_should_pause(
+                                s_paused, finite, ring_full_or_wait,
+                                omnia_audio_pcm_filled_frames())) {
+                            last_data = now_eagain;
+                            continue;
+                        }
+                        if (omnia_radio_rebuf_wd_step(&rebuf_wd, s_paused, finite,
+                                                      s_start_wd.start_completed,
+                                                      omnia_audio_pcm_is_buffering(),
+                                                      omnia_audio_pcm_filled_frames(),
+                                                      false, now_eagain)) {
+                            ESP_LOGW(TAG, "Radio HLS: живой эфир в REBUF (PCM=0) и 0 байт "
+                                     "из сокета > 10 с — закрытие соединения");
+                            omnia_diag_event("REBUF (PCM=0) + NET 0 Б/с > 10 с — обрыв HLS");
+                            rebuf_stuck = true;
+                            break;
+                        }
+                        if (now_eagain - last_data >=
                             RADIO_HTTP_STALL_TIMEOUT_US) {
                             break;
                         }
@@ -2754,6 +3046,7 @@ static bool hls_http_get(const char *url, uint32_t generation,
                     }
                     if (n > 0) {
                         last_data = esp_timer_get_time();
+                        omnia_radio_rebuf_wd_note_bytes(&rebuf_wd, last_data);
                         s_diag_net_bytes += (uint32_t)n;
                         diag_net_push(compressed_ring_used());
                         if (!sink(s_worker.http_read_scratch, (size_t)n,
@@ -2764,6 +3057,10 @@ static bool hls_http_get(const char *url, uint32_t generation,
                     }
                     done = true;   /* FIN: тело прочитано полностью */
                     break;
+                }
+                if (rebuf_stuck) {
+                    hls_client_close();
+                    return false;
                 }
             } else if (status >= 300 && status < 400 && s_hls_location_seen &&
                        hop < RADIO_HLS_REDIRECT_MAX) {
@@ -3309,13 +3606,16 @@ static void run_station(const radio_cmd_t *cmd)
                 .url = s_worker.url,
                 .event_handler = http_event,
                 .user_data = NULL,
-                .timeout_ms = RADIO_HTTP_TIMEOUT_MS,
+                .timeout_ms = (int)RADIO_HTTP_SOCKET_RCVTIMEO_MS,
                 .buffer_size = RADIO_HTTP_BUFFER_BYTES,
                 .buffer_size_tx = 512,
                 .crt_bundle_attach = esp_crt_bundle_attach,
                 .user_agent = "Lavf/60.16.100",
                 .disable_auto_redirect = true,
                 .keep_alive_enable = true,
+                .keep_alive_idle = RADIO_HTTP_KEEPALIVE_IDLE_S,
+                .keep_alive_interval = RADIO_HTTP_KEEPALIVE_INTVL_S,
+                .keep_alive_count = RADIO_HTTP_KEEPALIVE_CNT,
             };
             esp_http_client_handle_t client = esp_http_client_init(&config);
             if (!client) {
@@ -3388,11 +3688,13 @@ static void run_station(const radio_cmd_t *cmd)
                 fail_stream(cmd->generation, RADIO_START_NET_FAIL_MSG);
             }
             int status = esp_http_client_get_status_code(client);
+            bool rebuf_stuck_reconnect = false;
             if (headers_done) {
                 const bool ok_status = (status >= 200 && status < 300) ||
                     (status == 0 && s_worker.http_status >= 200 && s_worker.http_status < 300);
                 bool received_data = false;
                 bool wait_notified = false;
+                bool in_backpressure_wait = false;
                 int64_t last_data_us = esp_timer_get_time();
                 int64_t healthy_since_us = 0;
                 uint64_t connect_written = 0U;
@@ -3400,8 +3702,19 @@ static void run_station(const radio_cmd_t *cmd)
                                            NULL, NULL);
                 omnia_radio_conn_confirm_t conn_confirm;
                 omnia_radio_conn_confirm_init(&conn_confirm, connect_written);
+                omnia_radio_rebuf_wd_t rebuf_wd;
+                omnia_radio_rebuf_wd_init(&rebuf_wd, last_data_us);
                 for (;;) {
                     if (!stream_active(cmd->generation)) break;
+                    /* Пользовательская пауза: не крутим 8-с таймер простоя,
+                     * сбрасываем отсчёт и не дёргаем сокет вхолостую. */
+                    if (s_paused) {
+                        s_diag_sock_state = "WAIT";
+                        last_data_us = esp_timer_get_time();
+                        omnia_radio_rebuf_wd_note_bytes(&rebuf_wd, last_data_us);
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                        continue;
+                    }
                     /* Сетевой бюджет живёт до первого аудио-байта в кольце. */
                     if (omnia_start_wd_net_expired(s_radio_locked,
                                                    s_start_wd.start_completed,
@@ -3417,6 +3730,21 @@ static void run_station(const radio_cmd_t *cmd)
                         watchdog_reconnect = true;
                         break;
                     }
+                    /* 10-секундный watchdog зависания живого эфира в REBUF
+                     * (PCM == 0 и 0 новых байт из сокета подряд). */
+                    const bool finite_track = s_finite_track || s_mp4_stream.active;
+                    const int64_t now_check_us = esp_timer_get_time();
+                    if (omnia_radio_rebuf_wd_step(&rebuf_wd, s_paused, finite_track,
+                                                  s_start_wd.start_completed,
+                                                  omnia_audio_pcm_is_buffering(),
+                                                  omnia_audio_pcm_filled_frames(),
+                                                  false, now_check_us)) {
+                        ESP_LOGW(TAG, "Radio: живой эфир завис в REBUF (PCM=0) и 0 байт "
+                                 "из сокета > 10 с — принудительное закрытие соединения и Auto-Heal");
+                        omnia_diag_event("REBUF (PCM=0) + NET 0 Б/с > 10 с — закрытие сокета → Auto-Heal");
+                        rebuf_stuck_reconnect = true;
+                        break;
+                    }
                     /* Читаем полными пачками RADIO_HTTP_READ_BYTES (16384 Б)
                      * без дробления на 4 КБ и без искусственных пауз, пока в
                      * сжатом кольце 1.5 МиБ свободно >= 16384 Б (ускоряет
@@ -3427,24 +3755,25 @@ static void run_station(const radio_cmd_t *cmd)
                      * 320 КиБ (см. compressed_ring_target_bytes) — сокет
                      * вычитывается каждые ~50-150 мс и не копит ZeroWindow. */
                     size_t read_len = sizeof(s_worker.http_read_scratch);
+                    size_t cur_ring_free = 0U;
+                    size_t cur_ring_used = 0U;
                     if (ok_status && s_parser.audio_mode &&
                         !s_parser.playlist_mode && !s_parser.text_plain_pending) {
-                        size_t ring_free = 0U;
-                        size_t ring_used = 0U;
-                        if (!compressed_ring_stats(cmd->generation, &ring_free,
-                                                   NULL, NULL, &ring_used)) {
+                        if (!compressed_ring_stats(cmd->generation, &cur_ring_free,
+                                                   NULL, NULL, &cur_ring_used)) {
                             vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
                             continue;
                         }
-                        diag_net_push(ring_used);  /* телеметрия [DIAG], ~4 Гц */
+                        diag_net_push(cur_ring_used);  /* телеметрия [DIAG], ~4 Гц */
                         read_len = omnia_radio_pace_read_len(
                             omnia_radio_pace_ring_free(
-                                ring_free, ring_used, compressed_ring_target_bytes()),
+                                cur_ring_free, cur_ring_used, compressed_ring_target_bytes()),
                             sizeof(s_worker.http_read_scratch));
                         if (read_len == 0U) {
                             /* Кольцо заполнено (в т.ч. по цели MP3/AAC): отдаём
                              * тик 1 мс декодеру и не засчитываем это как тишину
                              * сервера. */
+                            in_backpressure_wait = true;
                             s_diag_sock_state = "WAIT";
                             last_data_us = esp_timer_get_time();
                             if (received_data) {
@@ -3465,6 +3794,7 @@ static void run_station(const radio_cmd_t *cmd)
                             vTaskDelay(pdMS_TO_TICKS(OMNIA_RADIO_PACE_DELAY_MS));
                             continue;
                         }
+                        in_backpressure_wait = false;
                         wait_notified = false;
                     }
                     s_diag_sock_state = "READ";
@@ -3476,9 +3806,43 @@ static void run_station(const radio_cmd_t *cmd)
                          * сервера/TLS-фрагментация) — рабочее состояние чтения,
                          * НЕ сетевая ошибка. Фатально только молчание дольше
                          * 8 с подряд (и стартовый кап до первого звука);
+                         * для конечных треков (DLNA/.m4a/.mp4) при бэкпрешере
+                         * кольца, WAIT или уже накопленном PCM таймер паузируется;
                          * в это окно считается здоровье, только если новое
                          * 2xx-соединение уже отдало байты. */
                         s_diag_sock_state = "WAIT";
+                        const int64_t now_eagain_us = esp_timer_get_time();
+                        size_t eagain_ring_free = cur_ring_free;
+                        size_t eagain_ring_used = cur_ring_used;
+                        if (ok_status && s_parser.audio_mode &&
+                            !s_parser.playlist_mode && !s_parser.text_plain_pending) {
+                            (void)compressed_ring_stats(cmd->generation, &eagain_ring_free,
+                                                        NULL, NULL, &eagain_ring_used);
+                        }
+                        const bool finite_eagain = s_finite_track || s_mp4_stream.active;
+                        const bool ring_full_or_wait =
+                            (eagain_ring_free < OMNIA_RADIO_PACE_MIN_BYTES) ||
+                            ((finite_eagain || in_backpressure_wait || wait_notified) &&
+                             eagain_ring_used > 0U) ||
+                            (eagain_ring_used >= compressed_ring_target_bytes() &&
+                             compressed_ring_target_bytes() > 0U);
+                        if (omnia_radio_stall_timer_should_pause(
+                                s_paused, finite_eagain, ring_full_or_wait,
+                                omnia_audio_pcm_filled_frames())) {
+                            last_data_us = now_eagain_us;
+                            continue;
+                        }
+                        if (omnia_radio_rebuf_wd_step(&rebuf_wd, s_paused, finite_eagain,
+                                                      s_start_wd.start_completed,
+                                                      omnia_audio_pcm_is_buffering(),
+                                                      omnia_audio_pcm_filled_frames(),
+                                                      false, now_eagain_us)) {
+                            ESP_LOGW(TAG, "Radio: живой эфир завис в REBUF (PCM=0) и 0 байт "
+                                     "из сокета > 10 с — принудительное закрытие соединения и Auto-Heal");
+                            omnia_diag_event("REBUF (PCM=0) + NET 0 Б/с > 10 с — закрытие сокета → Auto-Heal");
+                            rebuf_stuck_reconnect = true;
+                            break;
+                        }
                         if (ok_status && received_data) {
                             if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                                 redirect_hops = 0U;
@@ -3489,7 +3853,7 @@ static void run_station(const radio_cmd_t *cmd)
                                 cmd->generation, &conn_confirm,
                                 &reconnect_retries, &redirect_hops);
                         }
-                        if (esp_timer_get_time() - last_data_us >=
+                        if (now_eagain_us - last_data_us >=
                             RADIO_HTTP_STALL_TIMEOUT_US) {
                             body_result = -ESP_ERR_HTTP_EAGAIN;
                             ESP_LOGW(TAG, "Radio: нет входных данных дольше 8 с — "
@@ -3500,8 +3864,10 @@ static void run_station(const radio_cmd_t *cmd)
                     }
                     if (n > 0) {
                         received_data = true;
-                        s_diag_net_bytes += (uint32_t)n;
+                        in_backpressure_wait = false;
                         last_data_us = esp_timer_get_time();
+                        omnia_radio_rebuf_wd_note_bytes(&rebuf_wd, last_data_us);
+                        s_diag_net_bytes += (uint32_t)n;
                         if (ok_status) {
                             if (note_playback_health(&healthy_since_us, &reconnect_retries)) {
                                 redirect_hops = 0U;
@@ -3535,6 +3901,11 @@ static void run_station(const radio_cmd_t *cmd)
             /* A redirect is followed only after this handle (including TLS
              * state) has been fully cleaned up. The next iteration creates a
              * fresh client/TLS session for the Location target. */
+            if (rebuf_stuck_reconnect) {
+                /* Принудительный разрыв зависшего сокета ДО cleanup(),
+                 * чтобы TCP/TLS не ушёл в keep-alive полуоткрытым. */
+                (void)esp_http_client_close(client);
+            }
             esp_http_client_cleanup(client);
             /* §Часть1.2b (мгновенный ресинк + пауза TLS): mbedTLS освобождает
              * сокеты/сессию асинхронно — без паузы следующий handshake может
@@ -3543,6 +3914,16 @@ static void run_station(const radio_cmd_t *cmd)
             vTaskDelay(pdMS_TO_TICKS(100));
             if (status == 0) status = s_worker.http_status;
             if (!stream_active(cmd->generation)) return;
+
+            if (rebuf_stuck_reconnect) {
+                compressed_ring_mark_eof(cmd->generation);
+                if (!autoheal_wait(cmd->generation, &reconnect_retries,
+                                   "REBUF (PCM=0) + NET 0 Б/с > 10 с")) {
+                    mp4_prog_stream_reset();
+                    return;
+                }
+                continue;
+            }
 
             if (watchdog_reconnect || s_watchdog_reconnect) {
                 /* Эфир шёл, но PCM-порог не набирался 6 с — Auto-Heal
@@ -3840,6 +4221,8 @@ esp_err_t omnia_radio_init(omnia_static_pools_t *pools)
     memset(&s_submit_command, 0, sizeof(s_submit_command));
     memset(&s_state, 0, sizeof(s_state));
     s_state.state = OMNIA_RADIO_STOPPED;
+    omnia_web_radio_snapshot_init(&s_web_snapshot);
+    omnia_start_wd_init(&s_start_wd);
 
     /* Стабилизация 24/7 (живой стенд: IDLE0 TWDT на Core 0): декодер
      * возвращён на Core 1 рядом с I2S-feeder'ом (prio 22 > 7 — feeder
@@ -4053,8 +4436,36 @@ void omnia_radio_get_status(omnia_radio_status_t *out)
         out->state = OMNIA_RADIO_PAUSED;
     } else if (out->state == OMNIA_RADIO_PLAYING ||
                out->state == OMNIA_RADIO_BUFFERING) {
-        out->state = omnia_audio_pcm_is_buffering()
-            ? OMNIA_RADIO_BUFFERING : OMNIA_RADIO_PLAYING;
+        bool buffering = true;
+        if (omnia_audio_pcm_is_buffering_try(&buffering)) {
+            s_last_pcm_buffering = buffering;
+        } else {
+            buffering = s_last_pcm_buffering;
+        }
+        out->state = buffering ? OMNIA_RADIO_BUFFERING : OMNIA_RADIO_PLAYING;
+    }
+}
+
+void omnia_radio_get_web_snapshot(omnia_web_radio_snapshot_t *out)
+{
+    if (!out) return;
+    portENTER_CRITICAL(&s_snapshot_mux);
+    *out = s_web_snapshot;
+    const bool paused = s_paused;
+    portEXIT_CRITICAL(&s_snapshot_mux);
+
+    if (paused) {
+        copy_text(out->state_name, sizeof(out->state_name), "paused");
+    } else if (strcmp(out->state_name, "playing") == 0 ||
+               strcmp(out->state_name, "buffering") == 0) {
+        bool buffering = true;
+        if (omnia_audio_pcm_is_buffering_try(&buffering)) {
+            s_last_pcm_buffering = buffering;
+        } else {
+            buffering = s_last_pcm_buffering;
+        }
+        copy_text(out->state_name, sizeof(out->state_name),
+                  buffering ? "buffering" : "playing");
     }
 }
 

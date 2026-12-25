@@ -7,6 +7,7 @@
 #include "omnia_esp32.h"
 #include "omnia_radio_parser.h"
 #include "omnia_station_id.h"
+#include "omnia_web_api.h"
 
 typedef enum {
     OMNIA_RADIO_STOPPED = 0,
@@ -58,6 +59,12 @@ bool omnia_radio_is_active(void);
 /* Однократное чтение флага естественного EOF конечного трека. */
 bool omnia_radio_consume_natural_eof(void);
 void omnia_radio_get_status(omnia_radio_status_t *out);
+/* Неблокирующий снимок радио-состояния для /api/state и WS-кадра статуса.
+ * Читает кэшированный снимок короткой критической секцией без ожидания
+ * сетевой задачи радио. */
+void omnia_radio_get_web_snapshot(omnia_web_radio_snapshot_t *out);
+/* URL активной LUFS-сессии (пустая строка, если сессия не активна). */
+void omnia_radio_lufs_report_url(char *out, size_t cap);
 /* Идентичность текущей/последней станции для /api/state: исходный URL
  * (обрезается до cap) и station_id (OMNIA_STATION_ID_CAP). */
 void omnia_radio_get_identity(char *requested_url, size_t url_cap,

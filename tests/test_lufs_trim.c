@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "omnia_lufs.h"
+#include "omnia_web_api.h"
 
 static void test_filter_design(void)
 {
@@ -161,6 +162,67 @@ static void test_meter_three_windows(void)
            OMNIA_LUFS_TRIM_MAX_HALF);
 }
 
+static void test_lufs_session_url_binding_and_reset(void)
+{
+    /* Нормализация URL: http/https эквивалентны, хост в нижнем регистре,
+     * хвостовой '/' отбрасывается, мусор и пустые строки отвергаются. */
+    char ka[128], kb[128];
+    assert(omnia_web_url_key("https://Radio.Example/live/", ka, sizeof(ka)));
+    assert(omnia_web_url_key("http://RADIO.example/live", kb, sizeof(kb)));
+    assert(strcmp(ka, "radio.example/live") == 0);
+    assert(strcmp(ka, kb) == 0);
+    assert(omnia_web_url_keys_equal("https://Radio.Example/live/",
+                                    "http://radio.example/live"));
+    assert(omnia_web_url_keys_equal("http://Example.ORG/", "https://example.org"));
+    assert(!omnia_web_url_keys_equal("https://a.example/live", "https://b.example/live"));
+    assert(!omnia_web_url_keys_equal("", "https://a.example/live"));
+    assert(!omnia_web_url_key("   ", ka, sizeof(ka)));
+    assert(!omnia_web_url_key("http://", ka, sizeof(ka)));
+
+    /* Отчёт LUFS: строго при активной откалиброванной сессии и совпадении
+     * нормализованного lufs_url с нормализованным requested_url. */
+    assert(omnia_web_radio_lufs_report(true, true, -6,
+                                       "http://RADIO.example/live/",
+                                       "https://radio.example/live") == -6);
+    /* Точные 0.0 дБ — легальная калибровка, проходит при совпадении URL. */
+    assert(omnia_web_radio_lufs_report(true, true, 0,
+                                       "https://radio.example/live",
+                                       "http://Radio.Example/live/") == 0);
+    /* Чужой lufs_url -> 127! */
+    assert(omnia_web_radio_lufs_report(true, true, -6,
+                                       "https://other.example/live",
+                                       "https://radio.example/live") == OMNIA_WEB_LUFS_UNCAL);
+    /* Пустой lufs_url или пустой requested_url -> 127! */
+    assert(omnia_web_radio_lufs_report(true, true, -6, "",
+                                       "https://radio.example/live") == OMNIA_WEB_LUFS_UNCAL);
+    assert(omnia_web_radio_lufs_report(true, true, -6,
+                                       "https://radio.example/live", "") == OMNIA_WEB_LUFS_UNCAL);
+    /* Неактивная сессия (после PLAY другой станции или STOP) -> 127! */
+    assert(omnia_web_radio_lufs_report(false, true, -6,
+                                       "https://radio.example/live",
+                                       "https://radio.example/live") == OMNIA_WEB_LUFS_UNCAL);
+    /* Некалиброванная -> 127! */
+    assert(omnia_web_radio_lufs_report(true, false, -6,
+                                       "https://radio.example/live",
+                                       "https://radio.example/live") == OMNIA_WEB_LUFS_UNCAL);
+
+    /* Симуляция смены станции / STOP: сброс полей сессии -> немедленно 127. */
+    bool session = true;
+    bool calibrated = true;
+    int8_t trim = -6;
+    const char *lufs_url = "https://station-a.example/stream/";
+    const char *req_url = "https://station-a.example/stream/";
+    assert(omnia_web_radio_lufs_report(session, calibrated, trim, lufs_url, req_url) == -6);
+    /* Пользователь запускает станцию B -> сброс session/calibrated/trim/url. */
+    session = false;
+    calibrated = false;
+    trim = 0;
+    lufs_url = "";
+    req_url = "https://station-b.example/stream/";
+    assert(omnia_web_radio_lufs_report(session, calibrated, trim, lufs_url, req_url) ==
+           OMNIA_WEB_LUFS_UNCAL);
+}
+
 int main(void)
 {
     test_filter_design();
@@ -168,6 +230,7 @@ int main(void)
     test_trim_quantize_and_silence();
     test_replaygain_matches_spec();
     test_meter_three_windows();
-    puts("[OK] BS.1770 meter, median3, ±12 dB trim and ReplayGain invariant");
+    test_lufs_session_url_binding_and_reset();
+    puts("[OK] BS.1770 meter, median3, ±12 dB trim, ReplayGain and LUFS URL-bound reset");
     return 0;
 }

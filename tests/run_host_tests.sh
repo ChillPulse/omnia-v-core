@@ -147,11 +147,11 @@ gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=c11 \
 /tmp/omnia-test-radio-store-san
 
 echo "== Host: LUFS auto-level meter, median trim and ReplayGain =="
-gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
-  tests/test_lufs_trim.c -o /tmp/omnia-test-lufs-trim -lm
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web -Ishared \
+  tests/test_lufs_trim.c src/esp32/web/omnia_web_api.c -o /tmp/omnia-test-lufs-trim -lm
 /tmp/omnia-test-lufs-trim
 gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11 \
-  -Isrc/esp32/web tests/test_lufs_trim.c -o /tmp/omnia-test-lufs-trim-san -lm
+  -Isrc/esp32/web -Ishared tests/test_lufs_trim.c src/esp32/web/omnia_web_api.c -o /tmp/omnia-test-lufs-trim-san -lm
 /tmp/omnia-test-lufs-trim-san
 
 echo "== Host: compressed audio byte ring =="

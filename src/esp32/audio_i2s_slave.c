@@ -33,6 +33,7 @@ static omnia_static_pools_t *g_pools         = NULL;
 static SemaphoreHandle_t     g_ring_lock      = NULL;
 static SemaphoreHandle_t     g_i2s_lock       = NULL;
 static omnia_pcm_prebuffer_t g_pcm_prebuffer;
+static volatile bool       g_last_pcm_buffering = true;
 static uint32_t              g_prebuffer_base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
 static bool                  g_prebuffer_auto;      /* «Авто (по потоку)» из Web-UI */
 static uint32_t              g_prebuffer_flac_ms;   /* подсказка Lossless >700 kbps */
@@ -114,6 +115,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
     const bool was_buffering = g_pcm_prebuffer.buffering;
     if (!omnia_pcm_prebuffer_try_start(&g_pcm_prebuffer, avail_frames)) {
+        g_last_pcm_buffering = g_pcm_prebuffer.buffering;
         /* Естественный EOF без остатка кадров — не underrun и не закрытие гейта. */
         if (g_pcm_prebuffer.eof_pending && avail_frames == 0U) {
             xSemaphoreGive(g_ring_lock);
@@ -163,6 +165,7 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     const size_t got = omnia_pcm_ring_read(g_pools->pcm_ring, g_pools->pcm_size,
                                            &g_pools->pcm_rd, &g_pools->pcm_filled,
                                            dst_lr, to_read);
+    g_last_pcm_buffering = g_pcm_prebuffer.buffering;
     xSemaphoreGive(g_ring_lock);
     if (was_buffering) {
         /* Открытие гейта (буферизация -> воспроизведение): fade-in с нуля. */
@@ -209,6 +212,7 @@ void omnia_audio_pcm_clear(void)
     g_pools->pcm_filled = 0U;
     ++g_pcm_generation;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
+    g_last_pcm_buffering = g_pcm_prebuffer.buffering;
     xSemaphoreGive(g_ring_lock);
     if (was_open) omnia_diag_event("гейт закрыт: PCM очищен (стоп/смена)");
 }
@@ -223,6 +227,7 @@ void omnia_audio_pcm_stream_reset(bool accept_writes)
     ++g_pcm_generation;
     g_pcm_write_enabled = accept_writes;
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
+    g_last_pcm_buffering = g_pcm_prebuffer.buffering;
     xSemaphoreGive(g_ring_lock);
     if (was_open) omnia_diag_event("гейт закрыт: PCM-поток сброшен");
 }
@@ -248,8 +253,26 @@ bool omnia_audio_pcm_is_buffering(void)
     if (!g_ring_lock || !g_pools) return true;
     xSemaphoreTake(g_ring_lock, portMAX_DELAY);
     const bool buffering = g_pcm_prebuffer.buffering;
+    g_last_pcm_buffering = buffering;
     xSemaphoreGive(g_ring_lock);
     return buffering;
+}
+
+bool omnia_audio_pcm_is_buffering_try(bool *out_buffering)
+{
+    if (!out_buffering) return false;
+    if (!g_ring_lock || !g_pools) {
+        *out_buffering = true;
+        return true;
+    }
+    if (xSemaphoreTake(g_ring_lock, 0) != pdTRUE) {
+        return false;
+    }
+    const bool buffering = g_pcm_prebuffer.buffering;
+    g_last_pcm_buffering = buffering;
+    *out_buffering = buffering;
+    xSemaphoreGive(g_ring_lock);
+    return true;
 }
 
 /* Диагностика для buffering-watchdog радио (аудит §7.1): сколько стерео-кадров
@@ -606,6 +629,7 @@ esp_err_t omnia_audio_set_sample_rate(uint32_t fs_hz)
             ++g_pcm_generation;
             omnia_pcm_prebuffer_set_rate(&g_pcm_prebuffer, fs_hz);
             omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
+            g_last_pcm_buffering = g_pcm_prebuffer.buffering;
             xSemaphoreGive(g_ring_lock);
             if (was_open) omnia_diag_event("гейт закрыт: смена Fs на %lu Гц",
                                            (unsigned long)fs_hz);

@@ -67,7 +67,7 @@ static void unlock(void)
 
 bool omnia_ws_has_clients(void)
 {
-    if (!lock()) return false;
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(5)) != pdTRUE) return false;
     bool any = false;
     for (size_t i = 0; i < OMNIA_WS_MAX_CLIENTS; ++i) {
         if (s_fds[i] >= 0) { any = true; break; }
@@ -118,6 +118,9 @@ static bool ws_send_json(int fd, const char *json)
 }
 
 /* Задача httpd (httpd_queue_work): собрать состояние один раз и разослать всем.
+ * omnia_web_build_state() использует неблокирующий снимок радио
+ * (omnia_radio_get_web_snapshot + omnia_web_format_radio_json), поэтому
+ * WS-кадр статуса не ждёт сетевую задачу радио и не блокирует httpd.
  * Только этот поток трогает WS-сокеты — httpd_ws_send_frame_async() не
  * потокобезопасен, поэтому из UART/at32_bridge его вызывать нельзя. */
 static void ws_push_work(void *arg)

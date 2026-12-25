@@ -6,7 +6,12 @@
  *   2) детекции 1- и 2-шагового цикла HTTP-редиректов (A -> A, A -> B -> A,
  *      например https <-> http);
  *   3) подтверждения валидных декодированных аудиофреймов нового соединения
- *      после реконнекта (сброс счётчика Auto-Heal).
+ *      после реконнекта (сброс счётчика Auto-Heal);
+ *   4) паузы 8-секундного таймера простоя для конечных треков (DLNA/.m4a/.mp4)
+ *      при бэкпрешере/заполненном кольце или уже накопленном PCM и во время
+ *      пользовательской паузы;
+ *   5) 10-секундного watchdog'а зависания живого эфира в REBUF (PCM == 0)
+ *      при нулевом приходе байт из сокета.
  */
 #ifndef OMNIA_RADIO_PACING_H
 #define OMNIA_RADIO_PACING_H
@@ -114,6 +119,80 @@ static inline bool omnia_radio_conn_confirm_step(omnia_radio_conn_confirm_t *c,
         return true;
     }
     return false;
+}
+
+/* Возвращает true, если 8-секундный таймер отсутствия входных данных HTTP
+ * следует поставить на паузу (сбросить отсчёт):
+ *  - пользователь поставил воспроизведение на паузу (paused);
+ *  - конечный трек (DLNA / локальный .m4a/.mp4) ждёт освобождения кольца
+ *    (ring_full_or_wait) либо в PCM-буфере уже есть кадры (pcm_filled_frames > 0)
+ *    и воспроизведение расходует накопленный запас. */
+static inline bool omnia_radio_stall_timer_should_pause(bool paused,
+                                                        bool finite_track,
+                                                        bool ring_full_or_wait,
+                                                        size_t pcm_filled_frames)
+{
+    if (paused) return true;
+    if (finite_track && (ring_full_or_wait || pcm_filled_frames > 0U)) {
+        return true;
+    }
+    return false;
+}
+
+/* Жёсткий потолок SO_RCVTIMEO (lwIP socket receive timeout) <= 4 с. */
+#define OMNIA_RADIO_SOCKET_RCVTIMEO_MAX_MS          4000U
+
+/* Порог зависания уже игравшего живого эфира: PCM == 0 (REBUF) и 0 новых байт
+ * из сокета подряд в течение 10 с -> принудительное закрытие сокета и Auto-Heal. */
+#define OMNIA_RADIO_LIVE_REBUF_STALL_TIMEOUT_US     (10LL * 1000000LL)
+
+typedef struct {
+    bool    active;
+    int64_t zero_pcm_zero_bytes_since_us;
+} omnia_radio_rebuf_wd_t;
+
+static inline void omnia_radio_rebuf_wd_init(omnia_radio_rebuf_wd_t *wd,
+                                             int64_t now_us)
+{
+    if (!wd) return;
+    wd->active = false;
+    wd->zero_pcm_zero_bytes_since_us = now_us;
+}
+
+static inline void omnia_radio_rebuf_wd_note_bytes(omnia_radio_rebuf_wd_t *wd,
+                                                    int64_t now_us)
+{
+    if (!wd) return;
+    wd->active = false;
+    wd->zero_pcm_zero_bytes_since_us = now_us;
+}
+
+/* Возвращает true, если уже игравшая живая (!finite_track && was_playing)
+ * станция (не на паузе) упала в REBUF (pcm_buffering && pcm_filled_frames == 0)
+ * и не получила из сокета ни одного нового байта в течение 10 с подряд. */
+static inline bool omnia_radio_rebuf_wd_step(omnia_radio_rebuf_wd_t *wd,
+                                              bool paused,
+                                              bool finite_track,
+                                              bool was_playing,
+                                              bool pcm_buffering,
+                                              size_t pcm_filled_frames,
+                                              bool new_socket_bytes,
+                                              int64_t now_us)
+{
+    if (!wd) return false;
+    if (paused || finite_track || !was_playing || new_socket_bytes ||
+        !pcm_buffering || pcm_filled_frames > 0U) {
+        wd->active = false;
+        wd->zero_pcm_zero_bytes_since_us = now_us;
+        return false;
+    }
+    if (!wd->active) {
+        wd->active = true;
+        wd->zero_pcm_zero_bytes_since_us = now_us;
+        return false;
+    }
+    return (now_us - wd->zero_pcm_zero_bytes_since_us) >=
+           OMNIA_RADIO_LIVE_REBUF_STALL_TIMEOUT_US;
 }
 
 #ifdef __cplusplus
