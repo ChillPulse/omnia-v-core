@@ -1733,28 +1733,37 @@ static void radio_decoder_task(void *arg)
             if (buffer_fill_deadline_us == 0 || grew) {
                 buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
             } else if (now >= buffer_fill_deadline_us) {
-                ESP_LOGW(TAG, "BUFFERING watchdog (6 с): PCM-порог не набран — "
-                         "compressed=%u Б, pcm=%u фр., http=%d, mp3_frame=%d, "
-                         "поколение=%u",
-                         (unsigned)compressed_ring_used(),
-                         (unsigned)omnia_audio_pcm_filled_frames(),
-                         s_worker.http_status, mp3_frame_seen ? 1 : 0,
-                         (unsigned)generation);
-                if (mp3_frame_seen || s_plugin_ops != NULL) {
-                    /* Аудит §7.1/P1: эфир УЖЕ шёл (mp3_frame=1 или сессия
-                     * FLAC/AAC) — виноват сетевой сбой/недобор кольца, а не
-                     * кодек. Уводим сессию в Auto-Heal (переподключение),
-                     * ERROR — только если стартовать с нуля не удалось или
-                     * ретраи исчерпаны. */
-                    ESP_LOGW(TAG, "BUFFERING watchdog → Auto-Heal: "
-                             "переподключение вместо ERROR");
-                    s_watchdog_reconnect = true;
-                    /* Свежее окно 6 с: иначе, пока идёт переподключение,
-                     * застрявший дедлайн сработает повторно мгновенно и
-                     * сожжёт бюджет ретраев Auto-Heal зря. */
-                    buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
+                /* One diagnostic episode per reconnect: the network task owns
+                 * the flag and clears it only in autoheal_wait(). While it is
+                 * set, do not log again or request another reconnect. */
+                if (!s_watchdog_reconnect) {
+                    ESP_LOGW(TAG, "BUFFERING watchdog (6 с): PCM-порог не набран — "
+                             "compressed=%u Б, pcm=%u фр., http=%d, mp3_frame=%d, "
+                             "поколение=%u",
+                             (unsigned)compressed_ring_used(),
+                             (unsigned)omnia_audio_pcm_filled_frames(),
+                             s_worker.http_status, mp3_frame_seen ? 1 : 0,
+                             (unsigned)generation);
+                    if (mp3_frame_seen || s_plugin_ops != NULL) {
+                        /* Аудит §7.1/P1: эфир УЖЕ шёл (mp3_frame=1 или сессия
+                         * FLAC/AAC) — виноват сетевой сбой/недобор кольца, а не
+                         * кодек. Уводим сессию в Auto-Heal (переподключение),
+                         * ERROR — только если стартовать с нуля не удалось или
+                         * ретраи исчерпаны. */
+                        ESP_LOGW(TAG, "BUFFERING watchdog → Auto-Heal: "
+                                 "переподключение вместо ERROR");
+                        s_watchdog_reconnect = true;
+                        /* Свежее окно 6 с: иначе, пока идёт переподключение,
+                         * застрявший дедлайн сработает повторно мгновенно и
+                         * сожжёт бюджет ретраев Auto-Heal зря. */
+                        buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
+                    } else {
+                        fail_stream(generation, "Буферизация зависла: PCM-порог не набран за 6 с — поток остановлен");
+                    }
                 } else {
-                    fail_stream(generation, "Буферизация зависла: PCM-порог не набран за 6 с — поток остановлен");
+                    /* Не крутим expired deadline, пока network task не
+                     * заберёт уже запрошенный reconnect. */
+                    buffer_fill_deadline_us = now + RADIO_BUFFERING_WATCHDOG_US;
                 }
                 continue;
             }
@@ -2617,10 +2626,11 @@ static bool compressed_ring_stats(uint32_t generation, size_t *free_bytes,
     return same;
 }
 
-/* Целевое заполнение сжатого кольца по формату (анти-TCP-ZeroWindow):
- * MP3/AAC и ещё не распознанный поток — 320 КиБ (сокет вычитывается
- * каждые ~50-150 мс вместе с разбором кадров и не спит десятки секунд);
- * FLAC/Opus/Vorbis — 0 = без лимита (полные 1.5 МиБ). */
+/* Целевое заполнение сжатого кольца по формату: MP3/AAC и ещё не
+ * распознанный поток — ceiling 1 МиБ с гистерезисом 992 КиБ (socket read
+ * pauses at the ceiling and resumes only after the decoder frees 32 KiB);
+ * FLAC/Opus/Vorbis — 0 = без лимита (полные 1.5 МиБ). Декодер и PCM-gated
+ * startup не ждут полного кольца: чтение идёт в фоне с 16 КиБ пачками. */
 static size_t compressed_ring_target_bytes(void)
 {
     switch (s_session_codec) {
@@ -3559,6 +3569,11 @@ static void run_station(const radio_cmd_t *cmd)
         store_error(cmd->generation, "радио требует PSRAM-кольца 1.5/2.5 МиБ");
         return;
     }
+    /* Hysteresis is per radio session, not per HTTP connection. A reconnect
+     * keeps the ring occupancy and therefore cannot bypass the 992 KiB resume
+     * threshold; a new run_station() starts with a fresh gate. */
+    omnia_radio_pace_gate_t pace_gate;
+    omnia_radio_pace_gate_init(&pace_gate);
     s_worker.generation = cmd->generation;
     s_finite_track = cmd->finite_track;
     s_decoder_eof_reached = false;
@@ -3746,14 +3761,13 @@ static void run_station(const radio_cmd_t *cmd)
                         break;
                     }
                     /* Читаем полными пачками RADIO_HTTP_READ_BYTES (16384 Б)
-                     * без дробления на 4 КБ и без искусственных пауз, пока в
-                     * сжатом кольце 1.5 МиБ свободно >= 16384 Б (ускоряет
-                     * вычитывание 320k MP3 и Hi-Res FLAC, особенно при 16 КиБ
-                     * TLS-записях). В самом хвосте (< 16384 Б) читаем ровно
-                     * ring_free; при < 1024 Б отдаём 1 мс декодеру. Для MP3/AAC
-                     * свободное место дополнительно ограничивается целью
-                     * 320 КиБ (см. compressed_ring_target_bytes) — сокет
-                     * вычитывается каждые ~50-150 мс и не копит ZeroWindow. */
+                     * без дробления на 4 КБ. Для MP3/AAC ceiling — 1 МиБ:
+                     * gate приостанавливает socket read на нём и разрешает
+                     * продолжение только при occupancy <= 992 КиБ. FLAC/Opus/
+                     * Vorbis (target_fill == 0) заполняют всё кольцо 1.5 МиБ.
+                     * В хвосте (< 16384 Б) читаем ровно ring_free; при
+                     * < 1024 Б отдаём 1 мс декодеру. PCM-gated startup и
+                     * фоновое заполнение кольца от этого гейта не зависят. */
                     size_t read_len = sizeof(s_worker.http_read_scratch);
                     size_t cur_ring_free = 0U;
                     size_t cur_ring_used = 0U;
@@ -3765,10 +3779,16 @@ static void run_station(const radio_cmd_t *cmd)
                             continue;
                         }
                         diag_net_push(cur_ring_used);  /* телеметрия [DIAG], ~4 Гц */
-                        read_len = omnia_radio_pace_read_len(
-                            omnia_radio_pace_ring_free(
-                                cur_ring_free, cur_ring_used, compressed_ring_target_bytes()),
-                            sizeof(s_worker.http_read_scratch));
+                        const size_t target_fill = compressed_ring_target_bytes();
+                        const bool socket_read_open =
+                            omnia_radio_pace_gate_step(&pace_gate, cur_ring_used,
+                                                       target_fill);
+                        read_len = socket_read_open
+                            ? omnia_radio_pace_read_len(
+                                omnia_radio_pace_ring_free(
+                                    cur_ring_free, cur_ring_used, target_fill),
+                                sizeof(s_worker.http_read_scratch))
+                            : 0U;
                         if (read_len == 0U) {
                             /* Кольцо заполнено (в т.ч. по цели MP3/AAC): отдаём
                              * тик 1 мс декодеру и не засчитываем это как тишину

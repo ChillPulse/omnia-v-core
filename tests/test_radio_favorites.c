@@ -505,6 +505,59 @@ static void test_url_key_dedup(void)
     puts("[OK] URL key: http/https + регистр + '/' — один ключ, merge/replace без дублей");
 }
 
+static void test_temporary_dlna_url_policy(void)
+{
+    /* Локальные IPv4 с явным эфемерным портом — временные DLNA-ссылки. */
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50:8080/track.mp3"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "http://10.0.0.8:49152/stream"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "http://172.20.1.1:8200/track.flac"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "http://127.0.0.1:1024/track"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "http://169.254.10.20:5000/track"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "HTTP://192.168.1.50:8080/track"));
+
+    /* Порог.port и обычные HTTP-порты не считаются эфемерными. */
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50:1023/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50:80/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50:65536/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.168.1.50:999999999999999999/track"));
+
+    /* Публичные веб-станции и IPv6 не блокируются этой эвристикой. */
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "https://radio.example:8080/live"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://192.169.1.50:8080/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://172.15.1.1:8080/track"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "http://[::1]:8080/track"));
+
+    /* Явный DLNA-маркер распознаётся независимо от хоста, но не внутри
+     * обычного имени станции. */
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "https://radio.example/dlna/track"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "https://radio.example/live?source=dlna"));
+    assert(omnia_radio_favorites_url_is_temporary_dlna(
+        "https://radio.example/live?dlna=1"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(
+        "https://radio.example/dlna-radio"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna("ftp://192.168.1.50:8080/x"));
+    assert(!omnia_radio_favorites_url_is_temporary_dlna(NULL));
+    puts("[OK] temporary DLNA URL policy: local IPv4 ephemeral ports + explicit markers");
+}
+
 int main(void)
 {
     test_json_escaping_and_mutations();
@@ -517,5 +570,6 @@ int main(void)
     test_playlist_merge_import();
     test_url_key_dedup();
     test_move_and_lufs_request();
+    test_temporary_dlna_url_policy();
     return 0;
 }

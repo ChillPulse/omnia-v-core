@@ -33,49 +33,85 @@ static void test_socket_read_len(void)
 static void test_ring_fill_target(void)
 {
     const size_t ring_cap = 1536U * 1024U;
+    const size_t target = OMNIA_RADIO_PACE_MP3_TARGET_BYTES;
 
     /* Без лимита (FLAC/Opus/Vorbis): свободное место как есть. */
     assert(omnia_radio_pace_ring_free(ring_cap, 0U, 0U) == ring_cap);
     assert(omnia_radio_pace_ring_free(4096U, 100000U, 0U) == 4096U);
 
-    /* MP3/AAC: цель 320 КиБ (диапазон 256-384 КиБ из ТЗ). */
-    assert(OMNIA_RADIO_PACE_MP3_TARGET_BYTES == 320U * 1024U);
+    /* MP3/AAC: accumulation ceiling 1 MiB, resume threshold 992 KiB. */
+    assert(target == 1024U * 1024U);
+    assert(OMNIA_RADIO_PACE_MP3_RESUME_BYTES == 992U * 1024U);
+    assert(target - OMNIA_RADIO_PACE_MP3_RESUME_BYTES == 32U * 1024U);
 
     /* Пустое кольцо: свободно ровно до цели (не все 1.5 МиБ). */
-    assert(omnia_radio_pace_ring_free(ring_cap, 0U,
-                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
-           == 320U * 1024U);
+    assert(omnia_radio_pace_ring_free(ring_cap, 0U, target) == target);
     /* Цель достигнута/перевыполнена: 0 — сокет ждёт, декодер читает. */
-    assert(omnia_radio_pace_ring_free(ring_cap - 320U * 1024U,
-                                      320U * 1024U,
-                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES) == 0U);
-    assert(omnia_radio_pace_ring_free(ring_cap - 321U * 1024U,
-                                      321U * 1024U,
-                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES) == 0U);
+    assert(omnia_radio_pace_ring_free(ring_cap - target, target, target) == 0U);
+    assert(omnia_radio_pace_ring_free(ring_cap - target - 1024U,
+                                      target + 1024U, target) == 0U);
     /* Под целью: остаток до цели, если он меньше физической свободы. */
-    assert(omnia_radio_pace_ring_free(ring_cap - 300U * 1024U,
-                                      300U * 1024U,
-                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
+    assert(omnia_radio_pace_ring_free(ring_cap - (target - 20U * 1024U),
+                                      target - 20U * 1024U, target)
            == 20U * 1024U);
     /* Физическая свобода меньше остатка до цели — берём физическую. */
-    assert(omnia_radio_pace_ring_free(10U * 1024U, 100U * 1024U,
-                                      OMNIA_RADIO_PACE_MP3_TARGET_BYTES)
+    assert(omnia_radio_pace_ring_free(10U * 1024U, 100U * 1024U, target)
            == 10U * 1024U);
 
     /* Композиция с pace_read_len: под целью — полная пачка 16 КиБ... */
-    const size_t under = omnia_radio_pace_ring_free(
-        ring_cap, 0U, OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+    const size_t under = omnia_radio_pace_ring_free(ring_cap, 0U, target);
     assert(omnia_radio_pace_read_len(under, 16384U) == 16384U);
-    /* ...на цели — 0 (ждём, отдаём тик декодеру; сон сокета 50-150 мс). */
+    /* ...на цели — 0 (ждём, отдаём тик декодеру). */
     const size_t at_target = omnia_radio_pace_ring_free(
-        ring_cap - 320U * 1024U, 320U * 1024U,
-        OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+        ring_cap - target, target, target);
     assert(omnia_radio_pace_read_len(at_target, 16384U) == 0U);
     /* В хвосте под целью (< 16 КиБ до цели) — читаем ровно остаток. */
     const size_t tail = omnia_radio_pace_ring_free(
-        4096U, 320U * 1024U - 4096U, OMNIA_RADIO_PACE_MP3_TARGET_BYTES);
+        4096U, target - 4096U, target);
     assert(tail == 4096U);
     assert(omnia_radio_pace_read_len(tail, 16384U) == 4096U);
+}
+
+static void test_pace_hysteresis(void)
+{
+    const size_t ring_cap = 1536U * 1024U;
+    const size_t target = OMNIA_RADIO_PACE_MP3_TARGET_BYTES;
+    const size_t resume = OMNIA_RADIO_PACE_MP3_RESUME_BYTES;
+    omnia_radio_pace_gate_t gate;
+    omnia_radio_pace_gate_init(&gate);
+
+    assert(omnia_radio_pace_gate_step(&gate, 0U, target));
+    assert(omnia_radio_pace_gate_step(&gate, target - 1U, target));
+    assert(!omnia_radio_pace_gate_step(&gate, target, target));
+    assert(gate.paused);
+    /* После первого освободившегося байта пауза не снимается. */
+    assert(!omnia_radio_pace_gate_step(&gate, target - 1U, target));
+    assert(!omnia_radio_pace_gate_step(&gate, resume + 1U, target));
+    /* Ровно 992 KiB — нижний порог гистерезиса, чтение разрешено. */
+    assert(omnia_radio_pace_gate_step(&gate, resume, target));
+    assert(!gate.paused);
+
+    /* Освободившиеся 32 KiB забираются двумя обычными пачками по 16 KiB. */
+    size_t used = resume;
+    size_t room = omnia_radio_pace_ring_free(ring_cap - used, used, target);
+    size_t len = omnia_radio_pace_read_len(room, 16384U);
+    assert(room == 32U * 1024U && len == 16384U);
+    used += len;
+    assert(omnia_radio_pace_gate_step(&gate, used, target));
+    room = omnia_radio_pace_ring_free(ring_cap - used, used, target);
+    len = omnia_radio_pace_read_len(room, 16384U);
+    assert(room == 16384U && len == 16384U);
+    used += len;
+    assert(used == target);
+    assert(!omnia_radio_pace_gate_step(&gate, used, target));
+
+    /* FLAC/Opus/Vorbis: target_fill=0 отключает гейт даже на полном кольце. */
+    assert(omnia_radio_pace_gate_step(&gate, ring_cap, 0U));
+    assert(!gate.paused);
+    gate.paused = true;
+    omnia_radio_pace_gate_init(&gate);
+    assert(!gate.paused);
+    assert(omnia_radio_pace_gate_step(NULL, ring_cap, target));
 }
 
 static void test_redirect_loop_detection(void)
@@ -207,11 +243,12 @@ int main(void)
     assert(OMNIA_RADIO_PACE_DELAY_MS == 1U);
     test_socket_read_len();
     test_ring_fill_target();
+    test_pace_hysteresis();
     test_redirect_loop_detection();
     test_conn_confirm();
     test_finite_stall_pause();
     test_live_rebuf_watchdog();
-    puts("[OK] Radio 16 KB reads + ring fill target (MP3 320 KiB) + "
+    puts("[OK] Radio 16 KB reads + MP3/AAC 1024 KiB ceiling + 32 KiB hysteresis + "
          "redirect loop detection + Auto-Heal confirm + finite stall pause + 10s live REBUF watchdog");
     return 0;
 }
