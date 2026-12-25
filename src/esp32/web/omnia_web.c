@@ -1974,7 +1974,7 @@ esp_err_t omnia_web_start(void)
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты.
      * Запас сохранён под будущие маршруты. */
-    config.max_uri_handlers  = 48;   /* +3 /api/dlna + 7 /dlna/* (раздел 5.4a) */
+    config.max_uri_handlers  = 48;   /* +3 к /api/dlna и 7 маршрутов под /dlna/ (раздел 5.4a) */
 
     /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
     if (tone_queue == NULL) {
@@ -2069,7 +2069,7 @@ esp_err_t omnia_web_start(void)
     ESP_LOGI(TAG, "Web-UI: маршрутов %u, лимит %u", (unsigned)registered,
              (unsigned)config.max_uri_handlers);
 
-    /* DLNA DMR: маршруты /dlna/* и NVS-флаги. Задача SSDP стартует только при
+    /* DLNA DMR: маршруты под /dlna/ и NVS-флаги. Задача SSDP стартует только при
      * dlna_en = 1 (раздел 5.4a.3). Ошибка DLNA не останавливает Web-UI. */
     const esp_err_t dlna_http_err = omnia_dlna_http_register(s_server);
     if (dlna_http_err != ESP_OK) {
