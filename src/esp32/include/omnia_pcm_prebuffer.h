@@ -39,7 +39,7 @@ extern "C" {
  * пользователем пресету (600/1500/2500 мс): принудительное занижение
  * стартового порога до 600 мс (старый «быстрый старт» с флагом
  * первичного открытия) убрано — быстрый FLAC-декодер и расширенное
- * TCP-окно (sdkconfig LWIP_TCP_WND_DEFAULT=131072, LWIP_WND_SCALE=y, RCV_SCALE=2)
+ * TCP-окно (sdkconfig LWIP_TCP_WND_DEFAULT=32768, LWIP_WND_SCALE off, RCV_SCALE=0)
  * набирают 1500/2500 мс за доли секунды, без стартового провала u=1 через 1.5 с после запуска. */
 #define OMNIA_PCM_PREBUFFER_FAST_MS         600U
 #define OMNIA_PCM_PREBUFFER_BALANCED_MS     1500U

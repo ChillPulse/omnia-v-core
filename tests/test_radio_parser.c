@@ -519,16 +519,33 @@ static void test_progressive_m4a_mp4_content_types(void)
     }
     /* Расширения .m4a/.mp4/.m4b распознаются даже при application/octet-stream. */
     assert(omnia_radio_mp4_is_m4a("application/octet-stream", "http://nas/song.m4a"));
-    assert(omnia_radio_mp4_is_m4a("application/octet-stream", "http://nas/album.mp4?dlna=1"));
+    assert(omnia_radio_mp4_is_m4a("application/octet-stream", "http://nas/album.mp4?token=1"));
     assert(omnia_radio_mp4_is_m4a("", "http://nas/audio.m4b"));
     assert(!omnia_radio_mp4_is_m4a("audio/mpeg", "http://nas/stream.mp3"));
     assert(!omnia_radio_mp4_is_m4a("video/webm", "http://nas/clip.webm"));
     puts("[OK] Progressive M4A/MP4: audio/mp4, audio/x-m4a, application/mp4, video/mp4, URL suffixes");
 }
 
+static void test_finite_eof_policies(void)
+{
+    /* Естественный EOF конечного трека: 2xx + чистый FIN + принятое аудио. */
+    assert(omnia_radio_is_natural_http_eof(true, 200, 0, true));
+    assert(!omnia_radio_is_natural_http_eof(false, 200, 0, true));
+    assert(!omnia_radio_is_natural_http_eof(true, 200, -1, true));
+    assert(!omnia_radio_is_natural_http_eof(true, 200, 0, false));
+    assert(!omnia_radio_is_natural_http_eof(true, 404, 0, true));
+    /* Конечный трек никогда не уходит в Auto-Heal; бесконечный поток — да. */
+    assert(!omnia_radio_should_autoheal_on_eof(true, true, 0, true));
+    assert(!omnia_radio_should_autoheal_on_eof(true, true, -1, true));
+    assert(omnia_radio_should_autoheal_on_eof(false, true, 0, true));
+    assert(omnia_radio_should_autoheal_on_eof(false, false, -1, true));
+    puts("[OK] finite-track EOF gate: natural EOF and no Auto-Heal for files");
+}
+
 int main(void)
 {
     puts("=== Internet radio parser safety tests ===");
+    test_finite_eof_policies();
     test_bounded_status_copy();
     test_http_headers();
     test_text_plain_body_classification();

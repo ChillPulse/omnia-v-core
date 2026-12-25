@@ -65,11 +65,10 @@ bool omnia_radio_favorites_set_star(omnia_radio_favorites_t *favorites,
  * (переполнение/не URL). */
 int omnia_radio_favorites_url_key(const char *url, char *out, size_t cap);
 
-/* Признак временной DLNA-ссылки для сохранения в радио-плейлист. Это чистая
- * проверка без ESP-IDF: локальный IPv4 с явным эфемерным портом (>=1024) или
- * явный DLNA-маркер в URL. Обычные веб-станции и IPv6 не затрагиваются.
- * Активный DLNA URI и source:"dlna" проверяются отдельно в web-слое. */
-bool omnia_radio_favorites_url_is_temporary_dlna(const char *url);
+/* Признак временной локальной потоковой ссылки (http://<lan-ip>:<ephemeral>/...)
+ * для сохранения в радио-плейлист. Чистая проверка без ESP-IDF: локальный IPv4
+ * с явным эфемерным портом (>=1024). Обычные веб-станции и IPv6 не затрагиваются. */
+bool omnia_radio_favorites_url_is_temporary_stream(const char *url);
 
 /* Индекс записи с тем же нормализованным ключом, -1 — не найдено
  * (сравниваются ключи обеих сторон; чистая функция, лок у caller). */

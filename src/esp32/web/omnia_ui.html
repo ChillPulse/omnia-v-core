@@ -708,7 +708,7 @@
         <div class="note" id="srcNote">Web-радио и DLNA</div>
         <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
           <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
-          <button type="button" data-net-mode="dlna" aria-pressed="false" title="DLNA-рендерер OMNIA V-CORE: виден BubbleUPnP / Hi-Fi Cast / Symfonium">DLNA</button>
+          <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
         </div>
       </div>
     </div>
@@ -1493,38 +1493,8 @@ function applyNetMode(mode){
   });
   updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
 }
-/* Явный ручной выбор режима пользователем в Web-UI:
- * - при выборе DLNA мягко (fade-out) останавливаем текущее веб-радио, чтобы
- *   эфир не продолжал играть, и переводим сервер в режим DLNA;
- * - при возврате к Web-радио отпускаем DLNA на сервере. */
-function selectNetMode(mode){
-  const next = mode === "dlna" ? "dlna" : "radio";
-  applyNetMode(next);
-  if (next === "dlna") {
-    if (typeof api === "function") {
-      void api("/api/radio", {action: "stop", soft: true, enter_dlna: true}, 15000)
-        .then(() => { if (typeof radioRefresh === "function") return radioRefresh(); })
-        .catch(() => {});
-    }
-  } else {
-    if (typeof api === "function") {
-      void api("/api/radio", {action: "yield_dlna"}, 15000).catch(() => {});
-    }
-  }
-}
-/* Серверный net_mode (/api/state: "dlna" — DLNA-трек в эфире) применяем
- * только на переходе radio<->dlna: иначе кадр 1 Гц забивал бы ручной
- * выбор кнопки. DLNA Play переключает источник сам (soft-switch). */
-let serverNetMode = null;
-function syncNetModeFromState(){
-  const mode = state ? state.net_mode : null;
-  if (mode !== "dlna" && mode !== "radio") return;
-  const was = serverNetMode;
-  serverNetMode = mode;
-  if (was === mode) return;   /* сервер не менялся: ручной выбор не трогаем */
-  applyNetMode(mode);         /* переход: DLNA Play -> dlna, веб-радио -> radio */
-}
-
+/* DLNA в этой сборке — заглушка (disabled): ручной выбор режима недоступен,
+ * сервер всегда работает в режиме веб-радио. */
 function updateSourceNote(srcId){
   const active = SRC_DESC[srcId] ? srcId : "esp32";
   if ($("srcNote")) $("srcNote").textContent = SRC_DESC[active];
@@ -1568,10 +1538,6 @@ function renderSrc(){
       };
     }
     box.appendChild(b);
-  });
-  document.querySelectorAll("#netModeBtns button").forEach(b => {
-    if (b.disabled) return;
-    b.onclick = () => selectNetMode(b.dataset.netMode || "radio");
   });
   updateSourceNote(state ? state.source : "esp32");
 }
@@ -1618,7 +1584,6 @@ function fmtTemp(c10){
 
 function render(){
   if (!state) return;
-  syncNetModeFromState();   /* DLNA Play мог переключить NETWORK·DLNA */
   const on = state.online;
   renderHeader();
 
@@ -2226,13 +2191,7 @@ function radioIsHttpUrl(value){
   try { const u = new URL(value); return u.protocol === "http:" || u.protocol === "https:"; }
   catch(e){ return false; }
 }
-const RADIO_DLNA_SAVE_TITLE = "Локальный трек DLNA нельзя сохранить как радиостанцию";
-function radioNetModeDlna(){
-  return typeof netMode !== "undefined" && netMode === "dlna";
-}
-function radioDlnaSource(data){
-  return !!(data && (data.source === "dlna" || data.net_mode === "dlna" || data.dlna === true));
-}
+const RADIO_TEMP_SAVE_TITLE = "Временная локальная ссылка нельзя сохранить как радиостанцию";
 function radioLocalIpv4Ephemeral(value){
   try {
     const u = new URL(value);
@@ -2248,43 +2207,18 @@ function radioLocalIpv4Ephemeral(value){
       (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
   } catch(e){ return false; }
 }
-function radioTemporaryDlnaUrl(value){
+/* Временная потоковая ссылка http://<lan-ip>:<ephemeral-port>/... — не веб-станция. */
+function radioTemporaryStreamUrl(value){
   const raw = String(value || "");
   if (!radioIsHttpUrl(raw)) return false;
-  /* Отдельный токен DLNA, а не подстрока в имени веб-станции. */
-  if (/(?:^|[\/\?&#=])dlna(?:$|[\/\?&#=])/i.test(raw)) return true;
   return radioLocalIpv4Ephemeral(raw);
 }
-function radioDlnaCurrentUrl(url, data){
-  const d = data || radioData;
-  /* Для identity нужен именно текущий URL кадра, а не fallback к прошлому
-   * radioLastSelection: иначе пустой DLNA-режим может блокировать веб-станцию. */
-  const current = d ? (d.requested_url || d.url || "") : "";
-  return !!(current && radioDlnaSource(d) &&
-    radioLufsKey(url) === radioLufsKey(current));
+/* Добавление такой ссылки в плейлист запрещено; удаление уже сохранённой — нет. */
+function radioSaveBlocked(url){
+  return radioTemporaryStreamUrl(url);
 }
-function radioDlnaSaveBlocked(url, data){
-  const d = data || radioData || {};
-  return radioNetModeDlna() || radioDlnaSource(d) ||
-    radioTemporaryDlnaUrl(url) || radioDlnaCurrentUrl(url, d);
-}
-function radioSourceForUrl(url, data){
-  const d = data || radioData || {};
-  if (radioTemporaryDlnaUrl(url)) return "dlna";
-  /* Не используем один только netMode здесь: radioPlay сразу создаёт
-   * connecting-объект, а ручной выбор режима может ещё не синхронизироваться.
-   * Сервер независимо проверяет активный DLNA URI. */
-  if (radioDlnaCurrentUrl(url, d)) return "dlna";
-  return "radio";
-}
-function radioIsDlnaPlaylistEntry(item){
-  if (!item) return false;
-  if (item.source === "dlna" || item.net_mode === "dlna" || item.dlna === true ||
-      radioTemporaryDlnaUrl(item.url)) return true;
-  const d = radioData || {};
-  const current = d.requested_url || d.url || "";
-  return !!(current && (radioNetModeDlna() || radioDlnaSource(d)) &&
-    radioLufsKey(item.url) === radioLufsKey(current));
+function radioIsTemporaryPlaylistEntry(item){
+  return !!item && radioTemporaryStreamUrl(item.url);
 }
 function radioIcon(text, label, action){
   const button = document.createElement("button");
@@ -2386,13 +2320,13 @@ function radioUpdateSelection(){
   }
   const now = $("radioNowAdd");
   const saved = !!urlKey && radioFavorites.some(item => radioLufsKey(item.url) === urlKey);
-  /* DLNA запрещает только добавление. Уже сохранённую запись можно по-прежнему
-   * удалить этим же тумблером (и из меню плейлиста). */
-  const dlnaBlocked = !saved && radioDlnaSaveBlocked(url, data);
+  /* Временные ссылки запрещают только добавление. Уже сохранённую запись можно
+   * по-прежнему удалить этим же тумблером (и из меню плейлиста). */
+  const tempBlocked = !saved && radioSaveBlocked(url);
   now.textContent = saved ? "✓" : "+";
-  now.disabled = !radioIsHttpUrl(url) || dlnaBlocked;
+  now.disabled = !radioIsHttpUrl(url) || tempBlocked;
   now.setAttribute("aria-pressed", saved ? "true" : "false");
-  now.title = dlnaBlocked ? RADIO_DLNA_SAVE_TITLE :
+  now.title = tempBlocked ? RADIO_TEMP_SAVE_TITLE :
     (saved ? "Убрать из плейлиста" : "Добавить в плейлист");
   now.setAttribute("aria-label", now.title);
   /* LUFS-бейдж рядом со слайдером: показывает АКТИВНУЮ калибровку станции
@@ -2454,7 +2388,6 @@ function radioMakeEntry(name, detail, url, ctx){
 }
 async function radioPlay(url, name, save){
   if (!radioIsHttpUrl(url)){ toast("Нужен URL HTTP или HTTPS", "bad"); return; }
-  const sourceData = radioData;
   radioLastSelection = {url, name};
   radioData = {state:"connecting", station:name, title:"", url:url,
     codec:"", bitrate_kbps:0, bits_per_sample:0, sample_rate_hz:0,
@@ -2467,7 +2400,6 @@ async function radioPlay(url, name, save){
   if (shownMuted) sendMute(false);
   try {
     const request = {action:"play", url:url, station:name, save:!!save};
-    if (radioSourceForUrl(url, sourceData) === "dlna") request.source = "dlna";
     await api("/api/radio", request, 15000);
     $("radioNote").textContent = "Подключаемся: " + name;
     await radioRefresh();
@@ -3091,7 +3023,6 @@ async function radioFavoriteAdd(name, url){
   try {
     const request = {action:"add",
       name: radioClip(name, 95) || "Интернет-радио", url: radioClip(url, 1023)};
-    if (radioSourceForUrl(url) === "dlna") request.source = "dlna";
     const r = await api("/api/radio/favorites", request);
     /* Немедленное обновление вкладки «Плейлист»: после добавления список
      * и строки Поиска (+/✓) перерисовываются из свежего GET. */
@@ -3471,10 +3402,10 @@ $("radioNowAdd").onclick = async () => {
   const saved = radioFavorites.find(item =>
     radioLufsKey(item.url) === radioLufsKey(url));
   if (saved) {
-    /* Удаление существующей записи не является сохранением DLNA-потока. */
+    /* Удаление существующей записи не является сохранением временной ссылки. */
     await radioFavoriteRemove(saved.url);
   } else {
-    if (radioDlnaSaveBlocked(url, data)) return;
+    if (radioSaveBlocked(url)) return;
     const name = data.station ||
       (radioLastSelection ? radioLastSelection.name : "") || "Интернет-радио";
     await radioFavoriteAdd(name, url);
@@ -3637,7 +3568,7 @@ function radioLufsScanNext(){
     return;
   }
   const s = st.list[st.i];
-  if (radioIsDlnaPlaylistEntry(s)) { radioLufsScanAdvance(); return; }
+  if (radioIsTemporaryPlaylistEntry(s)) { radioLufsScanAdvance(); return; }
   st.startedAt = Date.now();
   st.playAt = 0;            /* отсчёт окон — с нового playing этой станции */
   void radioPlay(s.url, s.name, false);
@@ -3667,9 +3598,9 @@ async function radioLufsScanStart(){
   /* Охват скана (UX-пакет): по умолчанию — только неоткалиброванные. */
   const scope = ($("radioScanScope") && $("radioScanScope").value) ||
     "uncalibrated";
-  /* Временные DLNA-ссылки не являются веб-станциями: даже если такая запись
+  /* Временные локальные ссылки не являются веб-станциями: даже если такая запись
    * уже есть в плейлисте, сканер не запускает её и не помечает недоступной. */
-  const candidates = radioFavorites.filter(s => !radioIsDlnaPlaylistEntry(s));
+  const candidates = radioFavorites.filter(s => !radioIsTemporaryPlaylistEntry(s));
   const list = scope === "all" ? candidates.slice()
     : candidates.filter(s => !lufsCalibrated(s.lufs));
   if (!list.length){ toast("Нет веб-станций для сканирования", "good"); return; }
@@ -3723,7 +3654,7 @@ function radioLufsScanTick(){
   if (!st) return;
   const s = st.list[st.i];
   if (!s) return;
-  if (radioIsDlnaPlaylistEntry(s)) { radioLufsScanAdvance(); return; }
+  if (radioIsTemporaryPlaylistEntry(s)) { radioLufsScanAdvance(); return; }
   const now = Date.now();
   const d = radioData || {};
   const curKey = radioLufsKey(d.requested_url || d.url || "");

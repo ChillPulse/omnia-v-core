@@ -1339,9 +1339,9 @@ esp_err_t omnia_radio_favorites_store_add(const char *name, const char *url,
         omnia_radio_favorites_store_unlock();
         return ESP_OK;
     }
-    /* Не сохраняем временные DLNA-потоки как веб-радио. Это только add:
-     * remove/rename/star и удаление старых записей остаются свободными. */
-    if (omnia_radio_favorites_url_is_temporary_dlna(url)) {
+    /* Не сохраняем временные локальные потоковые ссылки как веб-радио. Это только
+     * add: remove/rename/star и удаление старых записей остаются свободными. */
+    if (omnia_radio_favorites_url_is_temporary_stream(url)) {
         omnia_radio_favorites_store_unlock();
         return ESP_ERR_INVALID_ARG;
     }

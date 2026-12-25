@@ -50,18 +50,6 @@ REQUIRED_IN_EXT_RAM = (
     "s_order_file",                   # образ radio-order-N.bin
     "s_chunk",                        # буфер компакции 32 КиБ записи слота
     "s_delta_record",                 # запись radio-delta.log, 512 Б
-    "s_dlna_body",                    # тело SOAP DLNA, 8 КиБ
-    "s_dlna_xml",                     # description.xml DLNA
-    "s_dlna_resp",                    # ответ SOAP DLNA, 8 КиБ
-    "s_dlna_current_uri",             # текущий URI трека DLNA
-    "s_dlna_current_meta",            # DIDL-Lite текущего трека
-    "s_dlna_next_uri",                # следующий URI (SetNextAVTransportURI)
-    "s_dlna_next_meta",               # DIDL-Lite следующего трека
-    "s_dlna_title",                   # заголовок трека из DIDL
-    "s_dlna_artist",                  # исполнитель из DIDL
-    "s_dlna_radio_status",            # статус радио для монитора DLNA
-    "s_ssdp_rx",                      # входящий SSDP-пакет
-    "s_ssdp_tx",                      # исходящий SSDP-пакет
     "s_radio_favorites_post_body",    # 128 КиБ: тело POST /favorites/import
     "s_radio_get_workspace",          # workspace обработчиков радио
     "s_worker",                       # radio_worker_buffers_t

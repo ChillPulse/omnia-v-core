@@ -1174,57 +1174,46 @@ vm.runInContext(`(async () => {
   assert.ok(toasts.some(t => t.msg.includes('Не откалибровалась')),
     'real timeout after measurement still reports the skip');
 
-  /* DLNA/Web-radio separation: additions are restricted, removals are not. */
-  const dlnaUrl = 'http://192.168.1.50:8080/track.mp3';
-  const activeDlnaUrl = 'https://dlna.example/current-track';
-  netMode = 'dlna';
-  radioData = {state:'playing', station:'DLNA', url:dlnaUrl, requested_url:dlnaUrl};
+  /* Временные локальные потоковые ссылки (http://<lan-ip>:<ephemeral>/...):
+   * добавление запрещено, удаление уже сохранённой записи — нет. */
+  const tempUrl = 'http://192.168.1.50:8080/track.mp3';
+  const webUrl = 'https://web.example/live';
+  assert.equal(radioSaveBlocked(tempUrl), true, 'ephemeral LAN stream cannot be saved');
+  assert.equal(radioSaveBlocked(webUrl), false, 'ordinary web station can be saved');
+  assert.equal(radioSaveBlocked('https://radio.example/dlna/track'), false,
+    'DLNA-looking path token no longer blocks a public station');
+  radioData = {state:'playing', station:'Temp', url:tempUrl, requested_url:tempUrl};
   radioFavorites = [];
   radioUpdateSelection();
-  assert.equal($('radioNowAdd').disabled, true, 'DLNA now-playing cannot be added');
+  assert.equal($('radioNowAdd').disabled, true, 'temporary stream now-playing cannot be added');
   assert.equal($('radioNowAdd').title,
-    'Локальный трек DLNA нельзя сохранить как радиостанцию');
-
-  netMode = 'radio';
-  radioData = {state:'playing', station:'DLNA', source:'dlna',
-    url:activeDlnaUrl, requested_url:activeDlnaUrl};
-  radioUpdateSelection();
-  assert.equal($('radioNowAdd').disabled, true,
-    'active DLNA source/URI disables saving without relying on netMode');
-  netMode = 'dlna'; // стальной режим не должен помечать другую веб-станцию
-  assert.equal(radioSourceForUrl('https://web.example/new'), 'radio');
-  assert.equal(radioSourceForUrl(activeDlnaUrl), 'dlna');
+    'Временная локальная ссылка нельзя сохранить как радиостанцию');
 
   radioData = {state:'playing', station:'Web', source:'radio',
-    url:'https://web.example/live', requested_url:'https://web.example/live'};
-  radioFavorites = [{name:'Web', url:'https://web.example/live', lufs:127}];
+    url:webUrl, requested_url:webUrl};
+  radioFavorites = [{name:'Web', url:webUrl, lufs:127}];
   radioUpdateSelection();
   assert.equal($('radioNowAdd').disabled, false, 'ordinary Web radio stays removable');
 
-  /* An already-saved local DLNA entry remains removable through the same button. */
-  netMode = 'dlna';
-  radioData = {state:'playing', station:'DLNA', source:'dlna',
-    url:dlnaUrl, requested_url:dlnaUrl};
-  radioFavorites = [{name:'Local DLNA', url:dlnaUrl, lufs:127}];
+  /* An already-saved temporary entry remains removable through the same button. */
+  radioData = {state:'playing', station:'Temp', url:tempUrl, requested_url:tempUrl};
+  radioFavorites = [{name:'Local stream', url:tempUrl, lufs:127}];
   radioUpdateSelection();
-  assert.equal($('radioNowAdd').disabled, false, 'existing DLNA entry can be removed');
+  assert.equal($('radioNowAdd').disabled, false, 'existing temporary entry can be removed');
   assert.equal($('radioNowAdd').title, 'Убрать из плейлиста');
   const originalFavoriteRemove = radioFavoriteRemove;
   let removedUrl = '';
   radioFavoriteRemove = async url => { removedUrl = url; return true; };
   await $('radioNowAdd').onclick();
-  assert.equal(removedUrl, dlnaUrl, 'DLNA restriction does not block remove');
+  assert.equal(removedUrl, tempUrl, 'temporary-stream restriction does not block remove');
   radioFavoriteRemove = originalFavoriteRemove;
 
-  /* The availability + LUFS scanner skips both local and active DLNA entries,
-   * including entries that were saved before this restriction was introduced. */
-  netMode = 'radio';
-  radioData = {state:'playing', station:'DLNA', source:'dlna',
-    url:activeDlnaUrl, requested_url:activeDlnaUrl};
+  /* The availability + LUFS scanner skips temporary local stream entries. */
+  radioData = {state:'playing', station:'Web', source:'radio',
+    url:webUrl, requested_url:webUrl};
   radioFavorites = [
-    {name:'Web', url:'https://web.example/live', lufs:127},
-    {name:'Local DLNA', url:dlnaUrl, lufs:127},
-    {name:'Active DLNA', url:activeDlnaUrl, lufs:127}
+    {name:'Web', url:webUrl, lufs:127},
+    {name:'Local stream', url:tempUrl, lufs:127}
   ];
   radioDeadUrls.clear();
   $('radioLufsSw').checked = true;
@@ -1236,13 +1225,15 @@ vm.runInContext(`(async () => {
   radioPlay = async () => {};
   await radioLufsScanStart();
   assert.equal(radioLufsScanState.list.length, 1,
-    'scanner excludes temporary and active DLNA entries');
-  assert.equal(radioLufsScanState.list[0].url, 'https://web.example/live');
-  assert.equal(radioDeadUrls.has(dlnaUrl), false,
-    'skipped DLNA entry is never marked as a dead Web station');
+    'scanner excludes temporary local stream entries');
+  assert.equal(radioLufsScanState.list[0].url, webUrl);
+  assert.equal(radioDeadUrls.has(tempUrl), false,
+    'skipped temporary entry is never marked as a dead Web station');
   if (typeof clearInterval === 'function') clearInterval(radioLufsScanState.timer);
   radioLufsScanState = null;
   radioPlay = originalRadioPlay;
+  console.log('[OK] temporary local stream save restriction, deletion exception and scanner exclusions');
+
   console.log('[OK] DLNA save restriction, deletion exception and scanner exclusions');
 
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / единый сканер «Доступность + LUFS» (охват, правило завершения, мгновенный trim), логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 5 кнопок (4 транспорта + ✓/+), двухколоночная карточка >480px, бесконечный поиск, marquee, таймер сна');
@@ -1254,8 +1245,8 @@ vm.runInContext(`(async () => {
  * ========================================================================== */
 {
   /* --- Статика разметки/CSS --- */
-  assert(!/<button[^>]*data-net-mode="dlna"[^>]*(\bdisabled\b|class="[^"]*\bstub\b)/.test(html),
-    'DLNA net-mode button is enabled (no disabled/stub)');
+  assert(/<button[^>]*data-net-mode="dlna"[^>]*class="stub"[^>]*disabled/.test(html),
+    'DLNA net-mode button is the disabled stub (as in 5933d82)');
   assert(html.includes('.radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0'),
     'subrow is flex with gap 6px');
   assert(/\.radio-entry-url\{[^}]*flex:1 1 auto;min-width:0;overflow:hidden/.test(html),
@@ -1277,63 +1268,19 @@ vm.runInContext(`(async () => {
     'page track stops above the Up button');
   assert(html.includes('enhanceFastScrolls();'), 'fastscroll init call exists');
   assert(html.includes('function makeFastScroll('), 'makeFastScroll factory exists');
-  assert(html.includes('function syncNetModeFromState()'), 'netMode sync exists');
-  assert(html.includes('state.net_mode'), 'UI consumes state.net_mode');
-  assert(html.includes('applyNetMode(mode)'), 'DLNA soft-switch applied from state');
 
-  /* --- NetMode: серверный soft-switch + ручной выбор --- */
+  /* --- NetMode: в этой сборке DLNA — заглушка, режим всегда «Web-радио» --- */
   const nmStart = html.indexOf('const SRC = [');
   const nmEnd = html.indexOf('function renderHeader()', nmStart);
   assert(nmStart > 0 && nmEnd > nmStart, 'netMode slice found');
   vm.runInContext(html.slice(nmStart, nmEnd), context);
   assert.equal(vm.runInContext('netMode', context), 'radio', 'netMode starts radio');
-  vm.runInContext('state = {source:"esp32", net_mode:"dlna"};', context);
-  vm.runInContext('syncNetModeFromState();', context);
-  assert.equal(vm.runInContext('netMode', context), 'dlna',
-    'DLNA Play frame switches UI to NETWORK·DLNA');
-  assert.equal($('srcCurrent').textContent, 'NETWORK · DLNA',
-    'collapsed source line shows DLNA');
-  /* Тот же серверный режим следующим кадром не должен откатывать ручной выбор. */
-  vm.runInContext('applyNetMode("radio"); syncNetModeFromState();', context);
-  assert.equal(vm.runInContext('netMode', context), 'radio',
-    'manual choice survives repeated dlna frames');
-  /* Переход сервера dlna -> radio возвращает UI в радио. */
-  vm.runInContext('applyNetMode("dlna");', context);
-  vm.runInContext('state = {source:"esp32", net_mode:"radio"};', context);
-  vm.runInContext('syncNetModeFromState();', context);
-  assert.equal(vm.runInContext('netMode', context), 'radio',
-    'server transition back to radio restores radio mode');
-  assert.equal($('srcCurrent').textContent, 'NETWORK · Web-радио');
-
-  /* Ручной выбор NETWORK·DLNA мягко глушит веб-радио (stop + soft + enter_dlna),
-   * возврат к Web-радио отпускает DLNA (yield_dlna); applyNetMode() запросов не шлёт. */
-  vm.runInContext(`
-    var __netCalls = [];
-    var __origApi = typeof api === "function" ? api : null;
-    var __origRefresh = typeof radioRefresh === "function" ? radioRefresh : null;
-    api = (url, body) => { __netCalls.push({url, body}); return Promise.resolve({ok:true}); };
-    radioRefresh = () => Promise.resolve();
-  `, context);
-  vm.runInContext('applyNetMode("dlna");', context);
-  assert.equal(vm.runInContext('__netCalls.length', context), 0,
-    'applyNetMode stays pure (no network side effects)');
-  vm.runInContext('selectNetMode("dlna");', context);
-  assert.equal(vm.runInContext('netMode', context), 'dlna');
-  assert.equal(vm.runInContext('__netCalls.length', context), 1,
-    'manual selectNetMode("dlna") sends one /api/radio request');
-  assert.equal(vm.runInContext('__netCalls[0].url', context), '/api/radio');
-  const body0 = vm.runInContext('__netCalls[0].body', context);
-  assert.equal(body0.action, 'stop');
-  assert.equal(body0.soft, true);
-  assert.equal(body0.enter_dlna, true);
-  vm.runInContext('selectNetMode("radio");', context);
-  assert.equal(vm.runInContext('netMode', context), 'radio');
-  assert.equal(vm.runInContext('__netCalls.length', context), 2,
-    'manual selectNetMode("radio") sends yield_dlna');
-  const body1 = vm.runInContext('__netCalls[1].body', context);
-  assert.equal(body1.action, 'yield_dlna');
-  vm.runInContext('api = __origApi; radioRefresh = __origRefresh;', context);
-  console.log('[OK] netMode: soft-switch NETWORK·DLNA по кадру состояния, ручной выбор с soft-stop и yield_dlna');
+  vm.runInContext('applyNetMode("radio");', context);
+  assert.equal($('srcCurrent').textContent, 'NETWORK · Web-радио',
+    'collapsed source line shows Web-радио');
+  assert.equal(vm.runInContext('typeof selectNetMode', context), 'undefined',
+    'DLNA mode switching is not wired in this build');
+  console.log('[OK] netMode: DLNA disabled stub, режим Web-радио');
 
   /* --- Fastscroll: wrap, геометрия бегунка, drag, smooth-toggle --- */
   const origAdd = Element.prototype.addEventListener;

@@ -6,8 +6,8 @@
 уже существующий сгенерированный sdkconfig (idf.py) или sdkconfig.esp32s3_omnia
 (PlatformIO) имеет приоритет над sdkconfig.defaults. Поэтому при обновлении
 репозитория без удаления старого sdkconfig новое значение
-CONFIG_LWIP_TCP_WND_DEFAULT=131072 (и CONFIG_LWIP_WND_SCALE=y,
-CONFIG_LWIP_TCP_RCV_SCALE=2, CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64) молча
+CONFIG_LWIP_TCP_WND_DEFAULT (закреплено 32768, WND_SCALE выключен,
+CONFIG_LWIP_TCP_RCV_SCALE=0, CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64) молча
 игнорировалось, и в собранной прошивке оставалось tcp rx win: 32768.
 
 Скрипт вызывается из корневого CMakeLists.txt до project(omnia-v-core) (вне
@@ -24,6 +24,15 @@ import sys
 
 DEFAULT_ASSIGN_RE = re.compile(r"^\s*(CONFIG_[A-Za-z0-9_]+)=(.*)\s*$")
 UNSET_RE = re.compile(r"^\s*#\s*(CONFIG_[A-Za-z0-9_]+)\s+is\s+not\s+set\s*$")
+
+# Закреплённое TCP-окно lwIP: эти значения фиксирует скрипт, а не только
+# sdkconfig.defaults. Расхождение в defaults — ошибка сборки (rc=2), а не тихая
+# подмена. CONFIG_LWIP_WND_SCALE должен быть выключен («is not set»).
+PINNED_VALUES = {
+    "CONFIG_LWIP_TCP_WND_DEFAULT": "32768",
+    "CONFIG_LWIP_TCP_RCV_SCALE": "0",
+}
+PINNED_UNSET = ("CONFIG_LWIP_WND_SCALE",)
 
 
 def parse_defaults(path):
@@ -61,6 +70,7 @@ def sync_file(target_path, defaults_items, check_only=False):
     lines = raw_text.splitlines()
     defaults_map = dict(defaults_items)
     seen_keys = set()
+    # PINNED_UNSET: сгенерированный sdkconfig не должен включать масштабирование окна.
     changes = []
     out_lines = []
 
@@ -69,6 +79,10 @@ def sync_file(target_path, defaults_items, check_only=False):
         m_assign = DEFAULT_ASSIGN_RE.match(stripped)
         if m_assign:
             key, old_val = m_assign.group(1), m_assign.group(2).strip()
+            if key in PINNED_UNSET and old_val != "n":
+                changes.append(f"{key}: {old_val} -> unset (pinned)")
+                out_lines.append(f"# {key} is not set")
+                continue
             if key in defaults_map:
                 want_val = defaults_map[key]
                 seen_keys.add(key)
@@ -136,6 +150,17 @@ def main(argv=None):
     if not defaults_items:
         print(f"sync_esp32_sdkconfig: в {args.defaults} нет CONFIG_*-параметров", file=sys.stderr)
         return 2
+    defaults_map = dict(defaults_items)
+    for key, want in PINNED_VALUES.items():
+        if defaults_map.get(key) != want:
+            print(f"sync_esp32_sdkconfig: {key} в {args.defaults} должен быть {want}, "
+                  f"сейчас {defaults_map.get(key)!r}", file=sys.stderr)
+            return 2
+    for key in PINNED_UNSET:
+        if key in defaults_map:
+            print(f"sync_esp32_sdkconfig: {key} закреплён как выключенный и не может быть "
+                  f"задан в {args.defaults}", file=sys.stderr)
+            return 2
 
     dirty_files = 0
     for target in args.targets:

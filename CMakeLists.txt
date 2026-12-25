@@ -7,7 +7,7 @@ endif()
 
 # Синхронизация уже сгенерированного sdkconfig / sdkconfig.esp32s3_omnia с
 # sdkconfig.defaults ДО project(): kconfgen в ESP-IDF отдаёт приоритет старому
-# sdkconfig, из-за чего CONFIG_LWIP_TCP_WND_DEFAULT=131072 и CONFIG_LWIP_WND_SCALE=y
+# sdkconfig, из-за чего CONFIG_LWIP_TCP_WND_DEFAULT=32768 (закреплено) и LWIP_WND_SCALE выключен
 # из sdkconfig.defaults могли молча игнорироваться (оставалось tcp rx win 32768).
 # Сборка bootloader (-DBOOTLOADER_BUILD=1) сюда не заходит.
 if(NOT BOOTLOADER_BUILD)

@@ -736,25 +736,10 @@ static bool favorites_ascii_equal_ci(const char *text, const char *word,
     return true;
 }
 
-/* DLNA-маркер — отдельный токен в URL (/dlna/..., ?source=dlna и т.п.),
- * а не просто подстрока в имени обычной радиостанции. */
-static bool favorites_url_has_dlna_marker(const char *url, size_t len)
-{
-    for (size_t i = 0U; i + 4U <= len; ++i) {
-        if (!favorites_ascii_equal_ci(url + i, "dlna", 4U)) continue;
-        const bool left_ok = (i == 0U) || url[i - 1U] == '/' ||
-            url[i - 1U] == '?' || url[i - 1U] == '&' ||
-            url[i - 1U] == '#' || url[i - 1U] == '=';
-        const size_t after = i + 4U;
-        const bool right_ok = (after == len) || url[after] == '/' ||
-            url[after] == '?' || url[after] == '&' || url[after] == '#' ||
-            url[after] == '=';
-        if (left_ok && right_ok) return true;
-    }
-    return false;
-}
-
-bool omnia_radio_favorites_url_is_temporary_dlna(const char *url)
+/* Временный локальный поток: http(s) на локальный IPv4 с эфемерным портом
+ * (>=1024), например http://192.168.x.y:53xxx/... Такие ссылки живут только
+ * на время контроллера и в плейлист радио не сохраняются. */
+bool omnia_radio_favorites_url_is_temporary_stream(const char *url)
 {
     if (!url || !url[0]) return false;
     const size_t len = strlen(url);
@@ -766,7 +751,6 @@ bool omnia_radio_favorites_url_is_temporary_dlna(const char *url)
     } else {
         return false;
     }
-    if (favorites_url_has_dlna_marker(url, len)) return true;
 
     const char *authority = url + scheme_len;
     const char *authority_end = authority;
@@ -808,7 +792,7 @@ bool omnia_radio_favorites_url_is_temporary_dlna(const char *url)
     }
     if (octet_count != 4U) return false;
 
-    /* Без явного порта это обычный HTTP(S)-адрес, не эфемерный DLNA-поток. */
+    /* Без явного порта это обычный HTTP(S)-адрес, не эфемерный локальный поток. */
     if (host_end >= authority_end || host_end + 1 >= authority_end) return false;
     const char *port = host_end + 1;
     unsigned port_value = 0U;
