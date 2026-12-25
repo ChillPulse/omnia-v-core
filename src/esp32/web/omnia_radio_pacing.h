@@ -16,6 +16,7 @@
 #ifndef OMNIA_RADIO_PACING_H
 #define OMNIA_RADIO_PACING_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -67,6 +68,15 @@ static inline size_t omnia_radio_pace_read_len(size_t ring_free,
         return 0U;
     }
     return (ring_free >= max_read_bytes) ? max_read_bytes : ring_free;
+}
+
+/* Временный timeout non-blocking HTTP/TLS read — не FIN и не ошибка
+ * соединения. errno должен быть снят сразу после read; caller очищает его
+ * перед вызовом, чтобы старое значение не маскировало реальный EOF. */
+static inline bool omnia_radio_read_would_block(int read_result, int error_number)
+{
+    return read_result <= 0 &&
+        (error_number == EAGAIN || error_number == EWOULDBLOCK);
 }
 
 /* Состояние гейта принадлежит одной radio-сессии (run_station), а не этому

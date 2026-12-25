@@ -1060,12 +1060,14 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('note_playback_health', run)
         self.assertIn('playback_healthy', radio)
         self.assertIn('compressed_ring_used', radio)
-        # EAGAIN — продолжение чтения, а не break: первый виток ветки
-        # таймаута завершается continue до проверки стоппа.
+        # EAGAIN/EWOULDBLOCK — продолжение чтения, а не break: первый виток
+        # ветки таймаута завершается continue до проверки стоппа.
         read_loop = run[run.index('esp_http_client_read('):
                         run.index('esp_http_client_cleanup(client)')]
-        self.assertIn('if (n == -ESP_ERR_HTTP_EAGAIN)', read_loop)
-        self.assertLess(read_loop.index('if (n == -ESP_ERR_HTTP_EAGAIN)'),
+        timeout_branch = 'if (n == -ESP_ERR_HTTP_EAGAIN ||'
+        self.assertIn(timeout_branch, read_loop)
+        self.assertIn('omnia_radio_read_would_block(n, read_errno)', read_loop)
+        self.assertLess(read_loop.index(timeout_branch),
                         read_loop.index('note_playback_health(&healthy_since_us'))
         self.assertIn('RADIO_HTTP_STALL_TIMEOUT_US', read_loop)
         self.assertIn('нет входных данных дольше 8 с', run)

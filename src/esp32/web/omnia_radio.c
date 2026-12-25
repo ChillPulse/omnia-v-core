@@ -2,6 +2,7 @@
 #include "omnia_radio.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -3016,10 +3017,13 @@ static bool hls_http_get(const char *url, uint32_t generation,
                         break;
                     }
                     s_diag_sock_state = "READ";
+                    errno = 0;
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
                         (int)sizeof(s_worker.http_read_scratch));
-                    if (n == -ESP_ERR_HTTP_EAGAIN) {
+                    const int read_errno = errno;
+                    if (n == -ESP_ERR_HTTP_EAGAIN ||
+                        omnia_radio_read_would_block(n, read_errno)) {
                         /* read-timeout 1 с: сервер молчит — ждём дальше,
                          * но не дольше stall-таймаута потока (на паузе или
                          * конечном треке при бэкпрешере/буфере таймер паузируется). */
@@ -3818,10 +3822,13 @@ static void run_station(const radio_cmd_t *cmd)
                         wait_notified = false;
                     }
                     s_diag_sock_state = "READ";
+                    errno = 0;
                     const int n = esp_http_client_read(
                         client, (char *)s_worker.http_read_scratch,
                         (int)read_len);
-                    if (n == -ESP_ERR_HTTP_EAGAIN) {
+                    const int read_errno = errno;
+                    if (n == -ESP_ERR_HTTP_EAGAIN ||
+                        omnia_radio_read_would_block(n, read_errno)) {
                         /* Аудит §3.6 (P1): таймаут чтения 1000 мс (пауза
                          * сервера/TLS-фрагментация) — рабочее состояние чтения,
                          * НЕ сетевая ошибка. Фатально только молчание дольше

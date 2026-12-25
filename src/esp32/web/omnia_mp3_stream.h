@@ -26,8 +26,10 @@ static inline uint32_t omnia_mp3_id3v2_size(const uint8_t *data, size_t len)
 {
     if (!data || len < RADIO_ID3V2_HEADER_BYTES) return 0U;
     if (data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0U;
-    if (data[3] != 3U && data[3] != 4U) return 0U;      /* ID3v2.3 / ID3v2.4 */
-    if (data[3] == 3U) {
+    if (data[3] < 2U || data[3] > 4U) return 0U;        /* ID3v2.2–ID3v2.4 */
+    if (data[3] == 2U) {
+        if ((data[5] & 0x3FU) != 0U) return 0U;         /* v2.2: 6 зарезерв. бит */
+    } else if (data[3] == 3U) {
         if ((data[5] & 0x1FU) != 0U) return 0U;         /* v2.3: 5 зарезерв. бит */
     } else if ((data[5] & 0x0FU) != 0U) {
         return 0U;                                      /* v2.4: 4 зарезерв. бит */
