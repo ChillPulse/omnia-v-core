@@ -101,6 +101,9 @@ void      omnia_audio_pcm_stream_reset(bool accept_writes);
 void      omnia_audio_pcm_mark_eof(void);
 void      omnia_audio_pcm_release_eof_gate(void);
 bool      omnia_audio_pcm_is_buffering(void);
+/* Неблокирующая проверка PCM-гейта (0-тиковый trylock): false — лок занят,
+ * out_buffering не изменён (вызывающий может взять кэшированное значение). */
+bool      omnia_audio_pcm_is_buffering_try(bool *out_buffering);
 /* Текущее заполнение PCM-кольца в стерео-кадрах (диагностика buffering-стадий). */
 size_t    omnia_audio_pcm_filled_frames(void);
 /* Настраиваемый стартовый/восстановительный порог PCM-буфера (600/1500/2500 мс)

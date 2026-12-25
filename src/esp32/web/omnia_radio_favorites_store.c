@@ -1518,17 +1518,19 @@ esp_err_t omnia_radio_favorites_store_set_trim(const char *url, int8_t half_db)
      * sidecar — на lufs_save/lufs_load параллельного сохранения списка. */
     omnia_radio_favorites_store_lock();
     esp_err_t result = ESP_ERR_NOT_FOUND;
-    for (size_t i = 0U; i < s_favorites.count; ++i) {
-        if (strcmp(s_favorites.items[i].url, url) != 0) continue;
-        if (s_favorites.items[i].lufs_trim_half_db == half_db) {
+    /* Ищем запись по нормализованному URL (http/https эквивалентны, хост в
+     * нижнем регистре, без хвостового '/') — та же нормализация, что и в
+     * lufs_trim_lookup() и хранении плейлиста. */
+    const int idx = omnia_radio_favorites_find_url(&s_favorites, url);
+    if (idx >= 0 && (size_t)idx < s_favorites.count) {
+        if (s_favorites.items[idx].lufs_trim_half_db == half_db) {
             result = ESP_OK;
         } else {
-            s_favorites.items[i].lufs_trim_half_db = half_db;
+            s_favorites.items[idx].lufs_trim_half_db = half_db;
             /* Компактная запись (≤9 КиБ): переживает стриминг, в отличие от
              * полного перезаписа списка на 1024 станции. */
             result = lufs_save();
         }
-        break;
     }
     omnia_radio_favorites_store_unlock();
     return result;

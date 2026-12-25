@@ -2293,9 +2293,10 @@ function radioUpdateSelection(){
   const sid = data.station_id ||
     (state && state.radio && state.radio.station_id) ||
     stationIdFor(url);
+  const urlKey = radioLufsKey(url);
   for (const row of document.querySelectorAll(".radio-entry")){
-    const selected = !!url &&
-      (row.dataset.stationId === sid || row.dataset.url === url);
+    const selected = !!urlKey &&
+      (row.dataset.stationId === sid || radioLufsKey(row.dataset.url) === urlKey);
     const playing = selected && radioData && radioData.state === "playing";
     row.classList.toggle("is-playing", !!playing);
     row.classList.toggle("is-selected", selected && !playing);
@@ -2324,7 +2325,7 @@ function radioUpdateSelection(){
     }
   }
   const now = $("radioNowAdd");
-  const saved = radioFavorites.some(item => item.url === url);
+  const saved = !!urlKey && radioFavorites.some(item => radioLufsKey(item.url) === urlKey);
   /* Настоящий тумблер (Б7): «+» — нет в плейлисте; яркий акцентный «✓» —
    * есть; кнопка НЕ блокируется, повторное нажатие снимает станцию. */
   now.textContent = saved ? "✓" : "+";
@@ -2445,6 +2446,7 @@ async function radioRefresh(){
       };
       if (noteByState[radioData.state]) $('radioNote').textContent = noteByState[radioData.state];
     }
+    if (radioData && radioData.state === "playing") radioApplyLufsFrame(radioData);
     render();
   } catch(e){ /* отдельный запрос статуса не влияет на управление DSP */ }
 }
@@ -2456,25 +2458,52 @@ async function radioRefresh(){
 /* Ключ станции для поправки: без схемы, нижний регистр хоста, без «/» в конце. */
 function radioLufsKey(url){
   let raw = String(url || "").trim();
+  if (!raw) return "";
+  const isHttp = /^http:\/\//i.test(raw);
+  const isHttps = /^https:\/\//i.test(raw);
   try {
     const u = new URL(raw);      /* host уже в нижнем регистре, порт по умолчанию снят */
     raw = u.host + u.pathname + u.search;
   } catch(e){
     raw = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
-    raw = raw.replace(/^[^\/?#]*/, h => h.toLowerCase());
+    raw = raw.replace(/^[^\/?#]*/, h => {
+      let lh = h.toLowerCase();
+      if (isHttp && /:80$/.test(lh)) lh = lh.slice(0, -3);
+      else if (isHttps && /:443$/.test(lh)) lh = lh.slice(0, -4);
+      return lh;
+    });
   }
   return raw.replace(/\/+$/, "");
 }
 /* Поправка активной станции из кадра (WS и HTTP /api/state): trim != 127 —
- * сразу в локальную запись плейлиста, без ожидания перезагрузки списка или
- * сброса во Flash. Работает и вне сканера, и при точном 0.0 дБ. */
+ * строго при непустом radio.lufs_url, чей нормализованный ключ совпадает с
+ * нормализованным URL текущей отмеченной/играющей станции, и только когда
+ * станция уже вошла в playing. Работает и вне сканера, и при точном 0.0 дБ. */
 function radioApplyLufsFrame(live){
+  if (!live || typeof live !== "object") return;
   const trim = live.lufs;
-  if (typeof trim !== "number" || trim === LUFS_UNCAL || !live.url) return;
-  const key = radioLufsKey(live.url);
+  if (typeof trim !== "number" || !isFinite(trim) || trim === LUFS_UNCAL) return;
+  const lufsUrl = typeof live.lufs_url === "string" ? live.lufs_url.trim() : "";
+  if (!lufsUrl) return;
+  const lufsKey = radioLufsKey(lufsUrl);
+  if (!lufsKey) return;
+  if (typeof live.url === "string" && live.url.trim() && radioLufsKey(live.url) !== lufsKey) return;
+  const curUrl = (radioData && (radioData.requested_url || radioData.url)) ||
+    (radioLastSelection && radioLastSelection.url) ||
+    (state && state.radio && state.radio.url) || "";
+  const curKey = radioLufsKey(curUrl);
+  if (!curKey || lufsKey !== curKey) return;
+  if (live.station_id && radioData && radioData.station_id &&
+      live.station_id !== radioData.station_id) return;
+  const enteredPlaying = live.state
+    ? (live.state === "playing" &&
+       (!radioData || !radioData.state ||
+        radioData.state === "playing" || radioData.state === "buffering"))
+    : !!(radioData && radioData.state === "playing");
+  if (!enteredPlaying) return;
   let changed = false;
   for (const item of radioFavorites){
-    if (radioLufsKey(item.url) !== key || item.lufs === trim) continue;
+    if (radioLufsKey(item.url) !== lufsKey || item.lufs === trim) continue;
     item.lufs = trim;
     changed = true;
   }
@@ -2485,14 +2514,20 @@ function radioApplyLufsFrame(live){
 }
 function radioApplyFrame(frame){
   const live = frame && frame.radio;
-  if (live) radioApplyLufsFrame(live);
-  if (!live || !live.state || !radioData) return;   /* light-срез, нет связи с DSP */
-  const url = radioData.requested_url || radioData.url || "";
-  const shown = radioData.station_id || (url ? stationIdFor(url) : "");
-  if ((live.station_id || "") !== shown || live.state === radioData.state) return;
-  radioData = Object.assign({}, radioData, {state: live.state,
-    error: live.state === "error" ? radioData.error : ""});
-  void radioRefresh();   /* смена состояния: дотянуть трек, формат, текст ошибки */
+  if (!live || !live.state) return;   /* light-срез, нет связи с DSP */
+  let needRefresh = false;
+  if (radioData){
+    const url = radioData.requested_url || radioData.url || "";
+    const shown = radioData.station_id || (url ? stationIdFor(url) : "");
+    if ((live.station_id || "") === shown && live.state !== radioData.state){
+      radioData = Object.assign({}, radioData, {state: live.state,
+        station_id: live.station_id || radioData.station_id,
+        error: live.state === "error" ? radioData.error : ""});
+      needRefresh = true;
+    }
+  }
+  radioApplyLufsFrame(live);
+  if (needRefresh) void radioRefresh();   /* смена состояния: дотянуть трек, формат, текст ошибки */
 }
 /* Последний УДАЧНО загруженный объект плейлиста: transient-сбой сети
  * (null/пустой ответ) НЕ перезаписывает его — список не «исчезает» и не
@@ -3616,7 +3651,9 @@ function radioLufsScanTick(){
   if (!s) return;
   const now = Date.now();
   const d = radioData || {};
-  const isCurrent = (d.requested_url || d.url || "") === s.url;
+  const curKey = radioLufsKey(d.requested_url || d.url || "");
+  const scanKey = radioLufsKey(s.url);
+  const isCurrent = !!curKey && !!scanKey && curKey === scanKey;
   if (isCurrent && d.state === "playing" && !st.playAt) st.playAt = now;
   const elapsed = now - st.startedAt;
   const connectTimedOut = !st.playAt && elapsed > lufsStationLimitMs();

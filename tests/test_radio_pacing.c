@@ -131,6 +131,76 @@ static void test_conn_confirm(void)
     assert(!omnia_radio_conn_confirm_step(NULL, 10U, 1U, true));
 }
 
+static void test_finite_stall_pause(void)
+{
+    /* Пользовательская пауза всегда паузирует 8-с таймер простоя. */
+    assert(omnia_radio_stall_timer_should_pause(true, false, false, 0U));
+    assert(omnia_radio_stall_timer_should_pause(true, true, false, 0U));
+    assert(omnia_radio_stall_timer_should_pause(true, false, true, 5000U));
+
+    /* Конечный трек (DLNA / .m4a / .mp4): паузируем при бэкпрешере/WAIT/full
+     * ring либо при уже накопленных PCM-кадрах (проигрывание буфера). */
+    assert(omnia_radio_stall_timer_should_pause(false, true, true, 0U));
+    assert(omnia_radio_stall_timer_should_pause(false, true, false, 1U));
+    assert(omnia_radio_stall_timer_should_pause(false, true, true, 24000U));
+
+    /* Конечный трек реально завис: не пауза, кольцо не ждёт, PCM пуст -> не паузируем. */
+    assert(!omnia_radio_stall_timer_should_pause(false, true, false, 0U));
+
+    /* Живой эфир (!finite_track) без паузы: бэкпрешер/PCM>0 НЕ должны прятать
+     * реальный 8-с обрыв входа (у живого эфира свой 10-с REBUF watchdog). */
+    assert(!omnia_radio_stall_timer_should_pause(false, false, true, 50000U));
+    assert(!omnia_radio_stall_timer_should_pause(false, false, false, 24000U));
+    assert(!omnia_radio_stall_timer_should_pause(false, false, false, 0U));
+}
+
+static void test_live_rebuf_watchdog(void)
+{
+    assert(OMNIA_RADIO_SOCKET_RCVTIMEO_MAX_MS <= 4000U);
+    assert(OMNIA_RADIO_LIVE_REBUF_STALL_TIMEOUT_US == (10LL * 1000000LL));
+
+    const int64_t t0 = 1000000LL;
+    omnia_radio_rebuf_wd_t wd;
+    omnia_radio_rebuf_wd_init(&wd, t0);
+
+    /* Обычная играющая станция (не REBUF) — не взводится. */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, false, 0U, false, t0));
+    assert(!wd.active);
+
+    /* Уже игравшая живая станция упала в REBUF (PCM == 0): старт отсчёта 10 с. */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 1000000LL));
+    assert(wd.active);
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 10999999LL));
+
+    /* Ровно 10 с подряд без единого нового байта и при PCM == 0 -> СРАБАТЫВАЕТ! */
+    assert(omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 11000000LL));
+
+    /* Пришёл 1 новый байт из сокета -> таймер сбрасывается! */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, true, t0 + 11500000LL));
+    assert(!wd.active);
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 11600000LL));
+    assert(wd.active);
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 21500000LL));
+    assert(omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 21600000LL));
+
+    /* Появился PCM > 0 -> таймер сбрасывается! */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 128U, false, t0 + 22000000LL));
+    assert(!wd.active);
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 23000000LL));
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 32999999LL));
+    assert(omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 33000000LL));
+
+    /* Конечный трек (DLNA / .m4a) НИКОГДА не рвётся этим watchdog'ом. */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, true, true, true, 0U, false, t0 + 40000000LL));
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, true, true, true, 0U, false, t0 + 60000000LL));
+
+    /* Ещё не игравшая (!was_playing) или на паузе (paused) — не срабатывает. */
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, false, true, 0U, false, t0 + 70000000LL));
+    assert(!omnia_radio_rebuf_wd_step(&wd, false, false, false, true, 0U, false, t0 + 90000000LL));
+    assert(!omnia_radio_rebuf_wd_step(&wd, true, false, true, true, 0U, false, t0 + 100000000LL));
+    assert(!omnia_radio_rebuf_wd_step(&wd, true, false, true, true, 0U, false, t0 + 120000000LL));
+}
+
 int main(void)
 {
     assert(OMNIA_RADIO_PACE_MIN_BYTES == 1024U);
@@ -139,7 +209,9 @@ int main(void)
     test_ring_fill_target();
     test_redirect_loop_detection();
     test_conn_confirm();
+    test_finite_stall_pause();
+    test_live_rebuf_watchdog();
     puts("[OK] Radio 16 KB reads + ring fill target (MP3 320 KiB) + "
-         "redirect loop detection + Auto-Heal confirm");
+         "redirect loop detection + Auto-Heal confirm + finite stall pause + 10s live REBUF watchdog");
     return 0;
 }

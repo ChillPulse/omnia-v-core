@@ -80,6 +80,8 @@ typedef struct {
     char custom_name[OMNIA_RADIO_STATION_CAP];
     char custom_url_json[OMNIA_RADIO_URL_CAP * 2U];
     char custom_name_json[OMNIA_RADIO_STATION_CAP * 6U];
+    omnia_web_radio_snapshot_t web_snap;
+    char lufs_url_json[OMNIA_WEB_STATE_LUFS_URL_CAP * 2U];
     /* Два экранированных URL по 2048 + прочие поля не влезали в 6144. */
     char body[8192];
 } radio_get_workspace_t;
@@ -579,35 +581,26 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
     omnia_wifi_reason_text(wifi.last_disconnect_reason, reason_text, sizeof(reason_text));
     json_escape(reason_text, reason_json, sizeof(reason_json));
 
-    /* Аудит §7.2: идентичность активной станции для /api/state (свежая ветка
-     * только — офлайн-срез её не тянет). Статические буферы: httpd-стек не
-     * должен нести копию 1.4 КБ структуры состояния. URL для state намеренно
-     * обрезан до 320 Б (полная копия — в /api/radio): это fallback подсветки,
-     * а авторитетный ключ — station_id (16 hex). Worst-case JSON state ≈1.7 КБ
-     * < 2048 (иначе snprintf вернёт обрезку и state уйдёт в 503). */
-    static EXT_RAM_BSS_ATTR char radio_requested_raw[320];
-    static EXT_RAM_BSS_ATTR char radio_requested_json[640];
-    static EXT_RAM_BSS_ATTR char radio_station_id[OMNIA_STATION_ID_CAP];
-    omnia_radio_get_identity(radio_requested_raw, sizeof(radio_requested_raw),
-                             radio_station_id, sizeof(radio_station_id));
-    json_escape(radio_requested_raw, radio_requested_json,
-                sizeof(radio_requested_json));
-
-    /* Этап 2.1: битность/битрейт активного эфира для «Сейчас играет»
-     * и бейджа в полном статусе (малый срез light их не несёт), а также
-     * состояние эфира: суффикс под названием станции меняется с каждым
-     * WS-кадром, не дожидаясь опроса /api/radio. Буфер вынесен
-     * в статик PSRAM (omnia_web_build_state вызывается только из задачи httpd
-     * — напрямую в h_state и через httpd_queue_work в WS), чтобы не класть
-     * ~2.5 КБ omnia_radio_status_t на 8-КБ стек httpd. */
-    static EXT_RAM_BSS_ATTR omnia_radio_status_t radio_status;
-    omnia_radio_get_status(&radio_status);
+    /* Неблокирующий снимок состояния радио для /api/state и WS-кадра статуса:
+     * omnia_radio_get_web_snapshot() читает компактный кэш короткой критической
+     * секцией без ожидания сетевой задачи радио и без блокировки на g_ring_lock.
+     * Форматирование объекта "radio":{...,"lufs":%d,"lufs_url":"%s"} выполняет
+     * чистая функция omnia_web_format_radio_json() (omnia_web_api.c). Буферы
+     * статические в Octal PSRAM — 8-КБ стек httpd не растёт. */
+    static EXT_RAM_BSS_ATTR omnia_web_radio_snapshot_t radio_snap;
+    static EXT_RAM_BSS_ATTR char radio_json[1280];
+    omnia_web_radio_snapshot_init(&radio_snap);
+    omnia_radio_get_web_snapshot(&radio_snap);
+    if (omnia_web_format_radio_json(&radio_snap, radio_json, sizeof(radio_json)) < 0) {
+        omnia_web_radio_snapshot_init(&radio_snap);
+        (void)omnia_web_format_radio_json(&radio_snap, radio_json, sizeof(radio_json));
+    }
     const char *wifi_state = wifi_state_name(wifi.state);
     /* Режим NETWORK для UI: DLNA владеет текущим эфиром, только если
      * активный запрошенный URL радио — именно трек DLNA (SetAVTransportURI).
      * Веб-станция по URL не совпадёт — UI покажет Web-радио. */
     const char *net_mode = (omnia_dlna_active() &&
-                            omnia_dlna_is_current(radio_status.requested_url))
+                            omnia_dlna_is_current(radio_snap.requested_url))
                                ? "dlna"
                                : "radio";
     int n;
@@ -625,7 +618,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             "\"uptime_s\":%lu},"
             "\"tone\":{\"active\":%s,\"remaining_s\":%lu},"
             "\"mclk\":{\"known\":%s,\"on\":%s},"
-            "\"radio\":{\"station_id\":\"%s\",\"url\":\"%s\",\"bits_per_sample\":%u,\"bitrate_kbps\":%u,\"state\":\"%s\",\"lufs\":%d},"
+            "%s,"
             "\"wifi\":{\"state\":\"%s\",\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\","
             "\"rssi\":%d,\"ip\":\"%s\",\"sta_connected\":%s,"
             "\"last_disconnect_reason\":%u,\"last_disconnect_text\":\"%s\"},\"net_mode\":\"%s\"}",
@@ -657,11 +650,7 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
             (unsigned long)omnia_tone_remaining_s(),
             mclk_known ? "true" : "false",
             st.mclk_en ? "true" : "false",
-            radio_station_id, radio_requested_json,
-            (unsigned)radio_status.bits_per_sample,
-            (unsigned)radio_status.bitrate_kbps,
-            radio_state_name(radio_status.state),
-            (int)omnia_radio_lufs_report_half_db(),
+            radio_json,
             wifi_state, ap_ssid, sta_ssid, (int)wifi.rssi, ip,
             wifi.sta_connected ? "true" : "false",
             (unsigned)wifi.last_disconnect_reason, reason_json, net_mode);
@@ -1340,6 +1329,13 @@ static esp_err_t h_radio_get(httpd_req_t *req)
 {
     radio_get_workspace_t *w = &s_radio_get_workspace;
     omnia_radio_get_status(&w->status);
+    omnia_radio_get_web_snapshot(&w->web_snap);
+    const int lufs_half_db = (int)omnia_web_radio_lufs_report(
+        true, w->web_snap.lufs_half_db != (int8_t)OMNIA_WEB_LUFS_UNCAL,
+        w->web_snap.lufs_half_db, w->web_snap.lufs_url, w->web_snap.requested_url);
+    const char *lufs_url_src =
+        (lufs_half_db != OMNIA_WEB_LUFS_UNCAL) ? w->web_snap.lufs_url : "";
+    json_escape(lufs_url_src, w->lufs_url_json, sizeof(w->lufs_url_json));
     json_escape(w->status.station, w->station, sizeof(w->station));
     json_escape(w->status.title, w->title, sizeof(w->title));
     json_escape(w->status.error, w->error, sizeof(w->error));
@@ -1359,12 +1355,14 @@ static esp_err_t h_radio_get(httpd_req_t *req)
         "\"requested_url\":\"%s\",\"station_id\":\"%s\","
         "\"codec\":\"%s\",\"bitrate_kbps\":%u,\"bits_per_sample\":%u,"
         "\"sample_rate_hz\":%lu,"
-        "\"content_type\":\"%s\",\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
+        "\"content_type\":\"%s\",\"lufs\":%d,\"lufs_url\":\"%s\","
+        "\"custom_url\":\"%s\",\"custom_name\":\"%s\"}",
         radio_state_name(w->status.state), w->station, w->title, w->error,
         w->url, w->requested_url, w->status.station_id, w->codec,
         (unsigned)w->status.bitrate_kbps,
         (unsigned)w->status.bits_per_sample,
         (unsigned long)w->status.sample_rate_hz, w->content_type,
+        lufs_half_db, w->lufs_url_json,
         w->custom_url_json, w->custom_name_json);
     return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)
                                                 : send_err(req, OMNIA_WEB_ERR_AT32);

@@ -138,7 +138,8 @@ const context = vm.createContext({
   syncItems: () => {
     items = vm.runInContext('radioFavorites.map(s => ({...s}))', context);
   },
-  setServerLufs: lufs => { for (const s of items) s.lufs = lufs; }
+  setServerLufs: lufs => { for (const s of items) s.lufs = lufs; },
+  setRadio: r => { radio = r; }
 });
 vm.runInContext('let radioData = null, radioLastSelection = null, radioFavorites = [];', context);
 const start = html.indexOf('/* ---------- Web-радио:');
@@ -1038,18 +1039,56 @@ vm.runInContext(`(async () => {
     'button hides when nothing to reset');
 
 
-  /* ===== п.6: кадр статуса → поправка в локальную запись сразу ===== */
-  radioFavorites = [{name:'Frm', url:'https://Frame.Example:443/live/', starred:false, lufs:127}];
+  /* ===== п.6: кадр статуса → поправка в локальную запись строго по URL и playing ===== */
+  radioFavorites = [
+    {name:'Frm', url:'https://Frame.Example:443/live/', starred:false, lufs:127},
+    {name:'Other', url:'https://other.example/live/', starred:false, lufs:127}
+  ];
   radioFavoritesLoaded = true;
   radioFavoritesRender();
   radioData = {state:'playing', station:'Frm', url:'https://frame.example/live',
-    requested_url:'https://frame.example/live'};
+    requested_url:'https://frame.example/live', station_id:'frm-id'};
   radioUpdateSelection();
   assert.equal($('lufsBadge').classList.contains('hide'), true, 'no badge before any trim');
-  /* Другая схема и регистр хоста — тот же ключ станции. Бейдж и строка — сразу. */
-  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'http://FRAME.example/live/',
-    state:'playing', lufs:-6}});
-  assert.equal(radioFavorites[0].lufs, -6, 'frame trim written into the local playlist');
+
+  /* Чужой lufs_url не применяется ни к играющей станции, ни к чужой строке. */
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'playing', lufs:-8, lufs_url:'https://other.example/live/'}});
+  assert.equal(radioFavorites[0].lufs, 127, 'foreign lufs_url does not overwrite playing station');
+  assert.equal(radioFavorites[1].lufs, 127, 'foreign lufs_url does not touch other playlist row');
+
+  /* Конфликтующий station_id не применяется даже при совпадающем lufs_url. */
+  radioApplyFrame({state:'ok', radio:{station_id:'other-id', url:'https://frame.example/live',
+    state:'playing', lufs:-7, lufs_url:'https://frame.example/live'}});
+  assert.equal(radioFavorites[0].lufs, 127, 'conflicting station_id rejects lufs frame');
+
+  /* Расхождение live.url и live.lufs_url не применяется. */
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://other.example/live',
+    state:'playing', lufs:-7, lufs_url:'https://frame.example/live'}});
+  assert.equal(radioFavorites[0].lufs, 127, 'mismatched live.url vs live.lufs_url is rejected');
+
+  /* Отсутствующий или пустой lufs_url не применяется. */
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'playing', lufs:-5, lufs_url:''}});
+  assert.equal(radioFavorites[0].lufs, 127, 'empty lufs_url is rejected');
+
+  /* До входа в playing (connecting / buffering / stopped) поправка НЕ применяется. */
+  radioData = {state:'connecting', station:'Frm', url:'https://frame.example/live',
+    requested_url:'https://frame.example/live', station_id:'frm-id'};
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'connecting', lufs:-6, lufs_url:'http://FRAME.example/live'}});
+  assert.equal(radioFavorites[0].lufs, 127, 'connecting state rejects lufs frame');
+
+  radioData = {state:'buffering', station:'Frm', url:'https://frame.example/live',
+    requested_url:'https://frame.example/live', station_id:'frm-id'};
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'buffering', lufs:-6, lufs_url:'http://FRAME.example/live'}});
+  assert.equal(radioFavorites[0].lufs, 127, 'buffering state rejects lufs frame');
+
+  /* Та же схема/регистр/слэш, но уже playing — применяется к строке плейлиста. */
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'playing', lufs:-6, lufs_url:'http://FRAME.example/live'}});
+  assert.equal(radioFavorites[0].lufs, -6, 'frame trim written once entered playing with matching lufs_url');
   assert.ok($('lufsBadge').textContent.includes('-3.0'), 'player badge shows the frame trim');
   assert.equal($('lufsResetAllBtn').textContent, 'Сбросить все (1)', 'N counter updated from frame');
   const findChipF = n => {
@@ -1060,15 +1099,30 @@ vm.runInContext(`(async () => {
   assert.ok(findChipF($('radioFavorites').children[0]).textContent.includes('-3.0'),
     'row chip redraws from the frame');
   /* Точный 0.0 дБ — валидная поправка, а маркер 127 ничего не трогает. */
-  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'https://frame.example/live',
-    state:'playing', lufs:0}});
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'playing', lufs:0, lufs_url:'https://frame.example/live'}});
   assert.equal(radioFavorites[0].lufs, 0, 'exact 0.0 dB is a valid trim');
   assert.ok($('lufsBadge').textContent.includes('0.0'), 'badge shows 0.0 дБ from frame');
   assert.equal($('lufsBadge').classList.contains('hide'), false, '0.0 dB badge visible');
-  radioApplyFrame({state:'ok', radio:{station_id:'x', url:'https://frame.example/live',
-    state:'playing', lufs:127}});
+  radioApplyFrame({state:'ok', radio:{station_id:'frm-id', url:'https://frame.example/live',
+    state:'playing', lufs:127, lufs_url:'https://frame.example/live'}});
   assert.equal(radioFavorites[0].lufs, 0, 'marker 127 in a frame does not clear the trim');
   radioFavoritesRender();
+  /* Дожидаемся фонового radioRefresh() от перехода buffering->playing выше. */
+  for (let i = 0; i < 8; ++i) await settle();
+
+  /* Перезагрузка страницы / radioRefresh() при уже играющей станции с lufs_url. */
+  radioFavorites[0].lufs = 127;
+  syncItems();
+  radioData = null;
+  radioLastSelection = {url:'https://frame.example/live', name:'Frm'};
+  setRadio({state:'playing', station:'Frm', url:'https://frame.example/live',
+    requested_url:'https://frame.example/live', station_id:'frm-id',
+    lufs:-4, lufs_url:'http://FRAME.EXAMPLE:80/live/'});
+  radioFavorites = [{name:'Frm', url:'https://frame.example:443/live/', starred:false, lufs:127}];
+  await radioRefresh();
+  assert.equal(radioFavorites[0].lufs, -4,
+    'radioRefresh() applies lufs when reloaded on an already-playing station');
 
   /* ===== п.6: этапы сканера — подключение и окна замера раздельно ===== */
   radioFavorites = [{name:'Slow', url:'https://slow.example/', starred:false, lufs:127}];

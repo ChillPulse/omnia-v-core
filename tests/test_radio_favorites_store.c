@@ -832,7 +832,12 @@ int main(void)
     assert(omnia_radio_favorites_store_add("Two", "https://two.example/",
                                            &reset_dup) == ESP_OK);
     assert(omnia_radio_favorites_store_set_trim("https://one.example/", 18) == ESP_OK);
-    assert(omnia_radio_favorites_store_set_trim("https://two.example/", -12) == ESP_OK);
+    /* Нормализованное совпадение URL: http вместо https, верхний регистр хоста,
+     * без хвостового '/' обновляет ту же запись плейлиста. */
+    assert(omnia_radio_favorites_store_set_trim("http://ONE.EXAMPLE", 14) == ESP_OK);
+    assert(s_favorites.items[0].lufs_trim_half_db == 14);
+    assert(omnia_radio_favorites_store_set_trim("http://TWO.EXAMPLE///", -12) == ESP_OK);
+    assert(s_favorites.items[1].lufs_trim_half_db == -12);
     favorites_flush_now();
     assert(!s_dirty && !s_lufs_dirty);
 

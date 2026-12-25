@@ -85,6 +85,40 @@ const char *omnia_web_source_name(omnia_i2s_source_t src);
 /* Округление громкости к шагу 0.5 дБ, чтобы слайдер не «дрожал» от float. */
 float omnia_web_round_volume_db(float db);
 
+/* --- Неблокируемый снимок состояния радио и привязка LUFS-сессии --- */
+#define OMNIA_WEB_LUFS_UNCAL         127
+#define OMNIA_WEB_STATE_URL_CAP      256U
+#define OMNIA_WEB_STATE_LUFS_URL_CAP 256U
+
+typedef struct {
+    char     station_id[32];
+    char     url[OMNIA_WEB_STATE_URL_CAP];
+    char     requested_url[OMNIA_WEB_STATE_URL_CAP];
+    char     lufs_url[OMNIA_WEB_STATE_LUFS_URL_CAP];
+    char     state_name[16];
+    uint16_t bitrate_kbps;
+    uint8_t  bits_per_sample;
+    int8_t   lufs_half_db;
+} omnia_web_radio_snapshot_t;
+
+void omnia_web_radio_snapshot_init(omnia_web_radio_snapshot_t *snap);
+/* Нормализация URL потока (http/https эквивалентны, хост в нижнем регистре,
+ * без хвостового '/'). false при пустом/невалидном или не помещающемся URL. */
+bool omnia_web_url_key(const char *url, char *out, size_t cap);
+bool omnia_web_url_keys_equal(const char *a, const char *b);
+/* Возвращает lufs_trim только при активной откалиброванной сессии, чей
+ * нормализованный lufs_url совпадает с нормализованным requested_url;
+ * иначе возвращает OMNIA_WEB_LUFS_UNCAL (127). */
+int8_t omnia_web_radio_lufs_report(bool lufs_session,
+                                   bool lufs_calibrated,
+                                   int8_t lufs_trim,
+                                   const char *lufs_url,
+                                   const char *requested_url);
+/* Формирует JSON-фрагмент \"radio\":{...,\"lufs\":%d,\"lufs_url\":\"%s\"}.
+ * Возвращает длину строки или -1 при ошибке/усечении. */
+int omnia_web_format_radio_json(const omnia_web_radio_snapshot_t *snap,
+                                char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif
