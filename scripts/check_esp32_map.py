@@ -60,6 +60,22 @@ REQUIRED_IN_EXT_RAM = (
     "s_resample_out",                 # выход ресамплера
     "s_lufs_meter",                   # метер BS.1770
     "s_mp4_prog",                     # прогрессивный ISO BMFF демуксер (.m4a/.mp4)
+    # DLNA DMR (раздел 5.4a): буферы > 256 Б — только во внешней RAM.
+    "s_dlna_mailbox",                 # очередь команд (мьютекс, ~1.4 КиБ)
+    "s_dlna_status",                  # кэш статуса для SOAP (~1.4 КиБ)
+    "s_dlna_mbox_local",              # копия очереди в задаче DLNA
+    "s_dlna_work",                    # рабочая копия статуса задачи
+    "s_dlna_radio",                   # omnia_radio_status_t задачи DLNA
+    "s_dlna_snap",                    # снимок радио задачи DLNA
+    "s_dlna_playing_uri",             # URL DLNA-трека, 512 Б
+    "s_dlna_req_url",                 # URL радио для сверки сессии
+    "s_dlna_ssdp_rx",                 # приём SSDP M-SEARCH
+    "s_dlna_ssdp_tx",                 # ответы и NOTIFY SSDP
+    "s_dlna_soap_in",                 # тело SOAP-запроса, 4 КиБ
+    "s_dlna_soap_out",                # ответ SOAP, 2 КиБ
+    "s_dlna_desc",                    # description.xml, 2 КиБ
+    "s_dlna_req",                     # разобранный SOAP-запрос (~1.6 КиБ)
+    "s_dlna_st",                      # снимок статуса для ответа SOAP
 )
 
 SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$.]*$")

@@ -46,6 +46,8 @@
 #include "omnia_radio_parser.h"
 #include "omnia_radio_favorites.h"
 #include "omnia_radio_favorites_store.h"
+#include "omnia_dlna.h"
+#include "omnia_dlna_http.h"
 #include "omnia_pcm_prebuffer.h"
 #include "omnia_lufs.h" /* clamp(user+trim): replaygain текущей станции */
 
@@ -919,6 +921,86 @@ static esp_err_t h_source(httpd_req_t *req)
         omnia_web_save_last_source(s.source);
     }
     return err;
+}
+
+/* Копия строки для JSON: кавычки, обратный слэш и управляющие символы
+ * заменяются пробелом (заголовки из DIDL-Lite не должны ломать ответ). */
+static void dlna_json_text(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0U;
+    for (size_t i = 0U; src[i] != '\0' && o + 1U < cap; ++i) {
+        const unsigned char c = (unsigned char)src[i];
+        dst[o++] = (c < 0x20U || c == '"' || c == '\\') ? ' ' : (char)c;
+    }
+    dst[o] = '\0';
+}
+
+/* GET/POST /api/dlna (раздел 5.4a.3): четыре переключателя и состояние очереди.
+ * POST — CSRF-защищён, тело {\"key\":\"dlna_en\",\"on\":true}. */
+static esp_err_t h_dlna(httpd_req_t *req)
+{
+    if (req->method == HTTP_GET) {
+        omnia_dlna_flags_t f;
+        omnia_dlna_get_flags(&f);
+        omnia_dlna_status_t st;
+        if (!omnia_dlna_status_copy(&st)) memset(&st, 0, sizeof(st));
+        char now_t[OMNIA_DLNA_TITLE_CAP];
+        char next_t[OMNIA_DLNA_TITLE_CAP];
+        dlna_json_text(now_t, sizeof(now_t), st.title);
+        dlna_json_text(next_t, sizeof(next_t), st.next_title);
+        char buf[640];
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":true,\"dlna_en\":%s,\"next_en\":%s,\"takeover_en\":%s,"
+                 "\"vol_en\":%s,\"source_dlna\":%s,\"now_title\":\"%s\","
+                 "\"next_set\":%s,\"next_title\":\"%s\"}",
+                 f.dlna_en ? "true" : "false", f.next_en ? "true" : "false",
+                 f.takeover_en ? "true" : "false", f.vol_en ? "true" : "false",
+                 omnia_dlna_source_active() ? "true" : "false", now_t,
+                 st.next_set ? "true" : "false", next_t);
+        return send_json(req, 200, buf);
+    }
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    char key[24];
+    bool on = false;
+    if (n < 0 || !omnia_dlna_parse_flag_body(body, key, sizeof(key), &on)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    const esp_err_t err = omnia_dlna_set_flag(key, on);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    omnia_ws_notify();
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+/* POST /api/dlna/source {"on":true|false}: выбор источника «DLNA» в блоке
+ * «Источник». Включать можно только при dlna_en = 1 (иначе 409). */
+static esp_err_t h_dlna_source(httpd_req_t *req)
+{
+    char body[OMNIA_WEB_BODY_MAX];
+    const int n = read_body(req, body, sizeof(body));
+    bool on = false;
+    if (n < 0 || !omnia_dlna_parse_on(body, &on)) {
+        return send_err(req, OMNIA_WEB_ERR_RANGE);
+    }
+    if (!check_csrf(req)) {
+        return send_err(req, OMNIA_WEB_ERR_SYNTAX);
+    }
+    omnia_dlna_flags_t f;
+    omnia_dlna_get_flags(&f);
+    if (on && !f.dlna_en) {
+        return send_json(req, 409, "{\"ok\":false,\"error\":\"DLNA_DISABLED\"}");
+    }
+    const esp_err_t err = omnia_dlna_set_source_active(on);
+    if (err != ESP_OK) {
+        return send_err(req, omnia_web_err_from_esp(err));
+    }
+    omnia_ws_notify();
+    return send_json(req, 200, "{\"ok\":true}");
 }
 
 /* GET/POST /api/autoplay (Этап 2.1): переключатель «Автозапуск при
@@ -1892,7 +1974,7 @@ esp_err_t omnia_web_start(void)
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты.
      * Запас сохранён под будущие маршруты. */
-    config.max_uri_handlers  = 40;
+    config.max_uri_handlers  = 48;   /* +3 /api/dlna + 7 /dlna/* (раздел 5.4a) */
 
     /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
     if (tone_queue == NULL) {
@@ -1936,6 +2018,9 @@ esp_err_t omnia_web_start(void)
         { .uri = "/api/source",   .method = HTTP_POST, .handler = h_source,     .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_GET,  .handler = h_autoplay,   .user_ctx = NULL },
         { .uri = "/api/autoplay", .method = HTTP_POST, .handler = h_autoplay,   .user_ctx = NULL },
+        { .uri = "/api/dlna",     .method = HTTP_GET,  .handler = h_dlna,       .user_ctx = NULL },
+        { .uri = "/api/dlna",     .method = HTTP_POST, .handler = h_dlna,       .user_ctx = NULL },
+        { .uri = "/api/dlna/source", .method = HTTP_POST, .handler = h_dlna_source, .user_ctx = NULL },
         { .uri = "/api/diag/uart", .method = HTTP_GET, .handler = h_diag_uart,  .user_ctx = NULL },
         { .uri = "/api/diag/uart", .method = HTTP_POST,.handler = h_diag_uart,  .user_ctx = NULL },
         { .uri = "/api/radio/buffer", .method = HTTP_GET,  .handler = h_radio_buffer, .user_ctx = NULL },
@@ -1983,6 +2068,18 @@ esp_err_t omnia_web_start(void)
     }
     ESP_LOGI(TAG, "Web-UI: маршрутов %u, лимит %u", (unsigned)registered,
              (unsigned)config.max_uri_handlers);
+
+    /* DLNA DMR: маршруты /dlna/* и NVS-флаги. Задача SSDP стартует только при
+     * dlna_en = 1 (раздел 5.4a.3). Ошибка DLNA не останавливает Web-UI. */
+    const esp_err_t dlna_http_err = omnia_dlna_http_register(s_server);
+    if (dlna_http_err != ESP_OK) {
+        ESP_LOGW(TAG, "DLNA: маршруты /dlna/* не зарегистрированы: %s",
+                 esp_err_to_name(dlna_http_err));
+    }
+    const esp_err_t dlna_err = omnia_dlna_init();
+    if (dlna_err != ESP_OK) {
+        ESP_LOGW(TAG, "DLNA: инициализация не удалась: %s", esp_err_to_name(dlna_err));
+    }
 
     /* WS-задачам нужен сервер: привязываем сразу после httpd_start(). */
     omnia_ws_bind(s_server);

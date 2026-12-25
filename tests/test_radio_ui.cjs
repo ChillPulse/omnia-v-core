@@ -62,6 +62,9 @@ const toasts = [];   /* лог toast() для ассертов сообщени�
 /* Журнал api()-вызовов, режим имитации потери связи и перехват обработчиков
  * document/navigator — для тестов устойчивости сканера (п.2 стенда). */
 const apiCalls = [];
+/* Имитация /api/dlna (раздел 5.4a): серверное состояние четырёх переключателей. */
+const dlnaServer = {dlna_en:false, next_en:false, takeover_en:false, vol_en:false,
+  source_dlna:false, now_title:'', next_set:false, next_title:''};
 let apiFailMode = null;            /* 'network' | 'timeout' | null */
 const documentListeners = {};
 const wakeLockEvents = [];
@@ -101,6 +104,17 @@ const context = vm.createContext({
     apiCalls.push(path);
     if (apiFailMode === 'network') throw new Error('нет связи с OMNIA');
     if (apiFailMode === 'timeout') throw new Error('таймаут запроса');
+    if (path === '/api/dlna') {
+      if (body && body.key) dlnaServer[body.key] = !!body.on;
+      /* как в прошивке: выключение dlna_en сбрасывает источник DLNA */
+      if (body && body.key === 'dlna_en' && !body.on) dlnaServer.source_dlna = false;
+      return Object.assign({ok:true}, dlnaServer);
+    }
+    if (path === '/api/dlna/source') {
+      if (body && body.on && !dlnaServer.dlna_en) return {ok:false, error:'DLNA_DISABLED'};
+      dlnaServer.source_dlna = !!(body && body.on);
+      return {ok:true};
+    }
     if (path === '/api/radio/lufs') {
       if (body && typeof body.enabled === 'boolean') lufsEnabled = body.enabled;
       return {ok:true, enabled:lufsEnabled};
@@ -1542,6 +1556,84 @@ async function runScanResilienceTests(){
   console.log('[OK] radio spinlocks: no extra nesting, no logs/alloc/AT32 under portENTER_CRITICAL');
 }
 
+/* ---------- DLNA (раздел 5.4a): видимость карточек и переключателей ---------- */
+async function runDlnaCardTests(){
+  const ctxRun = code => vm.runInContext(code, context);
+  const flush = async () => { for (let i = 0; i < 8; ++i) await context.settle(); };
+  const reset = () => { apiCalls.length = 0; toasts.length = 0; };
+  const radioCard = $('radioCard');
+  const dlnaCard = $('dlnaQueueCard');
+  const dlnaBtn = $('netDlnaBtn');
+  const sw = {dlna_en:$('dlnaEnSw'), next_en:$('dlnaNextSw'), takeover_en:$('dlnaTakeSw'), vol_en:$('dlnaVolSw')};
+
+  /* 1. По умолчанию все переключатели выключены, DLNA-кнопка неактивна, радио-карточка видна. */
+  await ctxRun('dlnaLoad()'); await flush();
+  assert.deepEqual(Object.values(dlnaServer).slice(0, 4), [false, false, false, false],
+    'all four DLNA switches default to off');
+  assert.equal(dlnaBtn.disabled, true, 'DLNA source button disabled while dlna_en = 0');
+  assert.equal(dlnaCard.hidden, true, 'queue card hidden while dlna_en = 0');
+  assert.equal(radioCard.hidden, false, 'radio card visible while dlna_en = 0');
+  console.log('[OK] DLNA defaults: switches off, source button disabled, radio card visible');
+
+  /* 2. Включение dlna_en через карточку настроек: кнопка становится активной. */
+  sw.dlna_en.checked = true;
+  await sw.dlna_en.onchange({target: sw.dlna_en}); await flush();
+  assert.equal(dlnaServer.dlna_en, true, 'dlna_en posted to /api/dlna');
+  assert.equal(dlnaBtn.disabled, false, 'DLNA source button enabled when dlna_en = 1');
+  assert.equal(sw.takeover_en.disabled, false, 'takeover switch usable when dlna_en = 1');
+  assert.equal(radioCard.hidden, false, 'radio card still visible before picking DLNA');
+  console.log('[OK] dlna_en on: source button enabled');
+
+  /* 3. Переключатели независимы: next_en / takeover_en / vol_en не трогают друг друга. */
+  sw.next_en.checked = true;
+  await sw.next_en.onchange({target: sw.next_en}); await flush();
+  assert.deepEqual([dlnaServer.dlna_en, dlnaServer.next_en, dlnaServer.takeover_en, dlnaServer.vol_en],
+    [true, true, false, false], 'next_en independent');
+  sw.vol_en.checked = true;
+  await sw.vol_en.onchange({target: sw.vol_en}); await flush();
+  assert.equal(dlnaServer.vol_en, true, 'vol_en posted');
+  assert.equal(dlnaServer.takeover_en, false, 'takeover untouched by vol_en');
+  console.log('[OK] switches are independent (next_en, vol_en)');
+
+  /* 4. Выбор источника DLNA: радио-карточка скрыта, очередь DLNA видна. */
+  await dlnaBtn.click(); await flush();
+  assert.equal(dlnaServer.source_dlna, true, 'source posted as DLNA');
+  assert.equal(ctxRun('netMode'), 'dlna', 'netMode switches to dlna');
+  assert.equal(radioCard.hidden, true, 'radio card hidden in NETWORK · DLNA');
+  assert.equal(dlnaCard.hidden, false, 'queue card shown in NETWORK · DLNA');
+  assert.equal($('dlnaNext').textContent, 'Не задан — управляется из приложения на телефоне',
+    'next line shows the phone-managed hint when nothing is queued');
+  assert.ok(/PLAYING|PAUSED|STOPPED$/.test($('dlnaNow').textContent), 'now line shows transport status: ' + $('dlnaNow').textContent);
+  console.log('[OK] DLNA source: radio card hidden, queue card shown');
+
+  /* 5. Возврат на Web-радио: карточка очереди скрыта, радио-карточка вернулась. */
+  await $('dlnaBackBtn').click(); await flush();
+  assert.equal(dlnaServer.source_dlna, false, 'source posted back to radio');
+  assert.equal(ctxRun('netMode'), 'radio', 'netMode back to radio');
+  assert.equal(dlnaCard.hidden, true, 'queue card hidden after return to Web-радио');
+  assert.equal(radioCard.hidden, false, 'radio card visible again after return');
+  console.log('[OK] return to Web-радио: radio card restored, queue card hidden');
+
+  /* 6. dlna_en = 0 всегда прячет очередь и отключает кнопку, даже в режиме DLNA. */
+  await dlnaBtn.click(); await flush();
+  sw.dlna_en.checked = false;
+  await sw.dlna_en.onchange({target: sw.dlna_en}); await flush();
+  assert.equal(dlnaCard.hidden, true, 'queue card hidden when dlna_en turned off');
+  assert.equal(radioCard.hidden, false, 'radio card visible when dlna_en turned off');
+  assert.equal(dlnaBtn.disabled, true, 'DLNA button disabled when dlna_en turned off');
+  assert.equal(ctxRun('netMode'), 'radio', 'mode falls back to radio when DLNA disabled');
+  console.log('[OK] dlna_en off: queue card hidden, radio card restored, DLNA disabled');
+
+  /* 7. Серверный отказ при включении источника DLNA при dlna_en = 0 не меняет режим UI. */
+  await dlnaBtn.click(); await flush();
+  assert.equal(dlnaServer.source_dlna, false, 'no DLNA source while dlna_en = 0');
+  assert.equal(ctxRun('netMode'), 'radio', 'UI stays on radio when DLNA disabled');
+  console.log('[OK] DLNA source refused while dlna_en = 0');
+  reset();
+}
+
+
 pendingBlock
   .then(() => runScanResilienceTests())
+  .then(() => runDlnaCardTests())
   .catch(error => { console.error(error); process.exitCode = 1; });
