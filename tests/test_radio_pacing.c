@@ -30,6 +30,26 @@ static void test_socket_read_len(void)
     assert(omnia_radio_pace_read_len(2048U, 1500U) == 1500U);
 }
 
+static void test_http_read_timeout_classification(void)
+{
+    /* Non-blocking HTTP/TLS timeout: повторяем read на той же connection. */
+    assert(omnia_radio_read_would_block(0, EAGAIN));
+    assert(omnia_radio_read_would_block(-1, EAGAIN));
+    assert(omnia_radio_read_would_block(0, EWOULDBLOCK));
+    assert(omnia_radio_read_would_block(-1, EWOULDBLOCK));
+
+    /* EOF, FIN/RST и прочие ошибки не являются временным timeout. */
+    assert(!omnia_radio_read_would_block(0, 0));
+    assert(!omnia_radio_read_would_block(-1, 0));
+    assert(!omnia_radio_read_would_block(0, ECONNRESET));
+    assert(!omnia_radio_read_would_block(-1, ECONNRESET));
+    assert(!omnia_radio_read_would_block(-1, ETIMEDOUT));
+
+    /* Положительный результат — данные получены даже при старом errno. */
+    assert(!omnia_radio_read_would_block(1, EAGAIN));
+    assert(!omnia_radio_read_would_block(4096, EWOULDBLOCK));
+}
+
 static void test_ring_fill_target(void)
 {
     const size_t ring_cap = 1536U * 1024U;
@@ -242,13 +262,15 @@ int main(void)
     assert(OMNIA_RADIO_PACE_MIN_BYTES == 1024U);
     assert(OMNIA_RADIO_PACE_DELAY_MS == 1U);
     test_socket_read_len();
+    test_http_read_timeout_classification();
     test_ring_fill_target();
     test_pace_hysteresis();
     test_redirect_loop_detection();
     test_conn_confirm();
     test_finite_stall_pause();
     test_live_rebuf_watchdog();
-    puts("[OK] Radio 16 KB reads + MP3/AAC 1024 KiB ceiling + 32 KiB hysteresis + "
-         "redirect loop detection + Auto-Heal confirm + finite stall pause + 10s live REBUF watchdog");
+    puts("[OK] Radio 16 KB reads + HTTP/TLS EAGAIN classification + MP3/AAC 1024 KiB ceiling + "
+         "32 KiB hysteresis + redirect loop detection + Auto-Heal confirm + finite stall pause + "
+         "10s live REBUF watchdog");
     return 0;
 }

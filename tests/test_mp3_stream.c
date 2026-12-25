@@ -80,6 +80,13 @@ static void check_id3v2(void)
     hdr[6] = hdr[7] = hdr[8] = hdr[9] = 0;
     assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == RADIO_ID3V2_HEADER_BYTES);
 
+    /* ID3v2.2 uses the same 10-byte header and syncsafe size, with no footer. */
+    hdr[3] = 2; hdr[5] = 0;
+    hdr[6] = 0; hdr[7] = 0; hdr[8] = 7; hdr[9] = 104;   /* payload 1000 Б */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 1000U + 10U);
+    hdr[5] = 0x10;                                  /* зарезерв. бит, не footer */
+    assert(omnia_mp3_id3v2_size(hdr, sizeof(hdr)) == 0);
+
     /* ID3v2.4 c footer (бит 0x10): payload 1000 Б + заголовок + footer. */
     hdr[3] = 4; hdr[5] = 0x10;
     hdr[6] = 0; hdr[7] = 0; hdr[8] = 7; hdr[9] = 104;   /* 7*128+104 = 1000 */
@@ -255,6 +262,6 @@ int main(void)
     check_id3v2();
     check_tolerant_stream();
     puts("[OK] MP3 128–320 kbps / 44.1 & 48 kHz: split frames, wrapped FIFO, no lost frames");
-    puts("[OK] ID3v2: заголовок/размер/footer валидируются, теги любого размера считаются");
+    puts("[OK] ID3v2.2/v2.3/v2.4: заголовок/размер/footer валидируются, теги любого размера считаются");
     puts("[OK] Толерантный MP3: мусор-префикс, ложные синхры, чужой слой, Xing, ID3v1 — без обрыва эфира");
 }
