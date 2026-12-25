@@ -246,7 +246,7 @@ static void test_live_rebuf_watchdog(void)
     assert(!omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 32999999LL));
     assert(omnia_radio_rebuf_wd_step(&wd, false, false, true, true, 0U, false, t0 + 33000000LL));
 
-    /* Конечный трек (DLNA / .m4a) НИКОГДА не рвётся этим watchdog'ом. */
+    /* Конечный трек (файл .m4a) НИКОГДА не рвётся этим watchdog'ом. */
     assert(!omnia_radio_rebuf_wd_step(&wd, false, true, true, true, 0U, false, t0 + 40000000LL));
     assert(!omnia_radio_rebuf_wd_step(&wd, false, true, true, true, 0U, false, t0 + 60000000LL));
 

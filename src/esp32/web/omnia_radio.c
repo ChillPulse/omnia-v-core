@@ -33,26 +33,27 @@
 #include "omnia_diag.h"              /* телеметрия [DIAG]/[DIAG-EVT] в UART */
 #include "omnia_lufs.h"              /* LUFS-автоуровень: K-weighting + trim */
 #include "omnia_web.h"               /* omnia_web_volume_db(): пользовательский ползунок */
-#include "omnia_dlna_parse.h"        /* чистые политики EOF / NVS / Auto-Heal */
 #include "omnia_radio_favorites_store.h" /* trim станции живёт в плейлисте */
 #ifdef ESP_PLATFORM
-#include "omnia_dlna.h"              /* уведомление о естественном EOF трека DLNA */
 #include "sdkconfig.h"
 #include "lwip/opt.h"
 #if !defined(CONFIG_LWIP_TCP_WND_DEFAULT)
 #error "CONFIG_LWIP_TCP_WND_DEFAULT is missing; sync sdkconfig.defaults (scripts/sync_esp32_sdkconfig.py)"
 #else
-#if !defined(CONFIG_LWIP_WND_SCALE)
-#error "OMNIA requires CONFIG_LWIP_WND_SCALE=y (sync sdkconfig.defaults / remove stale sdkconfig)"
+/* Окно зафиксировано: 32 КиБ без масштабирования RFC 1323 (см. sdkconfig.defaults). */
+#if defined(CONFIG_LWIP_WND_SCALE) && (CONFIG_LWIP_WND_SCALE)
+#error "OMNIA pins CONFIG_LWIP_WND_SCALE off (sync sdkconfig.defaults / remove stale sdkconfig)"
 #endif
-#if !defined(CONFIG_LWIP_TCP_RCV_SCALE) || (CONFIG_LWIP_TCP_RCV_SCALE < 2)
-#error "OMNIA requires CONFIG_LWIP_TCP_RCV_SCALE>=2 for 128 KiB TCP window"
+_Static_assert(CONFIG_LWIP_TCP_WND_DEFAULT == 32768,
+               "CONFIG_LWIP_TCP_WND_DEFAULT is pinned to 32768 (sync sdkconfig.defaults)");
+#if defined(CONFIG_LWIP_TCP_RCV_SCALE)
+_Static_assert(CONFIG_LWIP_TCP_RCV_SCALE == 0,
+               "CONFIG_LWIP_TCP_RCV_SCALE is pinned to 0 (sync sdkconfig.defaults)");
 #endif
-_Static_assert(CONFIG_LWIP_TCP_WND_DEFAULT >= 131072,
-               "CONFIG_LWIP_TCP_WND_DEFAULT must be >= 131072 (sync sdkconfig.defaults / remove stale sdkconfig)");
 #if defined(TCP_WND)
-_Static_assert((TCP_WND) >= 131072,
-               "lwIP TCP_WND must be >= 131072 (128 KiB); run scripts/sync_esp32_sdkconfig.py");
+_Static_assert((TCP_WND) == 32768,
+               "lwIP TCP_WND is pinned to 32768; run scripts/sync_esp32_sdkconfig.py");
+#endif
 #endif
 #endif
 _Static_assert(CONFIG_FREERTOS_HZ == 1000,
@@ -294,7 +295,7 @@ EXT_RAM_BSS_ATTR static struct {
     bool     logged;
     bool     sniff_decided;
 } s_mp4_stream;
-/* Конечный трек (DLNA/локальный файл) и естественный EOF без Auto-Heal. */
+/* Конечный трек (файл .m4a/.mp4/NAS) и естественный EOF без Auto-Heal. */
 static volatile bool s_finite_track;
 static volatile bool s_decoder_eof_reached;
 static volatile bool s_natural_eof;
@@ -3497,7 +3498,7 @@ static bool radio_hls_run(const char *url, uint32_t generation,
     }
 }
 
-/* Ожидание естественного EOF конечного трека (DLNA / локальный файл .m4a/.mp4):
+/* Ожидание естественного EOF конечного трека (локальный файл .m4a/.mp4 с NAS):
  * ждём, пока декодер разберёт остаток сжатого кольца и I2S-фидер доиграет
  * PCM-подушку до нуля, затем даём ограниченное окно на доигрывание хвоста I2S
  * DMA и переводим радио в STOPPED с флагом s_natural_eof=true (без ERROR/Auto-Heal). */
@@ -3562,7 +3563,6 @@ static void wait_and_finish_finite_eof(uint32_t generation)
     s_natural_eof = true;
     set_state(OMNIA_RADIO_STOPPED, "");
     ESP_LOGI(TAG, "Track EOF: естественное завершение трека → STOPPED (natural_eof=1)");
-    omnia_dlna_notify_track_eof();
 }
 
 static void run_station(const radio_cmd_t *cmd)
@@ -4314,15 +4314,6 @@ task_create_failed:
     return ESP_ERR_NO_MEM;
 }
 
-static bool radio_url_looks_like_dlna(const char *url)
-{
-    if (!url || !*url) return false;
-    return text_contains_ci(url, "/dlna/") ||
-           text_contains_ci(url, ":49152/") ||
-           text_contains_ci(url, ":8200/") ||
-           text_contains_ci(url, ":50000/");
-}
-
 esp_err_t omnia_radio_play(const char *url, const char *station)
 {
     return omnia_radio_play_with_opts(url, station, NULL);
@@ -4358,10 +4349,8 @@ esp_err_t omnia_radio_play_with_opts(const char *url, const char *station,
         queue_command_ex(RADIO_CMD_PLAY, url, station && *station ? station : url,
                          finite_track);
     /* Этап 2.1 (автозапуск): запоминаем последнюю запущенную станцию радио —
-     * DLNA-треки и запросы с save_last=false НЕ перезаписывают NVS last_station. */
-    if (err == ESP_OK &&
-        omnia_radio_should_save_autostart(save_last,
-                                          finite_track || radio_url_looks_like_dlna(url))) {
+     * конечные треки и запросы с save_last=false НЕ перезаписывают NVS last_station. */
+    if (err == ESP_OK && save_last && !finite_track) {
         radio_save_last_station(url, station && *station ? station : url);
     }
     return err;
@@ -4558,7 +4547,6 @@ void omnia_radio_get_custom(char *url, size_t url_cap, char *station, size_t sta
 static void radio_save_last_station(const char *url, const char *name)
 {
     if (!url || !*url) return;
-    if (!omnia_radio_should_save_autostart(true, radio_url_looks_like_dlna(url))) return;
     nvs_handle_t h;
     if (nvs_open(RADIO_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     esp_err_t err = nvs_set_str(h, RADIO_NVS_LAST_URL, url);

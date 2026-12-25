@@ -146,6 +146,15 @@ bool omnia_hls_parse_master(const uint8_t *body, size_t len,
 bool omnia_hls_parse_media(const uint8_t *body, size_t len,
                            omnia_hls_media_t *out);
 
+/* Признак естественного EOF конечного HTTP-трека (2xx + чистый FIN + данные). */
+bool omnia_radio_is_natural_http_eof(bool finite_track, int http_status,
+                                      int body_result, bool received_audio);
+
+/* Нужен ли Auto-Heal при завершении HTTP-чтения: для конечного трека или
+ * естественного EOF конечного файла автопереподключение и ошибка запрещены. */
+bool omnia_radio_should_autoheal_on_eof(bool finite_track, bool http_ok,
+                                         int body_result, bool received_audio);
+
 #ifdef __cplusplus
 }
 #endif

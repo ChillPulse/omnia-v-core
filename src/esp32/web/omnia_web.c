@@ -42,7 +42,6 @@
 #include "omnia_mdns.h"
 #include "omnia_wifi.h"
 #include "omnia_ws.h"
-#include "omnia_dlna.h"
 #include "omnia_radio.h"
 #include "omnia_radio_parser.h"
 #include "omnia_radio_favorites.h"
@@ -136,33 +135,19 @@ static esp_err_t send_err(httpd_req_t *req, omnia_web_err_t err)
     return send_json(req, omnia_web_http_status(err), buf);
 }
 
-/* DLNA-плейлист радио не должен принимать временные ссылки локальных
- * контроллеров. Признак source:"dlna" приходит от UI; активный URI и
- * эфемерный локальный IPv4 проверяются на сервере независимо от него. */
-static bool radio_source_is_dlna(const char *source)
+/* Плейлист радио не принимает временные локальные потоковые ссылки
+ * (http://<lan-ip>:<ephemeral-port>/...): такой адрес живёт только на время
+ * контроллера. Проверка чисто серверная, независимо от полей запроса. */
+static bool radio_save_blocked_temporary(const char *url)
 {
-    if (!source || strlen(source) != 4U) return false;
-    const char expected[] = "dlna";
-    for (size_t i = 0U; i < 4U; ++i) {
-        char c = source[i];
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != expected[i]) return false;
-    }
-    return true;
-}
-
-static bool radio_save_blocked_as_dlna(const char *url, const char *source)
-{
-    if (radio_source_is_dlna(source)) return true;
     if (!url || !url[0]) return false;
-    if (omnia_dlna_active() && omnia_dlna_is_current(url)) return true;
-    return omnia_radio_favorites_url_is_temporary_dlna(url);
+    return omnia_radio_favorites_url_is_temporary_stream(url);
 }
 
-static esp_err_t send_dlna_save_error(httpd_req_t *req)
+static esp_err_t send_temporary_stream_save_error(httpd_req_t *req)
 {
     return send_json(req, 400,
-        "{\"ok\":false,\"error\":\"Локальный трек DLNA нельзя сохранить в плейлист радио\"}");
+        "{\"ok\":false,\"error\":\"Временная локальная ссылка нельзя сохранить в плейлист радио\"}");
 }
 
 /* Чтение тела запроса в буфер (тело больше OMNIA_WEB_BODY_MAX отвергаем). */
@@ -625,13 +610,8 @@ esp_err_t omnia_web_build_state(char *out, size_t cap)
         (void)omnia_web_format_radio_json(&radio_snap, radio_json, sizeof(radio_json));
     }
     const char *wifi_state = wifi_state_name(wifi.state);
-    /* Режим NETWORK для UI: DLNA владеет текущим эфиром, только если
-     * активный запрошенный URL радио — именно трек DLNA (SetAVTransportURI).
-     * Веб-станция по URL не совпадёт — UI покажет Web-радио. */
-    const char *net_mode = (omnia_dlna_active() &&
-                            omnia_dlna_is_current(radio_snap.requested_url))
-                               ? "dlna"
-                               : "radio";
+    /* Режим NETWORK для UI: в этой сборке доступен только веб-радио. */
+    const char *net_mode = "radio";
     int n;
     if (fresh) {
         n = snprintf(out, cap,
@@ -1376,10 +1356,6 @@ static esp_err_t h_radio_get(httpd_req_t *req)
                            w->custom_name, sizeof(w->custom_name));
     json_escape(w->custom_url, w->custom_url_json, sizeof(w->custom_url_json));
     json_escape(w->custom_name, w->custom_name_json, sizeof(w->custom_name_json));
-    /* Отдельный radio-source: UI может запретить сохранение именно текущего
-     * DLNA URI даже если ручной выбор NETWORK ещё не синхронизировался. */
-    const bool dlna_now = omnia_dlna_active() &&
-                          omnia_dlna_is_current(w->status.requested_url);
     /* Аудит §7.2: requested_url + station_id — идентичность станции, которую
      * нельзя потерять при HTTP-редиректе (ими подсвечивается активная строка). */
     const int n = snprintf(w->body, sizeof(w->body),
@@ -1396,7 +1372,7 @@ static esp_err_t h_radio_get(httpd_req_t *req)
         (unsigned)w->status.bits_per_sample,
         (unsigned long)w->status.sample_rate_hz, w->content_type,
         lufs_half_db, w->lufs_url_json,
-        w->custom_url_json, w->custom_name_json, dlna_now ? "dlna" : "radio");
+        w->custom_url_json, w->custom_name_json, "radio");
     return n > 0 && (size_t)n < sizeof(w->body) ? send_json(req, 200, w->body)
                                                 : send_err(req, OMNIA_WEB_ERR_AT32);
 }
@@ -1602,8 +1578,6 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             return send_json(req, 413, "{\"ok\":false,\"error\":\"IMPORT_TOO_LARGE\"}");
         return send_err(req, OMNIA_WEB_ERR_SYNTAX);
     }
-    char source[16] = {0};
-    (void)omnia_web_json_string(body, (size_t)n, "source", source, sizeof(source));
 
     /* Разбор и правка — по единственной RAM-копии списка (store) под его
      * рекурсивным мьютексом: дублирующей рабочей копии s_radio_favorites_work
@@ -1623,12 +1597,12 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
     const bool favorites_add = strcmp(request.action, "add") == 0;
     const bool favorites_duplicate =
         favorites_add && omnia_radio_favorites_find_url(favorites, request.url) >= 0;
-    /* Дубль — это уже существующая запись, а не новое DLNA-добавление.
-     * store_add также проверяет duplicate до URL-ограничения. */
+    /* Дубль — это уже существующая запись, а не новое добавление временной
+     * ссылки. store_add также проверяет duplicate до URL-ограничения. */
     if (favorites_add && !favorites_duplicate &&
-        radio_save_blocked_as_dlna(request.url, source)) {
+        radio_save_blocked_temporary(request.url)) {
         omnia_radio_favorites_store_unlock();
-        return send_dlna_save_error(req);
+        return send_temporary_stream_save_error(req);
     }
 
     if (favorites_add) {
@@ -1649,11 +1623,11 @@ static esp_err_t h_radio_favorites_post(httpd_req_t *req)
             return send_json(req, 200, response);
         }
         if (add_err == ESP_ERR_INVALID_ARG &&
-            omnia_radio_favorites_url_is_temporary_dlna(request.url)) {
+            omnia_radio_favorites_url_is_temporary_stream(request.url)) {
             /* store_add — второй, независимый уровень защиты; его отказ
              * тоже должен попадать в контракт HTTP 400, а не в FAVORITES_FULL. */
             omnia_radio_favorites_store_unlock();
-            return send_dlna_save_error(req);
+            return send_temporary_stream_save_error(req);
         }
         if (add_err != ESP_OK) {
             omnia_radio_favorites_store_unlock();
@@ -1842,19 +1816,16 @@ static esp_err_t h_radio_post(httpd_req_t *req)
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (strcmp(action, "play") == 0) {
         char url[OMNIA_RADIO_URL_CAP], station[OMNIA_RADIO_STATION_CAP];
-        char source[16] = {0};
         bool save = false;
         if (!omnia_web_json_string(body, (size_t)n, "url", url, sizeof(url)))
             return send_err(req, OMNIA_WEB_ERR_SYNTAX);
         if (!omnia_web_json_string(body, (size_t)n, "station", station, sizeof(station)))
             snprintf(station, sizeof(station), "Internet Radio");
         (void)omnia_web_json_bool(body, (size_t)n, "save", &save);
-        (void)omnia_web_json_string(body, (size_t)n, "source", source, sizeof(source));
-        if (save && radio_save_blocked_as_dlna(url, source))
-            return send_dlna_save_error(req);
+        if (save && radio_save_blocked_temporary(url))
+            return send_temporary_stream_save_error(req);
         if (save && omnia_radio_save_custom(url, station) != ESP_OK)
             return send_err(req, OMNIA_WEB_ERR_AT32);
-        omnia_dlna_yield_to_radio();
         err = omnia_radio_play(url, station);
     } else if (strcmp(action, "pause") == 0) {
         err = omnia_radio_set_paused(true);
@@ -1862,33 +1833,11 @@ static esp_err_t h_radio_post(httpd_req_t *req)
         err = omnia_radio_set_paused(false);
     } else if (strcmp(action, "stop") == 0) {
         bool soft = false;
-        bool enter_dlna = false;
         (void)omnia_web_json_bool(body, (size_t)n, "soft", &soft);
-        (void)omnia_web_json_bool(body, (size_t)n, "enter_dlna", &enter_dlna);
-        if (enter_dlna && omnia_dlna_is_playing()) {
-            /* Повторный выбор режима DLNA при уже играющем DLNA-треке не обрывает его. */
-            err = ESP_OK;
+        if (soft) {
+            omnia_radio_soft_stop(60U);
         } else {
-            if (soft) {
-                omnia_radio_soft_stop(60U);
-            } else if (!enter_dlna) {
-                omnia_radio_stop();
-            }
-            if (enter_dlna) {
-                omnia_dlna_enter_mode();
-            }
-            err = ESP_OK;
-        }
-    } else if (strcmp(action, "yield_dlna") == 0) {
-        omnia_dlna_yield_to_radio();
-        err = ESP_OK;
-    } else if (strcmp(action, "dlna_mode") == 0) {
-        bool enable = true;
-        (void)omnia_web_json_bool(body, (size_t)n, "enable", &enable);
-        if (enable) {
-            omnia_dlna_enter_mode();
-        } else {
-            omnia_dlna_yield_to_radio();
+            omnia_radio_stop();
         }
         err = ESP_OK;
     }
@@ -1941,8 +1890,7 @@ esp_err_t omnia_web_start(void)
      * httpd_register_uri_handler() возвращал ESP_ERR_HTTPD_HANDLERS_FULL, и
      * кнопки MUTE / Fs / тон / источник / MCLK отдавали 404 — обработчики
      * просто отсутствовали. Ставим с запасом под будущие эндпоинты.
-     * DLNA-рендерер (omnia_dlna.c) регистрирует ещё 7 маршрутов /dlna/...:
-     * 28 + 7 = 35, берём 40 с запасом. */
+     * Запас сохранён под будущие маршруты. */
     config.max_uri_handlers  = 40;
 
     /* Воркер запуска тона: один раз на всё время работы, очередь глубиной 1. */
@@ -2037,13 +1985,6 @@ esp_err_t omnia_web_start(void)
 
     /* WS-задачам нужен сервер: привязываем сразу после httpd_start(). */
     omnia_ws_bind(s_server);
-
-    /* DLNA MediaRenderer «OMNIA V-CORE»: маршруты /dlna/... на этом же
-     * сервере + SSDP-дискавери. Неудача не критична для веб-UI. */
-    const esp_err_t dlna_err = omnia_dlna_start(s_server);
-    if (dlna_err != ESP_OK) {
-        ESP_LOGW(TAG, "DLNA не запустился: %s", esp_err_to_name(dlna_err));
-    }
 
     /* mDNS: http://omnia.local/ — удобнее, чем запоминать 192.168.x.x.
      * Неудача не критична: по IP всё работает, поэтому только предупреждение. */

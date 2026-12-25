@@ -1011,3 +1011,18 @@ bool omnia_hls_parse_media(const uint8_t *body, size_t len,
     }
     return out->segment_count > 0U || out->has_map || out->end_list;
 }
+
+bool omnia_radio_is_natural_http_eof(bool finite_track, int http_status,
+                                      int body_result, bool received_audio)
+{
+    return finite_track && http_status >= 200 && http_status < 300 &&
+           body_result == 0 && received_audio;
+}
+
+bool omnia_radio_should_autoheal_on_eof(bool finite_track, bool http_ok,
+                                         int body_result, bool received_audio)
+{
+    if (finite_track) return false;
+    if (http_ok && body_result == 0 && received_audio) return true;
+    return true;
+}

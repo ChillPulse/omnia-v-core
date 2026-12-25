@@ -57,16 +57,16 @@ CONFIG_HTTPD_MAX_URI_LEN=256
 # HTTPD reserves 3 sockets internally; LWIP_MAX_SOCKETS=16 allows 10 HTTP clients
 # while leaving headroom for the radio HTTP client and other network sockets.
 CONFIG_LWIP_MAX_SOCKETS=16
-# ── Приёмное TCP-окно по закону BDP (окно / RTT = скорость) ──────────────────
-# Дефолтные 5744 Б (или устаревшие 32768 Б) при RTT 0.1–0.2 с режут дальние
-# потоки 320 kbps и FLAC. Окно 128 КиБ (CONFIG_LWIP_TCP_WND_DEFAULT=131072)
-# с масштабированием RFC 1323 (LWIP_WND_SCALE=y, RCV_SCALE=2) и mailbox 64
-# держит высокую скорость на дальних серверах; буферы lwIP/TLS уходят в Octal
-# PSRAM (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048),
-# не расходуя резерв внутренней SRAM (INTERNAL >= 75 КБ, DMA >= 68 КБ).
-CONFIG_LWIP_WND_SCALE=y
-CONFIG_LWIP_TCP_RCV_SCALE=2
-CONFIG_LWIP_TCP_WND_DEFAULT=131072
+# ── Приёмное TCP-окно (зафиксировано: окно 32 КиБ, без масштабирования) ─────
+# Стабильное окно 32768 Б без RFC 1323 scale (LWIP_WND_SCALE выключен, RCV_SCALE=0):
+# 16-битное поле окна покрывает его целиком. Окно 128 КиБ с масштабированием
+# отложено. Значения проверяет scripts/sync_esp32_sdkconfig.py (PINNED).
+# Mailbox 64 держит пиковые сегменты; буферы lwIP/TLS уходят в Octal PSRAM
+# (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048).
+# LWIP_WND_SCALE выключен: окно без RFC 1323 масштабирования.
+# CONFIG_LWIP_WND_SCALE is not set
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RCV_SCALE=0
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 # WebSocket состояния (httpd_ws_*): мгновенный пуш вместо HTTP-поллинга.
