@@ -737,9 +737,9 @@ esp_err_t omnia_wifi_start(void)
             ESP_LOGW(TAG, "не удалось выставить hostname STA=%s", OMNIA_WIFI_MDNS_HOST);
         }
         /* Стартовая диагностика lwIP: фактические скомпилированные окно приёма
-         * (TCP_WND), масштаб (TCP_RCV_SCALE) и глубина mbox (TCPIP_RECVMBOX_SIZE). */
+         * (TCP_WND), масштаб (TCP_RCV_SCALE) и глубина mbox (TCPIP_MBOX_SIZE). */
         const int tcp_wnd = (int)TCP_WND;
-        const int tcp_mbox = (int)TCPIP_RECVMBOX_SIZE;
+        const int tcp_mbox = (int)TCPIP_MBOX_SIZE;
 #if defined(LWIP_WND_SCALE) && (LWIP_WND_SCALE != 0) && defined(TCP_RCV_SCALE)
         const int tcp_scale = (int)TCP_RCV_SCALE;
         ESP_LOGI(TAG, "lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d",

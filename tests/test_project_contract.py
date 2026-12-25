@@ -3747,7 +3747,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('_Static_assert(CONFIG_LWIP_TCP_WND_DEFAULT >= 131072', radio)
         self.assertIn('lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d', wifi)
         self.assertIn('TCP_WND', wifi)
-        self.assertIn('TCPIP_RECVMBOX_SIZE', wifi)
+        self.assertIn('TCPIP_MBOX_SIZE', wifi)
 
         # Поведенческая проверка sync_esp32_sdkconfig.py на устаревшем sdkconfig:
         # раньше CONFIG_LWIP_TCP_WND_DEFAULT=32768 перебивал sdkconfig.defaults.
