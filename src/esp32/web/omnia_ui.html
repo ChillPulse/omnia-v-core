@@ -1032,6 +1032,8 @@
       </div>
       <button id="radioLufsScan"
               title="Один проход: проверка доступности и замер LUFS по выбранному охвату; повторный клик останавливает проход">Запустить проверку</button>
+      <button id="radioLufsScanReset" class="hide"
+              title="Сбросить сохранённую очередь приостановленной проверки">Сбросить очередь</button>
       <button id="deadRemoveBtn" class="danger hide"
               title="Удалить из плейлиста станции, недоступные после скана">Удалить недоступные (0)</button>
     </div>
@@ -2564,6 +2566,7 @@ async function radioFavoritesRefresh(){
   if (data && Array.isArray(data.items)){
     radioFavorites = data.items;
     radioFavoritesLoaded = true;
+    radioScanQueueRestore();          /* приостановленный после перезагрузки проход */
     radioPlaylistSyncCats();          /* §Часть3.3: жанры списка в шапке */
     radioFavoritesRender();
     if (radioSearchResults.length) radioRenderSearchResults();
@@ -3522,16 +3525,20 @@ $("radioNumSw").onchange = e => {
 function radioLufsScanButton(){
   const st = radioLufsScanState;
   /* Кнопка «Запустить проверку» во время работы показывает прогресс и по
-   * повторному клику останавливает проход. */
-  $("radioLufsScan").textContent = st
-    ? "Остановить проверку (" + st.done + " / " + st.total + ")"
-    : "Запустить проверку";
+   * повторному клику останавливает проход; на паузе — продолжает его. */
+  $("radioLufsScan").textContent = !st ? "Запустить проверку"
+    : st.paused ? "Продолжить проверку (" + st.done + " / " + st.total + ")"
+    : "Остановить проверку (" + st.done + " / " + st.total + ")";
+  const reset = $("radioLufsScanReset");
+  if (reset) reset.classList.toggle("hide", !(st && st.paused));
 }
 async function radioLufsScanFinish(completed, note){
   const st = radioLufsScanState;
   if (!st) return;
   try { clearInterval(st.timer); } catch(e){ /* харнесс без clearInterval */ }
   radioLufsScanState = null;
+  radioScanQueueClear();
+  void radioWakeLockRelease();
   await radioFavoritesRefresh();
   if (completed){
     /* Правило «После сканирования» (UX-пакет): остановить эфир
@@ -3551,6 +3558,7 @@ function radioLufsScanAdvance(){
   if (!st) return;
   ++st.done;
   ++st.i;
+  radioScanQueueSave();
   if (st.i >= st.list.length){
     const dead = radioDeadUrls.size;
     void radioLufsScanFinish(true, "Скан завершён: " + st.done + " / " +
@@ -3621,10 +3629,13 @@ async function radioLufsScanStart(){
                         timer:0, startedAt:0, playAt:0,
                         originUrl:originUrl, originName:originName,
                         after:($("radioScanAfter") && $("radioScanAfter").value) ||
-                          "stop"};
+                          "stop",
+                        scope:scope, paused:false, fails:0};
   radioLufsScanButton();
   radioLufsScanNext();
   radioLufsScanState.timer = setInterval(radioLufsScanTick, 1000);
+  radioScanQueueSave();
+  void radioWakeLockAcquire();
 }
 /* Три окна по 1.5 с после выхода станции в playing, плюс запас на опрос. */
 const LUFS_MEASURE_MS = 8000;
@@ -3653,7 +3664,7 @@ function radioLufsScanTick(){
   const st = radioLufsScanState;
   if (!st) return;
   const s = st.list[st.i];
-  if (!s) return;
+  if (!s || st.paused) return;
   if (radioIsTemporaryPlaylistEntry(s)) { radioLufsScanAdvance(); return; }
   const now = Date.now();
   const d = radioData || {};
@@ -3680,9 +3691,11 @@ function radioLufsScanTick(){
   const local = radioLufsFind(s.url);
   if (local && lufsCalibrated(local.lufs)){ radioLufsScanHit(s, local.lufs); return; }
   /* Лёгкий опрос trim ОДНОЙ станции (?url=) — он же контрольный запрос. */
-  api("/api/radio/favorites?url=" + encodeURIComponent(s.url))
+  /* Опрос с таймаутом 5 с: нет ответа дольше — связь потеряна (см. catch). */
+  api("/api/radio/favorites?url=" + encodeURIComponent(s.url), undefined, SCAN_LINK_TIMEOUT_MS)
     .then(r => {
-      if (radioLufsScanState !== st || st.list[st.i] !== s) return;
+      if (radioLufsScanState !== st || st.list[st.i] !== s || st.paused) return;
+      st.fails = 0;
       const item = r && r.items && r.items[0];
       if (item && lufsCalibrated(item.lufs)){ radioLufsScanHit(s, item.lufs); return; }
       if (!timedOut){ radioLufsScanButton(); return; }
@@ -3700,8 +3713,12 @@ function radioLufsScanTick(){
       }
       radioLufsScanAdvance();
     })
-    .catch(() => {
-      if (radioLufsScanState !== st || st.list[st.i] !== s) return;
+    .catch(e => {
+      if (radioLufsScanState !== st || st.list[st.i] !== s || st.paused) return;
+      /* Реальная потеря связи с платой: нет ответа > 5 с или 3 ошибки подряд —
+       * проход ставится на паузу на текущей станции, без перелистывания. */
+      const noAnswer = !!e && /таймаут/.test(e.message || "");
+      if (noAnswer || ++st.fails >= SCAN_LINK_MAX_FAILS){ radioScanPause(); return; }
       if (!timedOut) return;
       radioDeadMark(s.url, true);
       toast("Недоступна: " + s.name, "");
@@ -3713,14 +3730,158 @@ function radioLufsScanStop(){
   if (!st) return;
   try { clearInterval(st.timer); } catch(e){ /* харнесс без clearInterval */ }
   radioLufsScanState = null;
+  radioScanQueueClear();
+  void radioWakeLockRelease();
   radioLufsScanButton();
   void radioControl("stop");
   toast("Скан остановлен: " + st.done + " / " + st.total, "");
 }
+/* ---- Устойчивость сканера: селекты, очередь, Wake Lock, потеря связи ---- */
+const SCAN_SCOPE_KEY = "omnia.scanScope";
+const SCAN_AFTER_KEY = "omnia.scanAfter";
+const SCAN_QUEUE_KEY = "omnia.scanQueue";
+/* Нет ответа дольше этого — связь с платой потеряна (одна такая ошибка → пауза). */
+const SCAN_LINK_TIMEOUT_MS = 5000;
+/* Подряд идущих ошибок опроса, после которых проход ставится на паузу. */
+const SCAN_LINK_MAX_FAILS = 3;
+let radioWakeLock = null;
+
+/* Выбранные «Кого проверять» и «После проверки» помнятся между перезагрузками. */
+function radioScanSelectRestore(){
+  try {
+    const pairs = [["radioScanScope", SCAN_SCOPE_KEY], ["radioScanAfter", SCAN_AFTER_KEY]];
+    for (const [id, key] of pairs){
+      const sel = $(id);
+      const v = localStorage.getItem(key);
+      if (sel && v && Array.from(sel.options).some(o => o.value === v)) sel.value = v;
+    }
+  } catch(e){ /* приватный режим: значения по умолчанию */ }
+}
+function radioScanSelectSave(){
+  try {
+    localStorage.setItem(SCAN_SCOPE_KEY, $("radioScanScope").value);
+    localStorage.setItem(SCAN_AFTER_KEY, $("radioScanAfter").value);
+  } catch(e){ /* приватный режим */ }
+}
+
+/* Компактная очередь прохода: только URL, позиция и правила. */
+function radioScanQueueSave(){
+  const st = radioLufsScanState;
+  if (!st) return;
+  try {
+    localStorage.setItem(SCAN_QUEUE_KEY, JSON.stringify({
+      v: 1,
+      urls: st.list.map(s => s.url),
+      i: st.i, done: st.done, total: st.total,
+      originUrl: st.originUrl || "", originName: st.originName || "",
+      scope: st.scope, after: st.after
+    }));
+  } catch(e){ /* квота localStorage: проход идёт без сохранения */ }
+}
+function radioScanQueueClear(){
+  try { localStorage.removeItem(SCAN_QUEUE_KEY); } catch(e){}
+}
+/* После перезагрузки проход возвращается НА ПАУЗЕ: запуск эфира — только по «Продолжить». */
+function radioScanQueueRestore(){
+  if (radioLufsScanState) return;
+  let q = null;
+  try { q = JSON.parse(localStorage.getItem(SCAN_QUEUE_KEY) || "null"); } catch(e){ q = null; }
+  if (!q || q.v !== 1 || !Array.isArray(q.urls)){ radioScanQueueClear(); return; }
+  /* Станции, удалённые из плейлиста после сохранения, пропускаются; позиция сдвигается. */
+  const list = [];
+  let i = 0;
+  q.urls.forEach((u, idx) => {
+    const key = radioLufsKey(u);
+    const s = radioFavorites.find(x => radioLufsKey(x.url) === key);
+    if (!s) return;
+    if (idx < Number(q.i)) ++i;
+    list.push(s);
+  });
+  if (i >= list.length){ radioScanQueueClear(); return; }
+  radioLufsScanState = {mode: q.scope === "all" ? "quick" : "lufs",
+    list: list, i: i, total: list.length, done: Number(q.done) || 0,
+    timer: 0, startedAt: 0, playAt: 0,
+    originUrl: q.originUrl || "", originName: q.originName || "",
+    after: q.after || "stop", scope: q.scope || "uncalibrated",
+    paused: true, fails: 0};
+  radioLufsScanButton();
+}
+
+/* Wake Lock на время прохода: экран не гаснет и вкладка не замораживается. */
+async function radioWakeLockAcquire(){
+  if (radioWakeLock) return;
+  try {
+    const lock = await navigator.wakeLock?.request('screen');
+    if (!lock) return;
+    if (!radioLufsScanState || radioLufsScanState.paused){
+      try { await lock.release(); } catch(e){}
+      return;
+    }
+    radioWakeLock = lock;
+    lock.addEventListener?.("release", () => { if (radioWakeLock === lock) radioWakeLock = null; });
+  } catch(e){ /* без Wake Lock проход работает и так */ }
+}
+async function radioWakeLockRelease(){
+  const lock = radioWakeLock;
+  radioWakeLock = null;
+  try { if (lock) await lock.release(); } catch(e){}
+}
+
+function radioScanPause(){
+  const st = radioLufsScanState;
+  if (!st || st.paused) return;
+  st.paused = true;
+  st.fails = 0;
+  try { clearInterval(st.timer); } catch(e){}
+  st.timer = 0;
+  void radioWakeLockRelease();
+  radioScanQueueSave();
+  radioLufsScanButton();
+  toast("Связь с OMNIA потеряна — проверка приостановлена", "bad");
+}
+function radioScanResume(){
+  const st = radioLufsScanState;
+  if (!st || !st.paused) return;
+  st.paused = false;
+  st.fails = 0;
+  st.playAt = 0;
+  radioLufsScanButton();
+  void radioWakeLockAcquire();
+  radioLufsScanNext();                  /* текущая станция очереди — с начала замера */
+  if (radioLufsScanState !== st) return; /* очередь уже закончилась */
+  st.timer = setInterval(radioLufsScanTick, 1000);
+  radioScanQueueSave();
+  toast("Проверка продолжена", "good");
+}
+function radioScanQueueReset(){
+  const st = radioLufsScanState;
+  if (!st || !st.paused) return;
+  radioLufsScanState = null;
+  radioScanQueueClear();
+  void radioWakeLockRelease();
+  radioLufsScanButton();
+  toast("Очередь проверки сброшена", "");
+}
+
+/* Вернулись на экран/во вкладку: внеочередной шаг сканера, прогресс не сбрасывается. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  const st = radioLufsScanState;
+  if (!st || st.paused) return;
+  void radioWakeLockAcquire();          /* браузер снимает lock при сворачивании */
+  radioLufsScanTick();
+});
+
 $("radioLufsScan").onclick = () => {
-  if (radioLufsScanState) radioLufsScanStop();
+  const st = radioLufsScanState;
+  if (st && st.paused) radioScanResume();
+  else if (st) radioLufsScanStop();
   else void radioLufsScanStart();
 };
+$("radioLufsScanReset").onclick = radioScanQueueReset;
+$("radioScanScope").addEventListener("change", radioScanSelectSave);
+$("radioScanAfter").addEventListener("change", radioScanSelectSave);
+radioScanSelectRestore();
 /* §Ревизия: единичный перескан ТЕКУЩЕЙ играющей станции — прежний trim
  * сбрасывается в маркер INT8_MAX, эфир перезапускается (свежие 3 окна
  * по 1.5 с считает прошивка при включённом авто-уровне), бейдж громкости
