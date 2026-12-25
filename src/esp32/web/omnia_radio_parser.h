@@ -49,6 +49,16 @@ void omnia_radio_copy_text(char *dst, size_t cap, const char *src);
 /* Accept only an absolute HTTP(S) URL with a nonempty authority/host. */
 bool omnia_radio_url_is_http(const uint8_t *url, size_t len);
 
+/* True when response Content-Type or URL indicates a progressive ISO BMFF
+ * audio container (.m4a / .m4b / .mp4 / .m4s, audio/mp4, audio/x-m4a,
+ * application/mp4, video/mp4). */
+bool omnia_radio_mp4_is_m4a(const char *content_type, const char *url);
+
+/* True when the first bytes of a stream start with a top-level ISO BMFF box
+ * (ftyp / moov / wide / free / skip) — catches .m4a/.mp4 streams served by
+ * NAS/DLNA servers with application/octet-stream or mislabelled MIME types. */
+bool omnia_radio_mp4_sniff_box(const uint8_t *buf, size_t len);
+
 /* Initialize one request/redirect hop; all parser state is reset. */
 void omnia_radio_parser_init(omnia_radio_parser_t *parser, bool playlist_mode);
 

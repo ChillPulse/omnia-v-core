@@ -1799,13 +1799,42 @@ static esp_err_t h_radio_post(httpd_req_t *req)
         (void)omnia_web_json_bool(body, (size_t)n, "save", &save);
         if (save && omnia_radio_save_custom(url, station) != ESP_OK)
             return send_err(req, OMNIA_WEB_ERR_AT32);
+        omnia_dlna_yield_to_radio();
         err = omnia_radio_play(url, station);
     } else if (strcmp(action, "pause") == 0) {
         err = omnia_radio_set_paused(true);
     } else if (strcmp(action, "resume") == 0) {
         err = omnia_radio_set_paused(false);
     } else if (strcmp(action, "stop") == 0) {
-        omnia_radio_stop();
+        bool soft = false;
+        bool enter_dlna = false;
+        (void)omnia_web_json_bool(body, (size_t)n, "soft", &soft);
+        (void)omnia_web_json_bool(body, (size_t)n, "enter_dlna", &enter_dlna);
+        if (enter_dlna && omnia_dlna_is_playing()) {
+            /* Повторный выбор режима DLNA при уже играющем DLNA-треке не обрывает его. */
+            err = ESP_OK;
+        } else {
+            if (soft) {
+                omnia_radio_soft_stop(60U);
+            } else if (!enter_dlna) {
+                omnia_radio_stop();
+            }
+            if (enter_dlna) {
+                omnia_dlna_enter_mode();
+            }
+            err = ESP_OK;
+        }
+    } else if (strcmp(action, "yield_dlna") == 0) {
+        omnia_dlna_yield_to_radio();
+        err = ESP_OK;
+    } else if (strcmp(action, "dlna_mode") == 0) {
+        bool enable = true;
+        (void)omnia_web_json_bool(body, (size_t)n, "enable", &enable);
+        if (enable) {
+            omnia_dlna_enter_mode();
+        } else {
+            omnia_dlna_yield_to_radio();
+        }
         err = ESP_OK;
     }
     if (err != ESP_OK) return send_err(req, err == ESP_ERR_INVALID_ARG ? OMNIA_WEB_ERR_RANGE

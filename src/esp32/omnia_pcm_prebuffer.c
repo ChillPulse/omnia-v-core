@@ -52,6 +52,7 @@ void omnia_pcm_prebuffer_init(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_
     gate->base_ms = OMNIA_PCM_PREBUFFER_DEFAULT_MS;
     gate->target_ms = gate->base_ms; /* первый старт — по выбранному пресету */
     gate->buffering = true;
+    gate->eof_pending = false;
 }
 
 void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate)
@@ -65,6 +66,7 @@ void omnia_pcm_prebuffer_reset(omnia_pcm_prebuffer_t *gate)
     gate->stable_frames = 0U;
     gate->underruns = 0U;
     gate->buffering = true;
+    gate->eof_pending = false;
 }
 
 void omnia_pcm_prebuffer_set_rate(omnia_pcm_prebuffer_t *gate, uint32_t sample_rate_hz)
@@ -107,6 +109,13 @@ bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available
 {
     if (!gate || !valid_rate(gate->sample_rate_hz)) return false;
     if (!gate->buffering) return true;
+    if (gate->eof_pending && available_frames > 0U) {
+        /* Короткий конечный трек (меньше порога prebuffer) — открываем гейт
+         * на доступном хвосте, чтобы доиграть его целиком без тишины. */
+        gate->buffering = false;
+        gate->stable_frames = 0U;
+        return true;
+    }
     const size_t target = omnia_pcm_prebuffer_target_frames(gate);
     if (available_frames < target) return false;
     gate->buffering = false;
@@ -116,7 +125,7 @@ bool omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available
 
 void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
 {
-    if (!gate || gate->buffering) return;
+    if (!gate || gate->buffering || gate->eof_pending) return;
     gate->buffering = true;
     gate->stable_frames = 0U;
     ++gate->underruns;
@@ -141,7 +150,7 @@ void omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate)
 
 void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames)
 {
-    if (!gate || gate->buffering || !valid_rate(gate->sample_rate_hz)) return;
+    if (!gate || gate->buffering || gate->eof_pending || !valid_rate(gate->sample_rate_hz)) return;
     const uint32_t base = omnia_pcm_prebuffer_clamp_gate_ms(gate->base_ms);
     /* Потолок стабилизации: база пресета либо (для Lossless-потока) подсказка
      * flac_target_ms — глубина не опускается ниже lossless-цели. */
@@ -166,4 +175,21 @@ void omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames
     } else {
         gate->stable_frames += (uint32_t)frames;
     }
+}
+
+void omnia_pcm_prebuffer_mark_eof(omnia_pcm_prebuffer_t *gate)
+{
+    if (!gate) return;
+    gate->eof_pending = true;
+}
+
+void omnia_pcm_prebuffer_release_eof(omnia_pcm_prebuffer_t *gate)
+{
+    if (!gate) return;
+    gate->eof_pending = false;
+}
+
+bool omnia_pcm_prebuffer_is_eof_pending(const omnia_pcm_prebuffer_t *gate)
+{
+    return gate && gate->eof_pending;
 }

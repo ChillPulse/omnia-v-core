@@ -1482,8 +1482,8 @@ const SRC_DESC = {
   bt:    "Приёмник BT LDAC / aptX HD"
 };
 let netMode = "radio";
-/* Единый путь ручного выбора и серверного soft-switch: подсветка кнопки
- * и строка свёрнутой панели «NETWORK · …». */
+/* Единый путь серверного soft-switch и подсветки кнопки: подсветка
+ * и строка свёрнутой панели «NETWORK · …» (побочных сетевых запросов нет). */
 function applyNetMode(mode){
   netMode = mode === "dlna" ? "dlna" : "radio";
   document.querySelectorAll("#netModeBtns button").forEach(x => {
@@ -1492,6 +1492,25 @@ function applyNetMode(mode){
     x.setAttribute("aria-pressed", String(active));
   });
   updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
+}
+/* Явный ручной выбор режима пользователем в Web-UI:
+ * - при выборе DLNA мягко (fade-out) останавливаем текущее веб-радио, чтобы
+ *   эфир не продолжал играть, и переводим сервер в режим DLNA;
+ * - при возврате к Web-радио отпускаем DLNA на сервере. */
+function selectNetMode(mode){
+  const next = mode === "dlna" ? "dlna" : "radio";
+  applyNetMode(next);
+  if (next === "dlna") {
+    if (typeof api === "function") {
+      void api("/api/radio", {action: "stop", soft: true, enter_dlna: true}, 15000)
+        .then(() => { if (typeof radioRefresh === "function") return radioRefresh(); })
+        .catch(() => {});
+    }
+  } else {
+    if (typeof api === "function") {
+      void api("/api/radio", {action: "yield_dlna"}, 15000).catch(() => {});
+    }
+  }
 }
 /* Серверный net_mode (/api/state: "dlna" — DLNA-трек в эфире) применяем
  * только на переходе radio<->dlna: иначе кадр 1 Гц забивал бы ручной
@@ -1552,7 +1571,7 @@ function renderSrc(){
   });
   document.querySelectorAll("#netModeBtns button").forEach(b => {
     if (b.disabled) return;
-    b.onclick = () => applyNetMode(b.dataset.netMode || "radio");
+    b.onclick = () => selectNetMode(b.dataset.netMode || "radio");
   });
   updateSourceNote(state ? state.source : "esp32");
 }
@@ -2388,9 +2407,13 @@ async function radioPlay(url, name, save){
     await radioRefresh();
   } catch(e){ $("radioNote").textContent = e.message; toast(e.message, "bad"); }
 }
-async function radioControl(action){
-  try { await api("/api/radio", {action:action}, 15000); await radioRefresh(); }
-  catch(e){ toast(e.message, "bad"); }
+async function radioControl(action, opts){
+  try {
+    const body = {action: action};
+    if (action === "stop" && opts && opts.soft) body.soft = true;
+    await api("/api/radio", body, 15000);
+    await radioRefresh();
+  } catch(e){ toast(e.message, "bad"); }
 }
 async function radioRefresh(){
   try {

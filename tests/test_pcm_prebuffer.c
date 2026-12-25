@@ -148,6 +148,40 @@ static void test_auto_flac_depth(uint32_t rate)
     assert(gate.target_ms == 4000U);
 }
 
+static void test_finite_track_eof_gate(void)
+{
+    const uint32_t rate = 48000U;
+    const size_t bal_f = rate * 1500U / 1000U;
+    omnia_pcm_prebuffer_t gate;
+    omnia_pcm_prebuffer_init(&gate, rate);
+    assert(gate.buffering && !omnia_pcm_prebuffer_is_eof_pending(&gate));
+
+    /* Короткий конечный трек (< 1500 мс): mark_eof() разрешает старт хвоста сразу. */
+    omnia_pcm_prebuffer_mark_eof(&gate);
+    assert(omnia_pcm_prebuffer_is_eof_pending(&gate));
+    assert(omnia_pcm_prebuffer_try_start(&gate, 64U));
+    assert(!gate.buffering);
+
+    /* При исчерпании хвоста в режиме EOF underrun НЕ считается и target_ms не растёт. */
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(!gate.buffering);
+    assert(gate.target_ms == 1500U);
+    assert(gate.underruns == 0U);
+
+    /* release_eof() возвращает обычное поведение: следующий underrun уже штатный. */
+    omnia_pcm_prebuffer_release_eof(&gate);
+    assert(!omnia_pcm_prebuffer_is_eof_pending(&gate));
+    omnia_pcm_prebuffer_note_underrun(&gate);
+    assert(gate.buffering && gate.target_ms == 1550U && gate.underruns == 1U);
+
+    /* reset() сбрасывает флаг EOF и открывает гейт по базовому порогу. */
+    omnia_pcm_prebuffer_mark_eof(&gate);
+    assert(omnia_pcm_prebuffer_is_eof_pending(&gate));
+    omnia_pcm_prebuffer_reset(&gate);
+    assert(!omnia_pcm_prebuffer_is_eof_pending(&gate));
+    assert(!omnia_pcm_prebuffer_try_start(&gate, bal_f - 1U));
+}
+
 int main(void)
 {
     assert(omnia_pcm_prebuffer_valid_preset_ms(600U));
@@ -171,6 +205,7 @@ int main(void)
     test_default_and_presets(48000U);
     test_auto_flac_depth(44100U);
     test_auto_flac_depth(48000U);
+    test_finite_track_eof_gate();
 
     omnia_pcm_prebuffer_t gate;
     omnia_pcm_prebuffer_init(&gate, 0U);
@@ -178,6 +213,6 @@ int main(void)
            gate.target_ms == 1500U && gate.buffering);
     assert(!omnia_pcm_prebuffer_try_start(NULL, 0U));
     puts("[OK] PCM prebuffer: первый старт по пресету 600/1500/2500 мс + "
-         "адаптация +100 мс после underrun, авто-FLAC 4000 мс");
+         "адаптация +100 мс после underrun, авто-FLAC 4000 мс, EOF-гейт");
     return 0;
 }

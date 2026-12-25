@@ -39,8 +39,8 @@ extern "C" {
  * пользователем пресету (600/1500/2500 мс): принудительное занижение
  * стартового порога до 600 мс (старый «быстрый старт» с флагом
  * первичного открытия) убрано — быстрый FLAC-декодер и расширенное
- * TCP-окно (sdkconfig LWIP_TCP_WND_DEFAULT=32768) набирают 1500/2500 мс
- * за доли секунды, без стартового провала u=1 через 1.5 с после запуска. */
+ * TCP-окно (sdkconfig LWIP_TCP_WND_DEFAULT=131072, LWIP_WND_SCALE=y, RCV_SCALE=2)
+ * набирают 1500/2500 мс за доли секунды, без стартового провала u=1 через 1.5 с после запуска. */
 #define OMNIA_PCM_PREBUFFER_FAST_MS         600U
 #define OMNIA_PCM_PREBUFFER_BALANCED_MS     1500U
 #define OMNIA_PCM_PREBUFFER_DEFAULT_MS      1500U
@@ -70,6 +70,7 @@ typedef struct {
     uint32_t stable_frames;
     uint32_t underruns;
     bool     buffering;
+    bool     eof_pending; /* естественный конец конечного трека: доиграть хвост без underrun */
 } omnia_pcm_prebuffer_t;
 
 /* Ручной пресет: зажимает значение в диапазон [MIN_MS, MAX_MS]. */
@@ -93,6 +94,11 @@ size_t omnia_pcm_prebuffer_target_frames(const omnia_pcm_prebuffer_t *gate);
 bool   omnia_pcm_prebuffer_try_start(omnia_pcm_prebuffer_t *gate, size_t available_frames);
 void   omnia_pcm_prebuffer_note_underrun(omnia_pcm_prebuffer_t *gate);
 void   omnia_pcm_prebuffer_note_success(omnia_pcm_prebuffer_t *gate, size_t frames);
+/* Естественный конец конечного трека: открывает короткий хвост и не считает
+ * опустошение хвоста underrun'ом (снимается reset() или release_eof()). */
+void   omnia_pcm_prebuffer_mark_eof(omnia_pcm_prebuffer_t *gate);
+void   omnia_pcm_prebuffer_release_eof(omnia_pcm_prebuffer_t *gate);
+bool   omnia_pcm_prebuffer_is_eof_pending(const omnia_pcm_prebuffer_t *gate);
 
 #ifdef __cplusplus
 }

@@ -714,7 +714,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('esp_http_client_fetch_headers(client)', session)
         self.assertIn('esp_http_client_read(', session)
         # cleanup() — единственный владелец (сетевая задача), и только в ней.
-        queue = radio[radio.index('static esp_err_t queue_command('):
+        queue = radio[radio.index('static esp_err_t queue_command_ex('):
                       radio.index('static void update_title(')]
         self.assertNotIn('esp_http_client_cleanup', queue)
         self.assertNotIn('esp_http_client', queue)
@@ -723,13 +723,15 @@ class ProjectContract(unittest.TestCase):
         self.assertNotIn('esp_http_client', decoder)
         self.assertIn('RADIO_HTTP_TIMEOUT_MS          12000U', radio)
         self.assertIn('RADIO_HTTP_BUFFER_BYTES        16384', radio)
-        self.assertIn('if (content_type_is_unsupported(s_parser.content_type))', radio)
-        # Gate пропускает FLAC/AAC/Opus/Vorbis/Ogg, по-прежнему режет video/.
+        self.assertIn('if (content_type_is_unsupported(s_parser.content_type, s_worker.url))', radio)
+        # Gate пропускает FLAC/AAC/Opus/Vorbis/Ogg и прогрессивные M4A/MP4, режет прочее video/.
         self.assertIn('text_contains_ci(content_type, "flac")', radio)
         self.assertIn('text_contains_ci(content_type, "aac")', radio)
         self.assertIn('text_contains_ci(content_type, "opus")', radio)
         self.assertIn('text_contains_ci(content_type, "vorbis")', radio)
-        self.assertIn('text_contains_ci(content_type, "video/")', radio)
+        self.assertIn('text_contains_ci(content_type, "mp4")', radio)
+        self.assertIn('text_contains_ci(content_type, "m4a")', radio)
+        self.assertIn('text_starts_ci(content_type, "video/")', radio)
         self.assertIn('omnia_at32_get_recent_status(&before, RADIO_AT32_STATUS_MAX_AGE_MS)', radio)
         self.assertIn('.timeout_ms = RADIO_HTTP_TIMEOUT_MS', radio)
         self.assertIn('.buffer_size = RADIO_HTTP_BUFFER_BYTES', radio)
@@ -2235,7 +2237,7 @@ class ProjectContract(unittest.TestCase):
 
         # Ogg-FLAC content-type-гейт и накопление ≥128 байт — не тронуты.
         self.assertIn('!text_contains_ci(content_type, "ogg")', radio)
-        self.assertIn('if (content_type_is_unsupported(s_parser.content_type))',
+        self.assertIn('if (content_type_is_unsupported(s_parser.content_type, s_worker.url))',
                       radio)
         self.assertIn('#define RADIO_CODEC_DETECT_MIN_BYTES   128U', radio)
         self.assertIn('available < RADIO_CODEC_DETECT_MIN_BYTES && !eof', radio)
@@ -2292,7 +2294,7 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#include "omnia_bitrate.h"', radio)
         self.assertIn('consumed == 0U && produced == 0U', radio)
         # STOP не затирает метаданные станции (очистка только при PLAY).
-        qcmd_start = radio.index('static esp_err_t queue_command(')
+        qcmd_start = radio.index('static esp_err_t queue_command_ex(')
         qcmd = radio[qcmd_start:radio.index('\nstatic ', qcmd_start + 1)]
         qcmd_mux = qcmd[qcmd.index('portENTER_CRITICAL(&s_state_mux);'):]
         self.assertLess(qcmd_mux.index('if (kind == RADIO_CMD_PLAY)'),
@@ -3587,8 +3589,10 @@ class ProjectContract(unittest.TestCase):
             self.assertIn(f'"{action}"', dlna)
         for action in ('GetVolume', 'SetVolume', 'GetMute', 'SetMute'):
             self.assertIn(f'"{action}"', dlna)
-        # Воспроизведение — через существующий конвейер радио.
-        self.assertIn('omnia_radio_play(s_dlna_current_uri', dlna)
+        # Воспроизведение — через существующий конвейер радио (без перезаписи NVS и с finite_track).
+        self.assertIn('omnia_radio_play_with_opts(s_dlna_current_uri', dlna)
+        self.assertIn('.save_last = false', dlna)
+        self.assertIn('.finite_track = true', dlna)
         self.assertIn('omnia_radio_set_paused(true)', dlna)
         self.assertIn('omnia_radio_stop()', dlna)
         self.assertIn('dlna_promote_next', dlna)
@@ -3629,6 +3633,159 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('#define OMNIA_MDNS_INSTANCE_LABEL "OMNIA V-CORE"', mdns_parse_h)
         self.assertIn('omnia_mdns_build_service_response', mdns_c)
         self.assertIn('OMNIA_MDNS_HTTP_SERVICE', mdns_c)
+
+    def test_progressive_m4a_mp4_via_omnia_hls_seg(self):
+        """Прогрессивное воспроизведение локальных M4A/MP4 (AAC/FLAC) через omnia_hls_seg."""
+        hls_h = (ROOT / 'src/esp32/web/omnia_hls_seg.h').read_text(encoding='utf-8')
+        hls_c = (ROOT / 'src/esp32/web/omnia_hls_seg.c').read_text(encoding='utf-8')
+        parser = (ROOT / 'src/esp32/web/omnia_radio_parser.c').read_text(encoding='utf-8')
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text(encoding='utf-8')
+
+        for sym in ('omnia_mp4_prog_t', 'omnia_mp4_prog_begin', 'omnia_mp4_prog_feed',
+                    'omnia_mp4_prog_reset', 'omnia_mp4_prog_codec',
+                    'omnia_mp4_prog_aac_params', 'omnia_mp4_prog_has_streaminfo',
+                    'omnia_mp4_prog_flac_format', 'omnia_mp4_prog_saw_mdat'):
+            self.assertIn(sym, hls_h)
+            self.assertIn(sym, hls_c)
+
+        # Content-Type и суффиксы M4A/MP4 принимаются парсером и идут в MP4-ветку.
+        self.assertIn('contains_ci(value, "audio/")', parser)
+        self.assertIn('contains_ci(value, "application/mp4")', parser)
+        self.assertIn('contains_ci(value, "video/mp4")', parser)
+        for token in ('audio/mp4', 'audio/x-m4a', 'application/mp4', 'video/mp4'):
+            self.assertIn(token, radio)
+        self.assertIn('content_type_is_mp4(', radio)
+        self.assertIn('omnia_mp4_prog_begin(&s_mp4_prog)', radio)
+        self.assertIn('omnia_mp4_prog_feed(&s_mp4_prog,', radio)
+        self.assertIn('omnia_mp4_prog_reset(&s_mp4_prog)', radio)
+        self.assertIn('omnia_hls_mp4_parse_init(', radio)
+        self.assertIn('omnia_mp4_prog_aac_params(', hls_c)
+        self.assertIn('omnia_mp4_prog_flac_format(&s_mp4_prog', radio)
+
+    def test_dlna_natural_eof_next_uri_nvs_guard_and_ui_soft_stop(self):
+        """DLNA: естественный EOF без Auto-Heal, промоушен SetNextAVTransportURI,
+        защита NVS last_station и мягкий стоп веб-радио при выборе DLNA в UI."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text(encoding='utf-8')
+        dlna = (ROOT / 'src/esp32/web/omnia_dlna.c').read_text(encoding='utf-8')
+        parse = (ROOT / 'src/esp32/omnia_dlna_parse.c').read_text(encoding='utf-8')
+        pcm_h = (ROOT / 'src/esp32/include/omnia_pcm_prebuffer.h').read_text(encoding='utf-8')
+        pcm_c = (ROOT / 'src/esp32/omnia_pcm_prebuffer.c').read_text(encoding='utf-8')
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text(encoding='utf-8')
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+
+        # 1) PCM EOF gate: без ложного underrun при естественном EOF.
+        self.assertIn('eof_pending', pcm_h)
+        self.assertIn('omnia_pcm_prebuffer_mark_eof', pcm_c)
+        self.assertIn('omnia_pcm_prebuffer_release_eof', pcm_c)
+
+        # 2) Радио: конечный трек ждёт хвост PCM/I2S и шлёт уведомление в DLNA.
+        self.assertIn('omnia_audio_pcm_mark_eof();', radio)
+        self.assertIn('wait_and_finish_finite_eof(', radio)
+        self.assertIn('omnia_dlna_notify_track_eof();', radio)
+        self.assertIn('omnia_radio_is_natural_http_eof(', radio)
+        self.assertIn('omnia_radio_should_save_autostart(', radio)
+        self.assertIn('void omnia_radio_soft_stop(uint32_t fade_ms)', radio)
+
+        # 3) DLNA: SetNextAVTransportURI промоушен, STOPPED при пустой очереди, NVS guard.
+        self.assertIn('omnia_dlna_notify_track_eof(', dlna)
+        self.assertIn('s_dlna_track_eof_pending', dlna)
+        self.assertIn('omnia_radio_play_with_opts(s_dlna_current_uri', dlna)
+        self.assertIn('.save_last = false', dlna)
+        self.assertIn('.finite_track = true', dlna)
+        self.assertIn('DLNA_STOPPED', dlna)
+        self.assertIn('omnia_radio_should_save_autostart', parse)
+        self.assertIn('omnia_dlna_on_track_finished', parse)
+
+        # 4) Web UI + API: ручное переключение в DLNA мягко глушит веб-радио.
+        self.assertIn('omnia_radio_soft_stop(60U);', web)
+        self.assertIn('omnia_dlna_enter_mode();', web)
+        self.assertIn('omnia_dlna_yield_to_radio();', web)
+        self.assertIn('function selectNetMode(mode)', ui)
+        self.assertIn('soft: true, enter_dlna: true', ui)
+
+    def test_ssdp_multicast_on_sta_after_got_ip(self):
+        """SSDP multicast привязан к живому WIFI_STA_DEF после IP_EVENT_STA_GOT_IP."""
+        dlna = (ROOT / 'src/esp32/web/omnia_dlna.c').read_text(encoding='utf-8')
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text(encoding='utf-8')
+        parse = (ROOT / 'src/esp32/omnia_dlna_parse.c').read_text(encoding='utf-8')
+
+        self.assertIn('esp_netif_is_netif_up(', dlna)
+        self.assertIn('omnia_dlna_on_sta_got_ip(', dlna)
+        self.assertIn('omnia_dlna_on_sta_lost_ip(', dlna)
+        self.assertIn('omnia_dlna_on_sta_got_ip();', wifi)
+        self.assertIn('omnia_dlna_on_sta_lost_ip();', wifi)
+        self.assertIn('IP_MULTICAST_IF', dlna)
+        self.assertIn('WIFI_STA_DEF', dlna)
+        self.assertIn('ssdp_join_on_if(', dlna)
+        self.assertIn('ssdp_notify_alive(', dlna)
+        self.assertIn('NTS: ssdp:alive', dlna)
+        self.assertIn('s_udn', dlna)
+        self.assertIn('omnia_dlna_ssdp_bind_interface(', parse)
+
+    def test_lwip_tcp_wnd_128k_sdkconfig_sync_and_verification(self):
+        """Проверка и синхронизация CONFIG_LWIP_TCP_WND_DEFAULT=131072."""
+        import os, subprocess, sys, tempfile
+        sdk = (ROOT / 'sdkconfig.defaults').read_text(encoding='utf-8')
+        cmake = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
+        pio = (ROOT / 'platformio.ini').read_text(encoding='utf-8')
+        sync_py = (ROOT / 'scripts/sync_esp32_sdkconfig.py').read_text(encoding='utf-8')
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text(encoding='utf-8')
+        wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text(encoding='utf-8')
+
+        for line in ('CONFIG_LWIP_WND_SCALE=y', 'CONFIG_LWIP_TCP_RCV_SCALE=2',
+                     'CONFIG_LWIP_TCP_WND_DEFAULT=131072',
+                     'CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64',
+                     'CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y'):
+            self.assertIn(line, sdk)
+
+        self.assertIn('sync_esp32_sdkconfig.py', cmake)
+        self.assertIn('pre:scripts/sync_esp32_sdkconfig.py', pio)
+        self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT', sync_py)
+        self.assertIn('CONFIG_LWIP_WND_SCALE', sync_py)
+        self.assertIn('CONFIG_LWIP_TCP_RCV_SCALE', sync_py)
+        self.assertIn('CONFIG_LWIP_TCPIP_RECVMBOX_SIZE', sync_py)
+        self.assertIn('_Static_assert(CONFIG_LWIP_TCP_WND_DEFAULT >= 131072', radio)
+        self.assertIn('lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d', wifi)
+        self.assertIn('TCP_WND', wifi)
+        self.assertIn('TCPIP_MBOX_SIZE', wifi)
+
+        # Поведенческая проверка sync_esp32_sdkconfig.py на устаревшем sdkconfig:
+        # раньше CONFIG_LWIP_TCP_WND_DEFAULT=32768 перебивал sdkconfig.defaults.
+        script = ROOT / 'scripts/sync_esp32_sdkconfig.py'
+        with tempfile.TemporaryDirectory() as td:
+            stale = os.path.join(td, 'sdkconfig.esp32s3_omnia')
+            with open(stale, 'w', encoding='utf-8') as fh:
+                fh.write(
+                    "CONFIG_LWIP_TCP_WND_DEFAULT=32768\n"
+                    "# CONFIG_LWIP_WND_SCALE is not set\n"
+                    "CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=16\n"
+                    "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n"
+                )
+            chk_before = subprocess.run(
+                [sys.executable, str(script), '--defaults',
+                 str(ROOT / 'sdkconfig.defaults'), '--check', stale],
+                capture_output=True, text=True)
+            self.assertEqual(chk_before.returncode, 1)
+            self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT: 32768 -> 131072', chk_before.stdout)
+
+            sync_run = subprocess.run(
+                [sys.executable, str(script), '--defaults',
+                 str(ROOT / 'sdkconfig.defaults'), stale],
+                capture_output=True, text=True)
+            self.assertEqual(sync_run.returncode, 0)
+
+            with open(stale, 'r', encoding='utf-8') as fh:
+                after = fh.read()
+            self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT=131072', after)
+            self.assertIn('CONFIG_LWIP_WND_SCALE=y', after)
+            self.assertIn('CONFIG_LWIP_TCP_RCV_SCALE=2', after)
+            self.assertIn('CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64', after)
+
+            chk_after = subprocess.run(
+                [sys.executable, str(script), '--defaults',
+                 str(ROOT / 'sdkconfig.defaults'), '--check', stale],
+                capture_output=True, text=True)
+            self.assertEqual(chk_after.returncode, 0)
 
 
 if __name__ == '__main__':

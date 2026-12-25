@@ -32,9 +32,28 @@
 #include "omnia_diag.h"              /* телеметрия [DIAG]/[DIAG-EVT] в UART */
 #include "omnia_lufs.h"              /* LUFS-автоуровень: K-weighting + trim */
 #include "omnia_web.h"               /* omnia_web_volume_db(): пользовательский ползунок */
+#include "omnia_dlna_parse.h"        /* чистые политики EOF / NVS / Auto-Heal */
 #include "omnia_radio_favorites_store.h" /* trim станции живёт в плейлисте */
 #ifdef ESP_PLATFORM
+#include "omnia_dlna.h"              /* уведомление о естественном EOF трека DLNA */
 #include "sdkconfig.h"
+#include "lwip/opt.h"
+#if !defined(CONFIG_LWIP_TCP_WND_DEFAULT)
+#error "CONFIG_LWIP_TCP_WND_DEFAULT is missing; sync sdkconfig.defaults (scripts/sync_esp32_sdkconfig.py)"
+#else
+#if !defined(CONFIG_LWIP_WND_SCALE)
+#error "OMNIA requires CONFIG_LWIP_WND_SCALE=y (sync sdkconfig.defaults / remove stale sdkconfig)"
+#endif
+#if !defined(CONFIG_LWIP_TCP_RCV_SCALE) || (CONFIG_LWIP_TCP_RCV_SCALE < 2)
+#error "OMNIA requires CONFIG_LWIP_TCP_RCV_SCALE>=2 for 128 KiB TCP window"
+#endif
+_Static_assert(CONFIG_LWIP_TCP_WND_DEFAULT >= 131072,
+               "CONFIG_LWIP_TCP_WND_DEFAULT must be >= 131072 (sync sdkconfig.defaults / remove stale sdkconfig)");
+#if defined(TCP_WND)
+_Static_assert((TCP_WND) >= 131072,
+               "lwIP TCP_WND must be >= 131072 (128 KiB); run scripts/sync_esp32_sdkconfig.py");
+#endif
+#endif
 _Static_assert(CONFIG_FREERTOS_HZ == 1000,
                "CONFIG_FREERTOS_HZ must be 1000 (delete stale sdkconfig/sdkconfig.esp32s3_omnia and rebuild from sdkconfig.defaults)");
 #endif
@@ -137,6 +156,7 @@ typedef enum { RADIO_CMD_PLAY, RADIO_CMD_STOP } radio_cmd_kind_t;
 typedef struct {
     radio_cmd_kind_t kind;
     uint32_t generation;
+    bool finite_track;
     char url[OMNIA_RADIO_URL_CAP];
     char station[OMNIA_RADIO_STATION_CAP];
 } radio_cmd_t;
@@ -240,9 +260,27 @@ static inline void expand_mono_s32_inplace(int32_t *buf, size_t frames)
     }
 }
 static session_codec_t s_session_codec;
-/* Кодек, назначенный HLS-сессией по init-сегменту (stsd): decoder task
- * применяет его вместо байтовой детекции (фрагменты fMP4 без сигнатур). */
+/* Кодек, назначенный HLS-сессией по init-сегменту (stsd) или прогрессивным
+ * ISO BMFF демуксером (.m4a/.mp4): decoder task применяет его вместо
+ * байтовой детекции (фрагменты fMP4 и ADTS/FLAC-чанки без стартовых сигнатур). */
 EXT_RAM_BSS_ATTR static volatile session_codec_t s_hls_codec_hint;
+/* Прогрессивный ISO BMFF (.m4a/.mp4) демуксер — строго в Octal PSRAM
+ * (проверяется scripts/check_esp32_map.py). Владелец — только radio_task. */
+EXT_RAM_BSS_ATTR static omnia_mp4_prog_t s_mp4_prog;
+EXT_RAM_BSS_ATTR static struct {
+    uint8_t  sniff[8];
+    size_t   sniff_len;
+    uint32_t generation;
+    bool     active;
+    bool     mime_hint;
+    bool     logged;
+    bool     sniff_decided;
+} s_mp4_stream;
+/* Конечный трек (DLNA/локальный файл) и естественный EOF без Auto-Heal. */
+static volatile bool s_finite_track;
+static volatile bool s_decoder_eof_reached;
+static volatile bool s_natural_eof;
+static volatile bool s_decoded_any;
 static const omnia_decoder_ops_t *s_plugin_ops;
 static omnia_decoder_format_t s_plugin_format;
 /* Адаптивное окно FLAC-сессии (см. RADIO_FLAC_WINDOW_BASE_BYTES). */
@@ -342,6 +380,7 @@ static uint32_t decoder_ack_generation(void)
 
 static void acknowledge_decoder_reset(uint32_t generation)
 {
+    omnia_audio_pcm_release_eof_gate();
     portENTER_CRITICAL(&s_stream_mux);
     s_decoder_ack_generation = generation;
     portEXIT_CRITICAL(&s_stream_mux);
@@ -781,8 +820,9 @@ static bool human_station_name(const char *name)
 
 /* The mailbox item is static as well: Play/Stop calls may come from HTTPD or
  * other tasks, so serialize the small copy before xQueueOverwrite(). */
-static esp_err_t queue_command(radio_cmd_kind_t kind,
-                               const char *url, const char *station)
+static esp_err_t queue_command_ex(radio_cmd_kind_t kind,
+                                  const char *url, const char *station,
+                                  bool finite_track)
 {
     if (!s_queue || !s_submit_lock || !s_compressed_lock ||
         !s_decoder_task || xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) {
@@ -793,10 +833,15 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     if (s_submit_generation == 0U) ++s_submit_generation;
     s_submit_command.kind = kind;
     s_submit_command.generation = s_submit_generation;
+    s_submit_command.finite_track = (kind == RADIO_CMD_PLAY) ? finite_track : false;
     copy_text(s_submit_command.url, sizeof(s_submit_command.url), url);
     copy_text(s_submit_command.station, sizeof(s_submit_command.station), station);
     s_stop_requested = true;
     s_watchdog_reconnect = false; /* новая команда — хвост старого watchdog'а не тащим */
+    s_finite_track = (kind == RADIO_CMD_PLAY) ? finite_track : false;
+    s_decoder_eof_reached = false;
+    s_decoded_any = false;
+    s_natural_eof = false;
     set_stream_generation(s_submit_generation);
     s_paused = false;
     s_pause_muted = false;
@@ -804,6 +849,7 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
      * before a new network request can re-enable PCM writes. The network task
      * notices the new generation within one read timeout, tears the previous
      * HTTP session down itself and then dequeues this command. */
+    omnia_audio_pcm_release_eof_gate();
     omnia_audio_pcm_stream_reset(false);
     compressed_ring_reset(s_submit_generation);
 
@@ -844,6 +890,12 @@ static esp_err_t queue_command(radio_cmd_kind_t kind,
     const BaseType_t queued = xQueueOverwrite(s_queue, &s_submit_command);
     xSemaphoreGive(s_submit_lock);
     return queued == pdPASS ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t queue_command(radio_cmd_kind_t kind,
+                               const char *url, const char *station)
+{
+    return queue_command_ex(kind, url, station, false);
 }
 
 static void update_title(const char *title)
@@ -903,12 +955,35 @@ static bool text_starts_ci(const char *text, const char *prefix)
     return true;
 }
 
-static bool content_type_is_unsupported(const char *content_type)
+static bool url_path_has_suffix_ci(const char *url, const char *suffix)
 {
+    if (!url || !suffix) return false;
+    const char *end = strchr(url, '?');
+    if (!end) end = strchr(url, '#');
+    if (!end) end = url + strlen(url);
+    const size_t slen = strlen(suffix);
+    if ((size_t)(end - url) < slen) return false;
+    return has_suffix_ci(end - slen, suffix);
+}
+
+static bool content_type_is_mp4(const char *content_type, const char *url)
+{
+    if (url_path_has_suffix_ci(url, ".m4a") ||
+        url_path_has_suffix_ci(url, ".mp4")) {
+        return true;
+    }
+    if (!content_type || !*content_type) return false;
+    return text_contains_ci(content_type, "mp4") ||
+           text_contains_ci(content_type, "m4a");
+}
+
+static bool content_type_is_unsupported(const char *content_type, const char *url)
+{
+    (void)url;
     if (!content_type || !*content_type) return false;
     if (text_starts_ci(content_type, "audio/")) {
-        /* Поддерживаем MP3, AAC/HE-AAC, FLAC, Ogg (FLAC/Opus/Vorbis), Opus и Vorbis;
-         * прочие экзотические audio-* (напр. webm) отсекаются до чтения тела. */
+        /* Поддерживаем MP3, AAC/HE-AAC, FLAC, Ogg (FLAC/Opus/Vorbis), Opus, Vorbis
+         * и прогрессивный ISO BMFF (audio/mp4, audio/x-m4a, audio/m4a). */
         return !text_contains_ci(content_type, "mpeg") &&
                !text_contains_ci(content_type, "mp3") &&
                !text_contains_ci(content_type, "mpg") &&
@@ -916,13 +991,20 @@ static bool content_type_is_unsupported(const char *content_type)
                !text_contains_ci(content_type, "aac") &&
                !text_contains_ci(content_type, "opus") &&
                !text_contains_ci(content_type, "vorbis") &&
-               !text_contains_ci(content_type, "ogg");
+               !text_contains_ci(content_type, "ogg") &&
+               !text_contains_ci(content_type, "mp4") &&
+               !text_contains_ci(content_type, "m4a");
     }
-    if (text_contains_ci(content_type, "video/")) return true;
-    /* application/ogg (Ogg-FLAC), application/aac, application/flac —
-     * контейнер подтверждает байтовая детекция в задаче декодера.
-     * Хотфикс: audio/ogg (см. ветку audio/ выше) проходит так же —
-     * отказ «требуется MP3» для Ogg/FLAC-станций убран. */
+    if (text_starts_ci(content_type, "video/")) {
+        /* NAS/телефоны/DLNA нередко отдают .m4a/.mp4 с Content-Type: video/mp4. */
+        if (text_contains_ci(content_type, "mp4") &&
+            !text_contains_ci(content_type, "mpeg")) {
+            return false;
+        }
+        return true;
+    }
+    /* application/ogg, application/aac, application/flac, application/mp4 —
+     * контейнер подтверждает байтовая детекция или ISO BMFF демуксер. */
     return false;
 }
 
@@ -1284,6 +1366,7 @@ static void radio_decoder_task(void *arg)
             portENTER_CRITICAL(&s_state_mux);
             s_decoded_frame_seq = 0U;
             portEXIT_CRITICAL(&s_state_mux);
+            s_decoded_any = false;
             plugin_zero_progress = 0U;
             plugin_drain_pending = false;
             s_flac_wide_window = false;
@@ -1355,7 +1438,7 @@ static void radio_decoder_task(void *arg)
             omnia_start_wd_set_target(&s_start_wd, omnia_audio_get_prebuffer_ms());
             omnia_start_wd_progress(&s_start_wd, omnia_audio_pcm_filled_frames(),
                                     compressed_ring_used(), now_wd);
-            switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
+            if (!(s_finite_track && eof)) switch (omnia_start_wd_tick(&s_start_wd, now_wd)) {
             case OMNIA_WD_EXPIRED:
                 if (s_session_codec == SESSION_UNKNOWN) {
                     fail_stream(generation,
@@ -1399,7 +1482,7 @@ static void radio_decoder_task(void *arg)
          * watchdog (кап 12–20 с по цели), а Auto-Heal сюда приходит только
          * из уже играющего эфира. */
         const bool buffering_stuck = s_start_wd.start_completed &&
-            pcm_stream_ready && !s_paused &&
+            pcm_stream_ready && !s_paused && !(s_finite_track && eof) &&
             id3_skip_remaining == 0U && omnia_audio_pcm_is_buffering();
         if (buffering_stuck) {
             const int64_t now = esp_timer_get_time();
@@ -1479,6 +1562,16 @@ static void radio_decoder_task(void *arg)
             /* Reset decoder reservoir state at a clean stream boundary, even
              * when EOF followed an exact frame boundary with no tail bytes. */
             if (eof) {
+                if (s_finite_track && !s_decoder_eof_reached &&
+                    s_decoded_any) {
+                    /* Естественный конец конечного трека: разрешаем I2S доиграть
+                     * хвост PCM-кольца без underrun и будим сетевую задачу. */
+                    omnia_audio_pcm_mark_eof();
+                    s_decoder_eof_reached = true;
+                    ESP_LOGI(TAG, "PCM EOF: декодер дошёл до конца конечного трека (хвост доигрывается)");
+                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+                    continue;
+                }
                 mp3dec_init(&s_mp3);
                 if (session_is_ogg(s_session_codec) && s_plugin_ops) {
                     /* Фоновый реконнект ТОЙ ЖЕ станции (тот же generation,
@@ -1500,10 +1593,11 @@ static void radio_decoder_task(void *arg)
 
         /* Хотфикс стабилизации: накапливаем ≥ RADIO_CODEC_DETECT_MIN_BYTES
          * байтов ДО любого решения о кодеке и до того, как minimp3-путь ниже
-         * (no-sync-сброс) съест сигнатуру. Так OggS + fLaC распознаётся
-         * точно даже без .flac в URL и без помощи Content-Type; поток,
-         * кончившийся раньше (eof), решаем по тому, что есть. */
+         * (no-sync-сброс) съест сигнатуру. Если кодек уже назначен HLS init
+         * или прогрессивным MP4/M4A демуксером (s_hls_codec_hint), стартуем
+         * немедленно без ожидания 128 Б. */
         if (s_session_codec == SESSION_UNKNOWN &&
+            s_hls_codec_hint == SESSION_UNKNOWN &&
             available < RADIO_CODEC_DETECT_MIN_BYTES && !eof) {
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
@@ -1617,6 +1711,7 @@ static void radio_decoder_task(void *arg)
                 portEXIT_CRITICAL(&s_state_mux);
             }
             if (produced > 0U) {
+                s_decoded_any = true;
                 if (s_plugin_format.channels == 1U)
                     expand_mono_s32_inplace(s_plugin_out, produced);
                 write_pcm_s32(s_plugin_out, produced,
@@ -1634,6 +1729,18 @@ static void radio_decoder_task(void *arg)
                 continue;
             }
             case OMNIA_DECODER_EOF:
+                if (s_finite_track && eof && s_decoded_any && !s_decoder_eof_reached) {
+                    if (session_is_ogg(s_session_codec) && s_plugin_ops) {
+                        s_plugin_ops->reset(NULL);
+                        plugin_drain_pending = false;
+                    }
+                    if (available == 0U) {
+                        omnia_audio_pcm_mark_eof();
+                        s_decoder_eof_reached = true;
+                        ESP_LOGI(TAG, "PCM EOF: декодер завершил конечный трек (хвост доигрывается)");
+                    }
+                    continue;
+                }
                 if (session_is_ogg(s_session_codec)) {
                     /* Межкодековый переход на границе OggS BOS (напр. Opus -> Vorbis
                      * в одном HTTP-потоке): передетекция следующего сегмента без
@@ -1650,6 +1757,12 @@ static void radio_decoder_task(void *arg)
             }
             if (consumed == 0U && produced == 0U &&
                 res != OMNIA_DECODER_FORMAT_CHANGED) {
+                if (eof && s_finite_track && s_decoded_any && available > 0U) {
+                    /* Хвостовые байты метаданных/выравнивания в конце конечного файла —
+                     * добираем, чтобы на следующей итерации зафиксировать EOF. */
+                    (void)compressed_ring_consume(available, generation);
+                    continue;
+                }
                 /* Не сжигаем окно, если плагин выдал PCM (из ogg_stash_/pending)
                  * или сменил формат. Для decode_ogg (20-мс бюджет) также ждём
                  * RADIO_PLUGIN_STALL_CYCLES пустых циклов на полном окне, прежде
@@ -1753,6 +1866,7 @@ static void radio_decoder_task(void *arg)
             if (!compressed_ring_consume(consumed, generation)) continue;
             if (samples > 0) {
                 mp3_frame_seen = true;
+                s_decoded_any = true;
                 if (bitrate.mode == OMNIA_BR_MODE_UNKNOWN) {
                     omnia_bitrate_set_mode(&bitrate, OMNIA_BR_MODE_MP3);
                 }
@@ -1910,13 +2024,163 @@ static bool append_playlist_data(const uint8_t *data, size_t len)
     return true;
 }
 
+static void mp4_prog_stream_reset(void)
+{
+    omnia_mp4_prog_reset(&s_mp4_prog);
+    memset(&s_mp4_stream, 0, sizeof(s_mp4_stream));
+}
+
+static const char *hls_codec_name(omnia_hls_mp4_codec_t codec);
+
+static void mp4_prog_sync_codec_and_log(uint32_t generation)
+{
+    const omnia_hls_mp4_codec_t codec = omnia_mp4_prog_codec(&s_mp4_prog);
+    switch (codec) {
+    case OMNIA_HLS_MP4_AAC:
+        s_hls_codec_hint = SESSION_AAC;
+        break;
+    case OMNIA_HLS_MP4_FLAC:
+        s_hls_codec_hint = SESSION_FLAC;
+        break;
+    case OMNIA_HLS_MP4_OPUS:
+        s_hls_codec_hint = SESSION_OPUS;
+        break;
+    default:
+        break;
+    }
+    if (!s_mp4_stream.logged && codec != OMNIA_HLS_MP4_NONE) {
+        s_mp4_stream.logged = true;
+        if (codec == OMNIA_HLS_MP4_FLAC && omnia_mp4_prog_has_streaminfo(&s_mp4_prog)) {
+            uint32_t hz = 0U;
+            uint8_t bits = 0U, ch = 0U;
+            if (omnia_mp4_prog_flac_format(&s_mp4_prog, &hz, &bits, &ch)) {
+                portENTER_CRITICAL(&s_state_mux);
+                s_state.sample_rate_hz = hz;
+                s_state.bits_per_sample = bits;
+                copy_text(s_state.codec, sizeof(s_state.codec), "FLAC");
+                portEXIT_CRITICAL(&s_state_mux);
+                ESP_LOGI("radio", "MP4/M4A: кодек FLAC (STREAMINFO %lu Гц, %u бит, %u ch)",
+                         (unsigned long)hz, (unsigned)bits, (unsigned)ch);
+            } else {
+                ESP_LOGI("radio", "MP4/M4A: кодек FLAC (прогрессивный ISO BMFF)");
+            }
+        } else {
+            ESP_LOGI("radio", "MP4/M4A: кодек %s (прогрессивный ISO BMFF)",
+                     hls_codec_name(codec));
+        }
+        if (s_decoder_task) xTaskNotifyGive(s_decoder_task);
+    }
+    (void)generation;
+}
+
+static void mp4_prog_activate(uint32_t generation)
+{
+    if (s_mp4_stream.active) return;
+    omnia_mp4_prog_begin(&s_mp4_prog);
+    s_mp4_stream.active = true;
+    s_mp4_stream.sniff_decided = true;
+    s_mp4_stream.sniff_len = 0U;
+    s_mp4_stream.logged = false;
+    s_mp4_stream.generation = generation;
+}
+
+static bool mp4_prog_sink_write(void *user, const uint8_t *chunk, size_t len)
+{
+    (void)user;
+    if (len == 0U) return true;
+    if (!chunk || !stream_active(s_worker.generation)) return false;
+    mp4_prog_sync_codec_and_log(s_worker.generation);
+    if (!s_radio_locked) {
+        s_radio_locked_us = esp_timer_get_time();
+        s_radio_locked = true;
+        const unsigned long net_ms = (unsigned long)
+            ((s_radio_locked_us - s_net_phase_t0_us) / 1000);
+        ESP_LOGI(TAG, "Radio locked (MP4/M4A): подключение заняло %lu мс", net_ms);
+        omnia_diag_event("Radio locked (MP4/M4A): подключение %lu мс", net_ms);
+    }
+    if (!compressed_ring_write(chunk, len, s_worker.generation)) {
+        if (stream_active(s_worker.generation) && !s_watchdog_reconnect) {
+            (void)record_stream_error(s_worker.generation,
+                                      "radio compressed ring write failed");
+        }
+        return false;
+    }
+    if (!s_worker.audio_started) {
+        s_worker.audio_started = true;
+        if (!s_paused && stream_active(s_worker.generation)) {
+            set_state(OMNIA_RADIO_BUFFERING, "");
+        }
+    }
+    return true;
+}
+
 static bool feed_audio_data(const uint8_t *data, size_t len)
 {
     if (len == 0U) return true;
+    if (!data) {
+        (void)record_stream_error(s_worker.generation, "radio HTTP data is null");
+        return false;
+    }
     if (!s_worker.audio_started) {
         s_worker.audio_started = true;
         if (!s_paused) set_state(OMNIA_RADIO_BUFFERING, "");
     }
+
+    /* Прогрессивные .m4a/.mp4: если MIME/URL указывают на ISO BMFF — сразу
+     * в потоковый демуксер omnia_hls_seg.c; иначе sniff первых 8 байт ловит
+     * даже application/octet-stream от NAS/DLNA. */
+    if (!s_mp4_stream.active && !s_mp4_stream.sniff_decided) {
+        if (s_mp4_stream.mime_hint ||
+            url_path_has_suffix_ci(s_worker.url, ".m4a") ||
+            url_path_has_suffix_ci(s_worker.url, ".mp4")) {
+            mp4_prog_activate(s_worker.generation);
+        } else {
+            const size_t need = sizeof(s_mp4_stream.sniff) - s_mp4_stream.sniff_len;
+            const size_t take = (len < need) ? len : need;
+            memcpy(s_mp4_stream.sniff + s_mp4_stream.sniff_len, data, take);
+            s_mp4_stream.sniff_len += take;
+            if (s_mp4_stream.sniff_len < sizeof(s_mp4_stream.sniff)) {
+                return true; /* ждём первые 8 байт для распознавания ISO BMFF */
+            }
+            if (omnia_radio_mp4_sniff_box(s_mp4_stream.sniff,
+                                          s_mp4_stream.sniff_len)) {
+                mp4_prog_activate(s_worker.generation);
+                const bool fed = omnia_mp4_prog_feed(
+                    &s_mp4_prog, s_mp4_stream.sniff, s_mp4_stream.sniff_len,
+                    mp4_prog_sink_write, NULL);
+                s_mp4_stream.sniff_len = 0U;
+                if (!fed) return false;
+                if (omnia_mp4_prog_unsupported(&s_mp4_prog)) {
+                    (void)record_stream_error(s_worker.generation,
+                        "Кодек MP4/M4A не поддерживается (нужны AAC/FLAC/Opus)");
+                    return false;
+                }
+                mp4_prog_sync_codec_and_log(s_worker.generation);
+                return (take < len)
+                    ? feed_audio_data(data + take, len - take) : true;
+            }
+            s_mp4_stream.sniff_decided = true;
+            const bool ok = audio_stream_bytes(s_mp4_stream.sniff,
+                                               s_mp4_stream.sniff_len);
+            s_mp4_stream.sniff_len = 0U;
+            if (!ok) return false;
+            return (take < len) ? audio_stream_bytes(data + take, len - take) : true;
+        }
+    }
+
+    if (s_mp4_stream.active) {
+        const bool fed = omnia_mp4_prog_feed(&s_mp4_prog, data, len,
+                                             mp4_prog_sink_write, NULL);
+        if (!fed) return false;
+        mp4_prog_sync_codec_and_log(s_worker.generation);
+        if (omnia_mp4_prog_unsupported(&s_mp4_prog)) {
+            (void)record_stream_error(s_worker.generation,
+                "Кодек MP4/M4A не поддерживается (нужны AAC/FLAC/Opus)");
+            return false;
+        }
+        return true;
+    }
+
     return audio_stream_bytes(data, len);
 }
 
@@ -2009,10 +2273,13 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
                     ESP_LOGI(TAG, "HTTP Content-Type: %s",
                              s_parser.content_type[0] ? s_parser.content_type : "unspecified");
                 }
-                if (content_type_is_unsupported(s_parser.content_type)) {
+                if (content_type_is_unsupported(s_parser.content_type, s_worker.url)) {
                     (void)record_stream_error(s_worker.generation,
-                                              "Кодек станции не поддерживается (MP3/AAC/FLAC/Opus/Vorbis)");
+                                              "Кодек станции не поддерживается (MP3/AAC/FLAC/Opus/Vorbis/MP4)");
                     return ESP_ERR_NOT_SUPPORTED;
+                }
+                if (content_type_is_mp4(s_parser.content_type, s_worker.url)) {
+                    s_mp4_stream.mime_hint = true;
                 }
             }
             /* Этап 2.1: заявленный станцией битрейт из заголовка icy-br —
@@ -2275,6 +2542,8 @@ static bool autoheal_wait(uint32_t generation, unsigned *retries,
                           const char *reason)
 {
     if (!retries || !stream_active(generation)) return false;
+    /* Конечный трек (DLNA / локальный файл) не переподключается через Auto-Heal. */
+    if (s_finite_track) return false;
     s_diag_sock_state = "RECONN";  /* телеметрия [DIAG]: идёт Auto-Heal */
     omnia_diag_event("Auto-Heal: %s (ретрай %u/%u)", reason,
                      *retries, RADIO_AUTO_HEAL_MAX_RETRIES);
@@ -2917,6 +3186,74 @@ static bool radio_hls_run(const char *url, uint32_t generation,
     }
 }
 
+/* Ожидание естественного EOF конечного трека (DLNA / локальный файл .m4a/.mp4):
+ * ждём, пока декодер разберёт остаток сжатого кольца и I2S-фидер доиграет
+ * PCM-подушку до нуля, затем даём ограниченное окно на доигрывание хвоста I2S
+ * DMA и переводим радио в STOPPED с флагом s_natural_eof=true (без ERROR/Auto-Heal). */
+static void wait_and_finish_finite_eof(uint32_t generation)
+{
+    if (!stream_active(generation)) return;
+    const int64_t t0_us = esp_timer_get_time();
+    const int64_t max_total_us = 120000000LL; /* жёсткий потолок 120 с */
+    int64_t last_progress_us = t0_us;
+    size_t prev_pcm = omnia_audio_pcm_filled_frames();
+    size_t prev_comp = compressed_ring_used();
+    bool decoder_done = false;
+    bool pcm_drained = false;
+
+    while (stream_active(generation) && (esp_timer_get_time() - t0_us) < max_total_us) {
+        if (!s_decoder_eof_reached && s_decoder_task) {
+            xTaskNotifyGive(s_decoder_task);
+        }
+        const bool dec_eof = s_decoder_eof_reached;
+        const size_t pcm_frames = omnia_audio_pcm_filled_frames();
+        const size_t comp_used = compressed_ring_used();
+        if (dec_eof && comp_used == 0U) {
+            omnia_audio_pcm_mark_eof();
+        }
+        if (pcm_frames != prev_pcm || comp_used != prev_comp || dec_eof) {
+            if (pcm_frames != prev_pcm || comp_used != prev_comp) {
+                last_progress_us = esp_timer_get_time();
+                prev_pcm = pcm_frames;
+                prev_comp = comp_used;
+            }
+        }
+        if (dec_eof && pcm_frames == 0U) {
+            decoder_done = true;
+            pcm_drained = true;
+            break;
+        }
+        if ((esp_timer_get_time() - last_progress_us) >= 4000000LL) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!stream_active(generation)) return;
+
+    /* Гарантированно открываем PCM EOF-гейт перед завершением трека. */
+    omnia_audio_pcm_release_eof_gate();
+    if (decoder_done && pcm_drained) {
+        /* Ждём физического доигрывания DMA-остатка I2S (ограниченно, ≤400 мс). */
+        const int64_t tail_until_us = esp_timer_get_time() + 400000LL;
+        while (stream_active(generation) && esp_timer_get_time() < tail_until_us) {
+            if (omnia_audio_i2s_fill_ms() == 0U && esp_timer_get_time() >= last_progress_us + 40000LL) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    } else {
+        ESP_LOGW(TAG, "Finite EOF: ожидание хвоста остановлено по лимиту "
+                 "(decoder_eof=%d, pcm_drained=%d) — чистый STOPPED",
+                 decoder_done ? 1 : 0, pcm_drained ? 1 : 0);
+    }
+    if (!stream_active(generation)) return;
+    s_finite_track = false;
+    s_natural_eof = true;
+    set_state(OMNIA_RADIO_STOPPED, "");
+    ESP_LOGI(TAG, "Track EOF: естественное завершение трека → STOPPED (natural_eof=1)");
+    omnia_dlna_notify_track_eof();
+}
+
 static void run_station(const radio_cmd_t *cmd)
 {
     if (!cmd || !s_queue || !s_compressed_lock || !s_pcm_block ||
@@ -2926,6 +3263,12 @@ static void run_station(const radio_cmd_t *cmd)
         return;
     }
     s_worker.generation = cmd->generation;
+    s_finite_track = cmd->finite_track;
+    s_decoder_eof_reached = false;
+    s_decoded_any = false;
+    s_natural_eof = false;
+    mp4_prog_stream_reset();
+    s_hls_codec_hint = SESSION_UNKNOWN;
     copy_text(s_worker.url, sizeof(s_worker.url), cmd->url);
     copy_text(s_worker.station, sizeof(s_worker.station), cmd->station);
     s_worker.prev_redirect_url[0] = '\0';
@@ -2977,6 +3320,10 @@ static void run_station(const radio_cmd_t *cmd)
             esp_http_client_handle_t client = esp_http_client_init(&config);
             if (!client) {
                 compressed_ring_mark_eof(cmd->generation);
+                if (s_finite_track) {
+                    store_error(cmd->generation, "не удалось создать HTTP-клиент");
+                    return;
+                }
                 if (!autoheal_wait(cmd->generation, &reconnect_retries,
                                    "не удалось создать HTTP-клиент")) return;
                 continue;
@@ -3241,25 +3588,104 @@ static void run_station(const radio_cmd_t *cmd)
                 continue;
             }
 
+            /* Досылаем короткий хвост (< 8 Б), если файл оказался крошечным. */
+            if (!s_mp4_stream.active && !s_mp4_stream.sniff_decided &&
+                s_mp4_stream.sniff_len > 0U && s_parser.audio_mode) {
+                s_mp4_stream.sniff_decided = true;
+                (void)audio_stream_bytes(s_mp4_stream.sniff, s_mp4_stream.sniff_len);
+                s_mp4_stream.sniff_len = 0U;
+            }
+
             /* ON_FINISH is not guaranteed on every socket error/cancellation. */
             compressed_ring_mark_eof(cmd->generation);
             if (!stream_active(cmd->generation)) return;
+
+            /* Ошибки разбора прогрессивного ISO BMFF (.m4a/.mp4) до автохила. */
+            if (s_mp4_stream.active) {
+                if (omnia_mp4_prog_unsupported(&s_mp4_prog)) {
+                    store_error(cmd->generation,
+                                "Кодек MP4/M4A не поддерживается (нужны AAC/FLAC/Opus)");
+                    mp4_prog_stream_reset();
+                    return;
+                }
+                if (err == ESP_OK && status >= 200 && status < 300 && body_result == 0 &&
+                    !omnia_mp4_prog_saw_mdat(&s_mp4_prog) && omnia_mp4_prog_saw_ftyp(&s_mp4_prog)) {
+                    store_error(cmd->generation,
+                                "В MP4/M4A не найдено аудиоданных (нужны AAC/FLAC/Opus)");
+                    mp4_prog_stream_reset();
+                    return;
+                }
+            }
+
+            const bool finite_or_mp4 = s_finite_track || s_mp4_stream.active;
+            const bool natural_eof = omnia_radio_is_natural_http_eof(
+                finite_or_mp4, status, body_result, s_decoded_any);
+            if (natural_eof) {
+                if (!s_decoded_any && s_decoder_task) {
+                    /* Короткий локальный файл: даём декодеру до 300 мс выдать первые PCM. */
+                    const int64_t wait_dec_us = esp_timer_get_time() + 300000LL;
+                    while (stream_active(cmd->generation) &&
+                           !s_decoded_any &&
+                           esp_timer_get_time() < wait_dec_us) {
+                        xTaskNotifyGive(s_decoder_task);
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    }
+                }
+                if (!stream_active(cmd->generation)) {
+                    mp4_prog_stream_reset();
+                    return;
+                }
+                if (!s_decoded_any) {
+                    store_error(cmd->generation,
+                                s_mp4_stream.active
+                                    ? "В MP4/M4A не найдено декодируемого аудио (AAC/FLAC/Opus)"
+                                    : "Пустой или неподдерживаемый аудиофайл");
+                    mp4_prog_stream_reset();
+                    return;
+                }
+                ESP_LOGI(TAG, "HTTP EOF (%s): тело прочитано полностью (status=%d) — "
+                         "ждём доигрывание PCM без Auto-Heal",
+                         s_mp4_stream.active ? "MP4/M4A" : "конечный трек",
+                         status);
+                wait_and_finish_finite_eof(cmd->generation);
+                mp4_prog_stream_reset();
+                return;
+            }
+
             if (err != ESP_OK || status == 0 || status >= 500) {
+                if (s_finite_track) {
+                    store_error(cmd->generation, "ошибка сети при воспроизведении трека");
+                    mp4_prog_stream_reset();
+                    return;
+                }
                 if (!autoheal_wait(cmd->generation, &reconnect_retries,
-                                   "ошибка TCP/HTTP потока")) return;
+                                   "ошибка TCP/HTTP потока")) {
+                    mp4_prog_stream_reset();
+                    return;
+                }
                 continue;
             }
             if (status < 200 || status >= 300) {
                 store_error(cmd->generation, "радиостанция вернула HTTP ошибку");
+                mp4_prog_stream_reset();
                 return;
             }
-            if (!finish_text_plain_probe()) return;
-            /* HLS Live (.m3u8): собственная сессия вместо прямого потока. */
+            if (!finish_text_plain_probe()) {
+                mp4_prog_stream_reset();
+                return;
+            }
+            /* HLS Live/VOD (.m3u8): собственная сессия вместо прямого потока. */
             if (hls_response_detected()) {
-                radio_hls_run(s_worker.url, cmd->generation,
-                              s_parser.playlist, s_parser.playlist_len);
+                const bool hls_ok = radio_hls_run(s_worker.url, cmd->generation,
+                                                  s_parser.playlist,
+                                                  s_parser.playlist_len);
                 hls_client_close();   /* keep-alive закрыть на выходе */
                 compressed_ring_mark_eof(cmd->generation);
+                if (hls_ok && stream_active(cmd->generation) && s_decoded_any &&
+                    (s_finite_track || s_mp4_stream.active)) {
+                    wait_and_finish_finite_eof(cmd->generation);
+                }
+                mp4_prog_stream_reset();
                 return;
             }
             if (s_parser.playlist_mode ||
@@ -3267,6 +3693,7 @@ static void run_station(const radio_cmd_t *cmd)
                 if (!extract_playlist_url((const char *)s_parser.playlist,
                                           s_worker.next_url, sizeof(s_worker.next_url))) {
                     store_error(cmd->generation, "в плейлисте нет URL потока");
+                    mp4_prog_stream_reset();
                     return;
                 }
                 copy_text(s_worker.url, sizeof(s_worker.url), s_worker.next_url);
@@ -3275,6 +3702,7 @@ static void run_station(const radio_cmd_t *cmd)
                 reconnect_retries = 0U;
                 ++playlist_depth;
                 followed_playlist = true;
+                mp4_prog_stream_reset();
                 break;
             }
 
@@ -3290,8 +3718,16 @@ static void run_station(const radio_cmd_t *cmd)
             const char *end_reason = body_result == -ESP_ERR_HTTP_EAGAIN
                 ? "нет входных данных дольше 8 с"
                 : (body_result == 0 ? "поток завершился" : "разрыв TCP");
+            if (s_finite_track) {
+                store_error(cmd->generation, "разрыв соединения при воспроизведении трека");
+                mp4_prog_stream_reset();
+                return;
+            }
             if (!autoheal_wait(cmd->generation, &reconnect_retries,
-                               end_reason)) return;
+                               end_reason)) {
+                mp4_prog_stream_reset();
+                return;
+            }
         }
 
         if (!stream_active(cmd->generation)) return;
@@ -3328,6 +3764,10 @@ static void radio_task(void *arg)
             s_stop_requested = true;
             s_paused = false;
             s_pause_muted = false;
+            s_finite_track = false;
+            s_decoder_eof_reached = false;
+            s_decoded_any = false;
+            mp4_prog_stream_reset();
             xSemaphoreGive(s_submit_lock);
             lufs_deactivate(); /* явный стоп: поправка станции не переживает эфир */
             continue;
@@ -3464,7 +3904,22 @@ task_create_failed:
     return ESP_ERR_NO_MEM;
 }
 
+static bool radio_url_looks_like_dlna(const char *url)
+{
+    if (!url || !*url) return false;
+    return text_contains_ci(url, "/dlna/") ||
+           text_contains_ci(url, ":49152/") ||
+           text_contains_ci(url, ":8200/") ||
+           text_contains_ci(url, ":50000/");
+}
+
 esp_err_t omnia_radio_play(const char *url, const char *station)
+{
+    return omnia_radio_play_with_opts(url, station, NULL);
+}
+
+esp_err_t omnia_radio_play_with_opts(const char *url, const char *station,
+                                     const omnia_radio_play_opts_t *opts)
 {
     /* Stage-2 §5.4: новый запуск — новый стартовый кап (12–20 с по цели)
      * и свежий токен единственного быстрого reconnect'а (Auto-Heal их
@@ -3487,12 +3942,18 @@ esp_err_t omnia_radio_play(const char *url, const char *station)
         (void)omnia_at32_send_cmd_sync(OMNIA_CMD_UNMUTE, &unmute, sizeof(unmute), 400U);
         s_pause_muted = false;
     }
+    const bool save_last = opts ? opts->save_last : true;
+    const bool finite_track = opts ? opts->finite_track : false;
     const esp_err_t err =
-        queue_command(RADIO_CMD_PLAY, url, station && *station ? station : url);
-    /* Этап 2.1 (автозапуск): запоминаем последнюю запущенную станцию — при
-     * подаче питания OMNIA возобновит именно её (если autoplay включён). */
-    if (err == ESP_OK)
+        queue_command_ex(RADIO_CMD_PLAY, url, station && *station ? station : url,
+                         finite_track);
+    /* Этап 2.1 (автозапуск): запоминаем последнюю запущенную станцию радио —
+     * DLNA-треки и запросы с save_last=false НЕ перезаписывают NVS last_station. */
+    if (err == ESP_OK &&
+        omnia_radio_should_save_autostart(save_last,
+                                          finite_track || radio_url_looks_like_dlna(url))) {
         radio_save_last_station(url, station && *station ? station : url);
+    }
     return err;
 }
 
@@ -3528,6 +3989,55 @@ esp_err_t omnia_radio_set_paused(bool paused)
 void omnia_radio_stop(void)
 {
     (void)queue_command(RADIO_CMD_STOP, NULL, NULL);
+}
+
+void omnia_radio_soft_stop(uint32_t fade_ms)
+{
+    if (!s_queue) return;
+    if (fade_ms == 0U) fade_ms = 60U;
+    if (fade_ms > 150U) fade_ms = 150U;
+
+    portENTER_CRITICAL(&s_state_mux);
+    const omnia_radio_state_t cur_state = s_paused ? OMNIA_RADIO_PAUSED : s_state.state;
+    portEXIT_CRITICAL(&s_state_mux);
+
+    if (cur_state != OMNIA_RADIO_STOPPED && cur_state != OMNIA_RADIO_ERROR) {
+        omnia_at32_status_t at32;
+        omnia_at32_get_latest_status(&at32);
+        const bool esp32_i2s_active =
+            at32.active_i2s_src == (uint8_t)OMNIA_SRC_ESP32_I2S ||
+            at32.active_i2s_src == (uint8_t)OMNIA_SRC_NONE_SILENCE;
+        if (!at32.muted && esp32_i2s_active) {
+            const omnia_cmd_mute_t mute = {
+                .ramp_ms = (uint16_t)fade_ms,
+                .hard_xsmt = 0U,
+            };
+            (void)omnia_at32_send_cmd_sync(OMNIA_CMD_MUTE, &mute, sizeof(mute), 400U);
+            s_pause_muted = true;
+            vTaskDelay(pdMS_TO_TICKS(fade_ms));
+        }
+    }
+    omnia_audio_pcm_clear();
+    (void)queue_command(RADIO_CMD_STOP, NULL, NULL);
+}
+
+bool omnia_radio_is_active(void)
+{
+    if (!s_queue || s_stop_requested) return false;
+    portENTER_CRITICAL(&s_state_mux);
+    const omnia_radio_state_t st = s_paused ? OMNIA_RADIO_PAUSED : s_state.state;
+    portEXIT_CRITICAL(&s_state_mux);
+    return st == OMNIA_RADIO_CONNECTING ||
+           st == OMNIA_RADIO_BUFFERING ||
+           st == OMNIA_RADIO_PLAYING ||
+           st == OMNIA_RADIO_PAUSED;
+}
+
+bool omnia_radio_consume_natural_eof(void)
+{
+    const bool v = s_natural_eof;
+    s_natural_eof = false;
+    return v;
 }
 
 void omnia_radio_get_status(omnia_radio_status_t *out)
@@ -3610,6 +4120,7 @@ void omnia_radio_get_custom(char *url, size_t url_cap, char *station, size_t sta
 static void radio_save_last_station(const char *url, const char *name)
 {
     if (!url || !*url) return;
+    if (!omnia_radio_should_save_autostart(true, radio_url_looks_like_dlna(url))) return;
     nvs_handle_t h;
     if (nvs_open(RADIO_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     esp_err_t err = nvs_set_str(h, RADIO_NVS_LAST_URL, url);

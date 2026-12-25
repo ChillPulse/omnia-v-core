@@ -161,6 +161,35 @@ int main(void)
     assert(strcmp(OMNIA_DLNA_DEVICE_TYPE,
                   "urn:schemas-upnp-org:device:MediaRenderer:1") == 0);
 
+    /* --- EOF конечного трека, SetNextAVTransportURI, NVS guard и SSDP multicast --- */
+    assert(omnia_dlna_on_track_finished(true) == OMNIA_DLNA_EOF_PLAY_NEXT);
+    assert(omnia_dlna_on_track_finished(false) == OMNIA_DLNA_EOF_STOP);
+
+    /* NVS autostart: DLNA-URL и save_last=false никогда не затирают last_station. */
+    assert(omnia_radio_should_save_autostart(true, false));
+    assert(!omnia_radio_should_save_autostart(true, true));
+    assert(!omnia_radio_should_save_autostart(false, false));
+    assert(!omnia_radio_should_save_autostart(false, true));
+
+    /* Естественный EOF конечного HTTP-трека (200 OK + body_result==0 + данные) без Auto-Heal. */
+    assert(omnia_radio_is_natural_http_eof(true, 200, 0, true));
+    assert(!omnia_radio_is_natural_http_eof(false, 200, 0, true));
+    assert(!omnia_radio_is_natural_http_eof(true, 200, -1, true));
+    assert(!omnia_radio_is_natural_http_eof(true, 200, 0, false));
+    assert(!omnia_radio_is_natural_http_eof(true, 404, 0, true));
+    assert(!omnia_radio_should_autoheal_on_eof(true, true, 0, true));
+    assert(!omnia_radio_should_autoheal_on_eof(true, true, -1, true));
+    assert(omnia_radio_should_autoheal_on_eof(false, true, 0, true));
+    assert(omnia_radio_should_autoheal_on_eof(false, false, -1, true));
+
+    /* SSDP multicast: приоритет живому WIFI_STA_DEF, игнорируем DOWN AP с кэшированным IP. */
+    assert(omnia_dlna_ssdp_bind_interface(true, true, true) == OMNIA_SSDP_IF_STA);
+    assert(omnia_dlna_ssdp_bind_interface(true, true, false) == OMNIA_SSDP_IF_STA);
+    assert(omnia_dlna_ssdp_bind_interface(true, false, true) == OMNIA_SSDP_IF_AP);
+    assert(omnia_dlna_ssdp_bind_interface(false, false, true) == OMNIA_SSDP_IF_AP);
+    assert(omnia_dlna_ssdp_bind_interface(false, false, false) == OMNIA_SSDP_IF_NONE);
+    assert(omnia_dlna_ssdp_bind_interface(true, false, false) == OMNIA_SSDP_IF_NONE);
+
     printf("=== ВСЕ ТЕСТЫ DLNA (parse) ПРОЙДЕНЫ ===\n");
     return 0;
 }

@@ -499,6 +499,33 @@ static void test_hls_media_playlist(void)
     puts("[OK] HLS media: targetduration, sequence, EXT-X-MAP, discontinuity");
 }
 
+static void test_progressive_m4a_mp4_content_types(void)
+{
+    static const char *const mp4_types[] = {
+        "audio/mp4",
+        "audio/mp4; codecs=\"mp4a.40.2\"",
+        "audio/x-m4a",
+        "application/mp4",
+        "video/mp4",
+        "video/mp4; codecs=\"mp4a.40.2\"",
+    };
+    omnia_radio_parser_t parser;
+    for (size_t i = 0U; i < sizeof(mp4_types) / sizeof(mp4_types[0]); ++i) {
+        omnia_radio_parser_init(&parser, false);
+        assert(omnia_radio_parser_header(&parser, "Content-Type", mp4_types[i]));
+        assert(parser.audio_mode);
+        assert(!parser.playlist_mode);
+        assert(omnia_radio_mp4_is_m4a(parser.content_type, "http://nas/track.bin"));
+    }
+    /* Расширения .m4a/.mp4/.m4b распознаются даже при application/octet-stream. */
+    assert(omnia_radio_mp4_is_m4a("application/octet-stream", "http://nas/song.m4a"));
+    assert(omnia_radio_mp4_is_m4a("application/octet-stream", "http://nas/album.mp4?dlna=1"));
+    assert(omnia_radio_mp4_is_m4a("", "http://nas/audio.m4b"));
+    assert(!omnia_radio_mp4_is_m4a("audio/mpeg", "http://nas/stream.mp3"));
+    assert(!omnia_radio_mp4_is_m4a("video/webm", "http://nas/clip.webm"));
+    puts("[OK] Progressive M4A/MP4: audio/mp4, audio/x-m4a, application/mp4, video/mp4, URL suffixes");
+}
+
 int main(void)
 {
     puts("=== Internet radio parser safety tests ===");
@@ -510,6 +537,7 @@ int main(void)
     test_icy_stream_titles_and_bounds();
     test_hls_master_playlist();
     test_hls_media_playlist();
+    test_progressive_m4a_mp4_content_types();
     puts("=== ALL RADIO PARSER TESTS PASSED ===");
     return 0;
 }
