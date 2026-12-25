@@ -1,0 +1,851 @@
+/* Чистая логика DLNA DMR (OMNIA V-CORE), раздел 5.4a. См. заголовок. */
+
+#include "omnia_dlna_proto.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Служебные функции XML                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char  *b;
+    size_t cap;
+    size_t len;
+    bool   ok;
+} wr_t;
+
+static void wr_init(wr_t *w, char *b, size_t cap)
+{
+    w->b = b;
+    w->cap = cap;
+    w->len = 0U;
+    w->ok = (b != NULL && cap > 0U);
+    if (w->ok) w->b[0] = '\0';
+}
+
+static void wr_s(wr_t *w, const char *s)
+{
+    if (!w->ok) return;
+    const size_t n = strlen(s);
+    if (w->len + n + 1U > w->cap) { w->ok = false; return; }
+    memcpy(w->b + w->len, s, n);
+    w->len += n;
+    w->b[w->len] = '\0';
+}
+
+static void wr_esc(wr_t *w, const char *s)
+{
+    for (; w->ok && *s; ++s) {
+        switch (*s) {
+        case '&':  wr_s(w, "&amp;");  break;
+        case '<':  wr_s(w, "&lt;");   break;
+        case '>':  wr_s(w, "&gt;");   break;
+        case '"':  wr_s(w, "&quot;"); break;
+        case '\'': wr_s(w, "&apos;"); break;
+        default: {
+            char one[2] = { *s, '\0' };
+            wr_s(w, one);
+            break;
+        }
+        }
+    }
+}
+
+static int wr_result(const wr_t *w)
+{
+    return w->ok ? (int)w->len : -1;
+}
+
+/* Длина имени тега, начинающегося с p (p — символ после '<'). */
+static size_t tag_name_len(const char *p)
+{
+    size_t n = 0U;
+    while (p[n] != '\0' && p[n] != ' ' && p[n] != '>' && p[n] != '/' &&
+           p[n] != '\t' && p[n] != '\r' && p[n] != '\n') {
+        ++n;
+    }
+    return n;
+}
+
+/* Локальная часть имени (без префикса «ns:»). */
+static const char *local_part(const char *name, size_t len, size_t *llen)
+{
+    size_t start = 0U;
+    for (size_t i = 0U; i < len; ++i) {
+        if (name[i] == ':') start = i + 1U;
+    }
+    *llen = len - start;
+    return name + start;
+}
+
+/* Декодирование пяти стандартных XML-сущностей. Неизвестная сущность — ошибка. */
+/* strict=true: неизвестная сущность — ошибка (SOAP-конверт). strict=false:
+ * «голый» & остаётся литералом (DIDL-Lite из контроллеров часто не
+ * экранирован дважды). */
+static bool decode_entities(const char *src, size_t n, char *dst, size_t cap, bool strict)
+{
+    size_t o = 0U;
+    for (size_t i = 0U; i < n; ) {
+        char c;
+        if (src[i] == '&') {
+            const char *semi = memchr(src + i, ';', n - i);
+            size_t el = semi ? (size_t)(semi - (src + i)) - 1U : 0U;
+            const char *e = src + i + 1U;
+            if (!semi) {
+                if (strict) return false;
+                c = '&';
+                i += 1U;
+            } else if (el == 3U && memcmp(e, "amp", 3) == 0)       { c = '&'; i = (size_t)(semi - src) + 1U; }
+            else if (el == 2U && memcmp(e, "lt", 2) == 0)         { c = '<'; i = (size_t)(semi - src) + 1U; }
+            else if (el == 2U && memcmp(e, "gt", 2) == 0)         { c = '>'; i = (size_t)(semi - src) + 1U; }
+            else if (el == 4U && memcmp(e, "quot", 4) == 0)       { c = '"'; i = (size_t)(semi - src) + 1U; }
+            else if (el == 4U && memcmp(e, "apos", 4) == 0)       { c = '\''; i = (size_t)(semi - src) + 1U; }
+            else if (strict) return false;
+            else { c = '&'; i += 1U; }
+        } else {
+            c = src[i];
+            ++i;
+        }
+        if (o + 1U >= cap) return false;
+        dst[o++] = c;
+    }
+    if (o >= cap) return false;
+    dst[o] = '\0';
+    return true;
+}
+
+/* Ищет первый открывающий тег с локальным именем want, начиная с p.
+ * Возвращает указатель на '<' (через lt_out) и на '>' в конце тега. */
+static const char *find_open(const char *p, const char *want, const char **lt_out)
+{
+    const size_t wl = strlen(want);
+    for (const char *lt = strchr(p, '<'); lt != NULL; lt = strchr(lt + 1, '<')) {
+        if (lt[1] == '/' || lt[1] == '?' || lt[1] == '!') continue;
+        size_t nl = tag_name_len(lt + 1);
+        size_t ll = 0U;
+        const char *ln = local_part(lt + 1, nl, &ll);
+        if (ll == wl && memcmp(ln, want, wl) == 0) {
+            const char *gt = strchr(lt, '>');
+            if (!gt) return NULL;
+            if (lt_out) *lt_out = lt;
+            return gt;
+        }
+    }
+    return NULL;
+}
+
+/* Текст элемента от from до следующего '<' с декодированием сущностей. */
+static bool capture_text(const char *from, char *dst, size_t cap, bool strict)
+{
+    const char *lt = strchr(from, '<');
+    if (!lt) return false;
+    return decode_entities(from, (size_t)(lt - from), dst, cap, strict);
+}
+
+static const char *skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    return p;
+}
+
+static bool ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Таблица действий                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *name;
+    omnia_dlna_action_t act;
+} action_entry_t;
+
+static const action_entry_t k_actions[] = {
+    { "GetProtocolInfo",       OMNIA_DLNA_ACT_GET_PROTOCOL_INFO },
+    { "GetCurrentConnectionIDs", OMNIA_DLNA_ACT_GET_CONNECTION_IDS },
+    { "GetCurrentConnectionInfo", OMNIA_DLNA_ACT_GET_CONNECTION_INFO },
+    { "SetAVTransportURI",     OMNIA_DLNA_ACT_SET_AV_URI },
+    { "SetNextAVTransportURI", OMNIA_DLNA_ACT_SET_NEXT_AV_URI },
+    { "Play",                  OMNIA_DLNA_ACT_PLAY },
+    { "Pause",                 OMNIA_DLNA_ACT_PAUSE },
+    { "Stop",                  OMNIA_DLNA_ACT_STOP },
+    { "GetTransportInfo",      OMNIA_DLNA_ACT_GET_TRANSPORT_INFO },
+    { "GetPositionInfo",       OMNIA_DLNA_ACT_GET_POSITION_INFO },
+    { "GetMediaInfo",          OMNIA_DLNA_ACT_GET_MEDIA_INFO },
+    { "GetVolume",             OMNIA_DLNA_ACT_GET_VOLUME },
+    { "SetVolume",             OMNIA_DLNA_ACT_SET_VOLUME },
+    { "GetMute",               OMNIA_DLNA_ACT_GET_MUTE },
+    { "SetMute",               OMNIA_DLNA_ACT_SET_MUTE },
+    /* Отказ сразу (раздел 5.4a.6): GENA, ContentDirectory, Seek и остальные. */
+    { "Seek",                  OMNIA_DLNA_ACT_REFUSED },
+    { "Next",                  OMNIA_DLNA_ACT_REFUSED },
+    { "Previous",              OMNIA_DLNA_ACT_REFUSED },
+    { "Record",                OMNIA_DLNA_ACT_REFUSED },
+    { "StartRecording",        OMNIA_DLNA_ACT_REFUSED },
+    { "StopRecording",         OMNIA_DLNA_ACT_REFUSED },
+    { "SetPlayMode",           OMNIA_DLNA_ACT_REFUSED },
+    { "PrepareForConnection",  OMNIA_DLNA_ACT_REFUSED },
+    { "ConnectionComplete",    OMNIA_DLNA_ACT_REFUSED },
+    { "SelectPreset",          OMNIA_DLNA_ACT_REFUSED },
+    { "SetEQ",                 OMNIA_DLNA_ACT_REFUSED },
+    { "GetEQ",                 OMNIA_DLNA_ACT_REFUSED },
+    { "SetLoudness",           OMNIA_DLNA_ACT_REFUSED },
+    { "GetLoudness",           OMNIA_DLNA_ACT_REFUSED },
+    { "Browse",                OMNIA_DLNA_ACT_REFUSED },
+    { "Search",                OMNIA_DLNA_ACT_REFUSED },
+};
+
+omnia_dlna_action_t omnia_dlna_action_from_name(const char *name)
+{
+    if (!name) return OMNIA_DLNA_ACT_UNKNOWN;
+    for (size_t i = 0U; i < sizeof(k_actions) / sizeof(k_actions[0]); ++i) {
+        if (strcmp(name, k_actions[i].name) == 0) return k_actions[i].act;
+    }
+    return OMNIA_DLNA_ACT_UNKNOWN;
+}
+
+const char *omnia_dlna_action_name(omnia_dlna_action_t a)
+{
+    for (size_t i = 0U; i < sizeof(k_actions) / sizeof(k_actions[0]); ++i) {
+        if (k_actions[i].act == a) return k_actions[i].name;
+    }
+    return "";
+}
+
+omnia_dlna_gate_t omnia_dlna_gate(omnia_dlna_action_t a, const omnia_dlna_flags_t *f)
+{
+    if (!f || !f->dlna_en) return OMNIA_DLNA_GATE_DISABLED;
+    switch (a) {
+    case OMNIA_DLNA_ACT_UNKNOWN:
+    case OMNIA_DLNA_ACT_REFUSED:
+        return OMNIA_DLNA_GATE_REFUSED;
+    case OMNIA_DLNA_ACT_SET_NEXT_AV_URI:
+        return f->next_en ? OMNIA_DLNA_GATE_OK : OMNIA_DLNA_GATE_DISABLED;
+    case OMNIA_DLNA_ACT_SET_VOLUME:
+    case OMNIA_DLNA_ACT_SET_MUTE:
+        /* Корректный ответ без изменения громкости, если vol_en выключен. */
+        return f->vol_en ? OMNIA_DLNA_GATE_OK : OMNIA_DLNA_GATE_NOOP;
+    default:
+        return OMNIA_DLNA_GATE_OK;
+    }
+}
+
+bool omnia_dlna_play_allowed(const omnia_dlna_flags_t *f, bool source_dlna)
+{
+    if (!f || !f->dlna_en) return false;
+    return f->takeover_en || source_dlna;
+}
+
+omnia_dlna_flags_t omnia_dlna_flags_effective(const omnia_dlna_flags_t *f)
+{
+    omnia_dlna_flags_t e = { false, false, false, false };
+    if (f && f->dlna_en) {
+        e.dlna_en = true;
+        e.next_en = f->next_en;
+        e.takeover_en = f->takeover_en;
+        e.vol_en = f->vol_en;
+    }
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* Разбор SOAP                                                        */
+/* ------------------------------------------------------------------ */
+
+static bool parse_volume(const char *txt, int *out)
+{
+    const char *p = skip_ws(txt);
+    if (*p < '0' || *p > '9') return false;
+    long v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        if (v > 100) return false;
+        ++p;
+    }
+    if (*skip_ws(p) != '\0') return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool parse_bool_text(const char *txt, bool *out)
+{
+    const char *p = skip_ws(txt);
+    if (strcmp(p, "1") == 0 || ieq(p, "true") || ieq(p, "yes")) { *out = true; return true; }
+    if (strcmp(p, "0") == 0 || ieq(p, "false") || ieq(p, "no")) { *out = false; return true; }
+    return false;
+}
+
+bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
+{
+    if (!xml || !out) return false;
+    if (strlen(xml) >= OMNIA_DLNA_SOAP_BODY_CAP) return false;
+    /* Защита от «billion laughs»: внешние и внутренние сущности не принимаем. */
+    if (strstr(xml, "<!DOCTYPE") != NULL || strstr(xml, "<!ENTITY") != NULL) return false;
+
+    memset(out, 0, sizeof(*out));
+    out->action = OMNIA_DLNA_ACT_UNKNOWN;
+
+    const char *body = find_open(xml, "Body", NULL);
+    if (!body) return false;
+    const char *p = skip_ws(body + 1);
+    if (*p != '<' || p[1] == '/') return false;
+    const char *act_gt = strchr(p, '>');
+    if (!act_gt) return false;
+    {
+        size_t nl = tag_name_len(p + 1);
+        size_t ll = 0U;
+        const char *ln = local_part(p + 1, nl, &ll);
+        if (ll == 0U || ll >= OMNIA_DLNA_NAME_CAP) return false;
+        memcpy(out->action_name, ln, ll);
+        out->action_name[ll] = '\0';
+        out->action = omnia_dlna_action_from_name(out->action_name);
+    }
+    /* Аргументы — только внутри элемента действия (после его открывающего тега). */
+    const char *from = act_gt + 1;
+    const char *lt = NULL;
+    const char *gt = NULL;
+
+    gt = find_open(from, "CurrentURI", &lt);
+    if (!gt) gt = find_open(from, "NextURI", &lt);
+    if (gt) {
+        if (!capture_text(gt + 1, out->uri, sizeof(out->uri), true)) return false;
+        out->has_uri = true;
+    }
+
+    gt = find_open(from, "CurrentURIMetaData", &lt);
+    if (!gt) gt = find_open(from, "NextURIMetaData", &lt);
+    if (gt) {
+        if (!capture_text(gt + 1, out->meta, sizeof(out->meta), true)) return false;
+        out->has_meta = true;
+    }
+
+    char tmp[32];
+    gt = find_open(from, "DesiredVolume", &lt);
+    if (gt) {
+        if (!capture_text(gt + 1, tmp, sizeof(tmp), true)) return false;
+        if (!parse_volume(tmp, &out->volume)) return false;
+        out->has_volume = true;
+    }
+
+    gt = find_open(from, "DesiredMute", &lt);
+    if (gt) {
+        if (!capture_text(gt + 1, tmp, sizeof(tmp), true)) return false;
+        if (!parse_bool_text(tmp, &out->mute)) return false;
+        out->has_mute = true;
+    }
+
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* DIDL-Lite и громкость                                              */
+/* ------------------------------------------------------------------ */
+
+bool omnia_dlna_didl_field(const char *didl, const char *field, char *out, size_t cap)
+{
+    if (!didl || !field || !out || cap == 0U) return false;
+    out[0] = '\0';
+    const char *gt = find_open(didl, field, NULL);
+    if (!gt) return false;
+    return capture_text(gt + 1, out, cap, false);
+}
+
+float omnia_dlna_volume_to_db(int volume)
+{
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    return (float)volume * 0.96f - 96.0f;
+}
+
+int omnia_dlna_db_to_volume(float db)
+{
+    if (!isfinite(db)) return 0;
+    if (db <= -96.0f) return 0;
+    if (db >= 0.0f) return 100;
+    return (int)lroundf((db + 96.0f) / 0.96f);
+}
+
+omnia_dlna_transport_t omnia_dlna_transport_from_radio_name(const char *state_name)
+{
+    if (!state_name) return OMNIA_DLNA_TS_STOPPED;
+    if (strcmp(state_name, "playing") == 0) return OMNIA_DLNA_TS_PLAYING;
+    if (strcmp(state_name, "paused") == 0) return OMNIA_DLNA_TS_PAUSED;
+    if (strcmp(state_name, "connecting") == 0 ||
+        strcmp(state_name, "buffering") == 0) return OMNIA_DLNA_TS_TRANSITIONING;
+    return OMNIA_DLNA_TS_STOPPED;
+}
+
+/* ------------------------------------------------------------------ */
+/* Построение XML                                                     */
+/* ------------------------------------------------------------------ */
+
+static const char *service_urn(omnia_dlna_action_t a)
+{
+    switch (a) {
+    case OMNIA_DLNA_ACT_GET_VOLUME:
+    case OMNIA_DLNA_ACT_SET_VOLUME:
+    case OMNIA_DLNA_ACT_GET_MUTE:
+    case OMNIA_DLNA_ACT_SET_MUTE:
+        return "urn:schemas-upnp-org:service:RenderingControl:1";
+    case OMNIA_DLNA_ACT_GET_PROTOCOL_INFO:
+    case OMNIA_DLNA_ACT_GET_CONNECTION_IDS:
+    case OMNIA_DLNA_ACT_GET_CONNECTION_INFO:
+        return "urn:schemas-upnp-org:service:ConnectionManager:1";
+    default:
+        return "urn:schemas-upnp-org:service:AVTransport:1";
+    }
+}
+
+static const char *transport_text(omnia_dlna_transport_t t)
+{
+    switch (t) {
+    case OMNIA_DLNA_TS_PLAYING:       return "PLAYING";
+    case OMNIA_DLNA_TS_PAUSED:        return "PAUSED_PLAYBACK";
+    case OMNIA_DLNA_TS_TRANSITIONING: return "TRANSITIONING";
+    default:                          return "STOPPED";
+    }
+}
+
+/* Аргументы ответа: пары имя/значение, значение экранируется. */
+static void arg(wr_t *w, const char *name, const char *value)
+{
+    wr_s(w, "<");
+    wr_s(w, name);
+    wr_s(w, ">");
+    wr_esc(w, value);
+    wr_s(w, "</");
+    wr_s(w, name);
+    wr_s(w, ">");
+}
+
+static void arg_int(wr_t *w, const char *name, int value)
+{
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", value);
+    arg(w, name, buf);
+}
+
+static void envelope_open(wr_t *w)
+{
+    wr_s(w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+            "<s:Body>");
+}
+
+static void envelope_close(wr_t *w)
+{
+    wr_s(w, "</s:Body></s:Envelope>");
+}
+
+int omnia_dlna_build_action_response(omnia_dlna_action_t a,
+                                     const omnia_dlna_status_t *st,
+                                     char *out, size_t cap)
+{
+    if (!st) return -1;
+    wr_t w;
+    wr_init(&w, out, cap);
+    const char *name = omnia_dlna_action_name(a);
+    if (name[0] == '\0') return -1;
+
+    envelope_open(&w);
+    wr_s(&w, "<u:");
+    wr_s(&w, name);
+    wr_s(&w, "Response xmlns:u=\"");
+    wr_s(&w, service_urn(a));
+    wr_s(&w, "\">");
+
+    switch (a) {
+    case OMNIA_DLNA_ACT_GET_PROTOCOL_INFO:
+        arg(&w, "Source",
+            "http-get:*:audio/mpeg:*,http-get:*:audio/flac:*,"
+            "http-get:*:audio/mp4:*,http-get:*:audio/aac:*,"
+            "http-get:*:audio/ogg:*,http-get:*:audio/wav:*");
+        arg(&w, "Sink", "");
+        break;
+    case OMNIA_DLNA_ACT_GET_CONNECTION_IDS:
+        arg(&w, "ConnectionIDs", "0");
+        break;
+    case OMNIA_DLNA_ACT_GET_CONNECTION_INFO:
+        arg_int(&w, "RcsID", 0);
+        arg_int(&w, "AVTransportID", 0);
+        arg(&w, "ProtocolInfo", "");
+        arg(&w, "PeerConnectionManager", "");
+        arg_int(&w, "PeerConnectionID", -1);
+        arg(&w, "Direction", "Input");
+        arg(&w, "Status", "OK");
+        break;
+    case OMNIA_DLNA_ACT_GET_TRANSPORT_INFO:
+        arg(&w, "CurrentTransportState", transport_text(st->transport));
+        arg(&w, "CurrentTransportStatus", "OK");
+        arg(&w, "CurrentSpeed", "1");
+        break;
+    case OMNIA_DLNA_ACT_GET_POSITION_INFO:
+        arg_int(&w, "Track", 1);
+        arg(&w, "TrackDuration", "NOT_IMPLEMENTED");
+        arg(&w, "TrackMetaData", "");
+        arg(&w, "TrackURI", st->uri);
+        arg(&w, "RelTime", "NOT_IMPLEMENTED");
+        arg(&w, "AbsTime", "NOT_IMPLEMENTED");
+        arg(&w, "RelCount", "2147483647");
+        arg(&w, "AbsCount", "2147483647");
+        break;
+    case OMNIA_DLNA_ACT_GET_MEDIA_INFO:
+        arg_int(&w, "NrTracks", 1);
+        arg(&w, "MediaDuration", "NOT_IMPLEMENTED");
+        arg(&w, "CurrentURI", st->uri);
+        arg(&w, "CurrentURIMetaData", "");
+        arg(&w, "NextURI", st->next_set ? st->next_uri : "");
+        arg(&w, "NextURIMetaData", "");
+        arg(&w, "PlayMedium", "NETWORK");
+        arg(&w, "RecordMedium", "NOT_IMPLEMENTED");
+        arg(&w, "WriteStatus", "NOT_IMPLEMENTED");
+        break;
+    case OMNIA_DLNA_ACT_GET_VOLUME:
+        arg_int(&w, "CurrentVolume", st->volume);
+        break;
+    case OMNIA_DLNA_ACT_GET_MUTE:
+        arg_int(&w, "CurrentMute", st->mute ? 1 : 0);
+        break;
+    default:
+        /* SetAVTransportURI, Play, Pause, Stop, SetVolume, SetMute и т.д. —
+         * пустой ответ действия. */
+        break;
+    }
+
+    wr_s(&w, "</u:");
+    wr_s(&w, name);
+    wr_s(&w, "Response>");
+    envelope_close(&w);
+    return wr_result(&w);
+}
+
+int omnia_dlna_build_fault(int code, const char *description, char *out, size_t cap)
+{
+    wr_t w;
+    wr_init(&w, out, cap);
+    char buf[16];
+    envelope_open(&w);
+    wr_s(&w, "<s:Fault><faultcode>s:Client</faultcode>"
+             "<faultstring>UPnPError</faultstring><detail>"
+             "<UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">");
+    snprintf(buf, sizeof(buf), "%d", code);
+    arg(&w, "errorCode", buf);
+    arg(&w, "errorDescription", description ? description : "");
+    wr_s(&w, "</UPnPError></detail></s:Fault>");
+    envelope_close(&w);
+    return wr_result(&w);
+}
+
+int omnia_dlna_build_description(const char *uuid, const char *ip,
+                                 char *out, size_t cap)
+{
+    wr_t w;
+    wr_init(&w, out, cap);
+    wr_s(&w, "<?xml version=\"1.0\"?>"
+             "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
+             "<specVersion><major>1</major><minor>0</minor></specVersion>"
+             "<device>"
+             "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"
+             "<friendlyName>OMNIA V-CORE</friendlyName>"
+             "<manufacturer>ChillPulse</manufacturer>"
+             "<modelName>OMNIA V-CORE</modelName>"
+             "<modelNumber>2.0</modelNumber>"
+             "<UDN>uuid:");
+    wr_esc(&w, uuid ? uuid : "");
+    wr_s(&w, "</UDN><serviceList>"
+             "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+             "<serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>"
+             "<SCPDURL>/dlna/AVTransport.xml</SCPDURL>"
+             "<controlURL>/dlna/ctl/AVTransport</controlURL>"
+             "<eventSubURL></eventSubURL></service>"
+             "<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"
+             "<serviceId>urn:upnp-org:serviceId:RenderingControl</serviceId>"
+             "<SCPDURL>/dlna/RenderingControl.xml</SCPDURL>"
+             "<controlURL>/dlna/ctl/RenderingControl</controlURL>"
+             "<eventSubURL></eventSubURL></service>"
+             "<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>"
+             "<serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>"
+             "<SCPDURL>/dlna/ConnectionManager.xml</SCPDURL>"
+             "<controlURL>/dlna/ctl/ConnectionManager</controlURL>"
+             "<eventSubURL></eventSubURL></service>"
+             "</serviceList>"
+             "<presentationURL>http://");
+    wr_esc(&w, ip ? ip : "");
+    wr_s(&w, "/</presentationURL></device></root>");
+    return wr_result(&w);
+}
+
+/* SCPD: только действия из 5.4a.6 и состояние транспорта. Статический текст —
+ * без ОЗУ. Полный список аргументов можно расширить отдельным PR. */
+static const char k_scpd_avtransport[] =
+    "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+    "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
+    "<action><name>SetAVTransportURI</name></action>"
+    "<action><name>SetNextAVTransportURI</name></action>"
+    "<action><name>Play</name></action>"
+    "<action><name>Pause</name></action>"
+    "<action><name>Stop</name></action>"
+    "<action><name>GetTransportInfo</name></action>"
+    "<action><name>GetPositionInfo</name></action>"
+    "<action><name>GetMediaInfo</name></action>"
+    "</actionList><serviceStateTable>"
+    "<stateVariable sendEvents=\"no\"><name>TransportState</name><dataType>string</dataType></stateVariable>"
+    "<stateVariable sendEvents=\"no\"><name>AVTransportURI</name><dataType>string</dataType></stateVariable>"
+    "</serviceStateTable></scpd>";
+
+static const char k_scpd_rendering[] =
+    "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+    "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
+    "<action><name>GetVolume</name></action>"
+    "<action><name>SetVolume</name></action>"
+    "<action><name>GetMute</name></action>"
+    "<action><name>SetMute</name></action>"
+    "</actionList><serviceStateTable>"
+    "<stateVariable sendEvents=\"no\"><name>Volume</name><dataType>ui2</dataType></stateVariable>"
+    "<stateVariable sendEvents=\"no\"><name>Mute</name><dataType>boolean</dataType></stateVariable>"
+    "</serviceStateTable></scpd>";
+
+static const char k_scpd_cm[] =
+    "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+    "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
+    "<action><name>GetProtocolInfo</name></action>"
+    "<action><name>GetCurrentConnectionIDs</name></action>"
+    "<action><name>GetCurrentConnectionInfo</name></action>"
+    "</actionList><serviceStateTable>"
+    "<stateVariable sendEvents=\"no\"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>"
+    "</serviceStateTable></scpd>";
+
+const char *omnia_dlna_scpd(const char *service)
+{
+    if (!service) return NULL;
+    if (strcmp(service, "AVTransport") == 0) return k_scpd_avtransport;
+    if (strcmp(service, "RenderingControl") == 0) return k_scpd_rendering;
+    if (strcmp(service, "ConnectionManager") == 0) return k_scpd_cm;
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* SSDP                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Первые n символов строки совпадают с name без учёта регистра. */
+static bool ieq_n_prefix(const char *line, const char *name, size_t n)
+{
+    for (size_t i = 0U; i < n; ++i) {
+        char a = line[i], b = name[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/* Значение заголовка name (без учёта регистра) в HTTP-подобном пакете. */
+static bool header_value(const char *pkt, const char *name, char *out, size_t cap)
+{
+    const size_t nl = strlen(name);
+    for (const char *line = pkt; line && *line; ) {
+        const char *eol = strstr(line, "\r\n");
+        const size_t ll = eol ? (size_t)(eol - line) : strlen(line);
+        if (ll > nl && line[nl] == ':' && ieq_n_prefix(line, name, nl)) {
+            const char *v = skip_ws(line + nl + 1U);
+            size_t vl = ll - (size_t)(v - line);
+            while (vl > 0U && (v[vl - 1U] == ' ' || v[vl - 1U] == '\t')) --vl;
+            if (vl + 1U > cap) return false;
+            memcpy(out, v, vl);
+            out[vl] = '\0';
+            return true;
+        }
+        if (!eol) break;
+        line = eol + 2;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+bool omnia_dlna_ssdp_parse_msearch(const char *pkt, char *st_out, size_t cap)
+{
+    if (!pkt || !st_out || cap == 0U) return false;
+    if (strncmp(pkt, "M-SEARCH * HTTP/1.1", 19) != 0) return false;
+    return header_value(pkt, "ST", st_out, cap);
+}
+
+bool omnia_dlna_ssdp_st_matches(const char *st)
+{
+    if (!st) return false;
+    return strcmp(st, "ssdp:all") == 0 ||
+           strcmp(st, "upnp:rootdevice") == 0 ||
+           strcmp(st, "urn:schemas-upnp-org:device:MediaRenderer:1") == 0 ||
+           strcmp(st, "urn:schemas-upnp-org:service:AVTransport:1") == 0 ||
+           strcmp(st, "urn:schemas-upnp-org:service:RenderingControl:1") == 0 ||
+           strcmp(st, "urn:schemas-upnp-org:service:ConnectionManager:1") == 0;
+}
+
+int omnia_dlna_ssdp_build_reply(const char *st, const char *uuid,
+                                const char *location, char *out, size_t cap)
+{
+    if (!st || !uuid || !location) return -1;
+    /* USN для ssdp:all ведёт на корневое устройство. */
+    const char *target = strcmp(st, "ssdp:all") == 0 ? "upnp:rootdevice" : st;
+    wr_t w;
+    wr_init(&w, out, cap);
+    wr_s(&w, "HTTP/1.1 200 OK\r\n"
+             "CACHE-CONTROL: max-age=1800\r\n"
+             "EXT:\r\n"
+             "LOCATION: ");
+    wr_s(&w, location);
+    wr_s(&w, "\r\nSERVER: UPnP/1.0 OMNIA-V-CORE/2.0\r\nST: ");
+    wr_s(&w, st);
+    wr_s(&w, "\r\nUSN: uuid:");
+    wr_s(&w, uuid);
+    wr_s(&w, "::");
+    wr_s(&w, target);
+    wr_s(&w, "\r\n\r\n");
+    return wr_result(&w);
+}
+
+int omnia_dlna_ssdp_build_notify(const char *nts, const char *uuid,
+                                 const char *location, char *out, size_t cap)
+{
+    if (!nts || !uuid || !location) return -1;
+    wr_t w;
+    wr_init(&w, out, cap);
+    wr_s(&w, "NOTIFY * HTTP/1.1\r\n"
+             "HOST: 239.255.255.250:1900\r\n"
+             "CACHE-CONTROL: max-age=1800\r\n"
+             "LOCATION: ");
+    wr_s(&w, location);
+    wr_s(&w, "\r\nNT: upnp:rootdevice\r\nNTS: ");
+    wr_s(&w, nts);
+    wr_s(&w, "\r\nSERVER: UPnP/1.0 OMNIA-V-CORE/2.0\r\nUSN: uuid:");
+    wr_s(&w, uuid);
+    wr_s(&w, "::upnp:rootdevice\r\n\r\n");
+    return wr_result(&w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Очередь                                                            */
+/* ------------------------------------------------------------------ */
+
+void omnia_dlna_mailbox_init(omnia_dlna_mailbox_t *m)
+{
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->op = OMNIA_DLNA_OP_NONE;
+}
+
+static void copy_bounded(char *dst, size_t cap, const char *src)
+{
+    if (!src) src = "";
+    strncpy(dst, src, cap - 1U);
+    dst[cap - 1U] = '\0';
+}
+
+bool omnia_dlna_mailbox_set_uri(omnia_dlna_mailbox_t *m, const char *uri,
+                                const char *title, bool next)
+{
+    if (!m || !uri) return false;
+    if (strlen(uri) >= OMNIA_DLNA_URI_CAP) return false;
+    if (next) {
+        m->has_next = true;
+        copy_bounded(m->next_uri, sizeof(m->next_uri), uri);
+        copy_bounded(m->next_title, sizeof(m->next_title), title);
+    } else {
+        m->has_uri = true;
+        copy_bounded(m->uri, sizeof(m->uri), uri);
+        copy_bounded(m->uri_title, sizeof(m->uri_title), title);
+    }
+    return true;
+}
+
+void omnia_dlna_mailbox_set_op(omnia_dlna_mailbox_t *m, omnia_dlna_op_t op)
+{
+    if (m) m->op = op;
+}
+
+void omnia_dlna_mailbox_set_volume(omnia_dlna_mailbox_t *m, int volume)
+{
+    if (!m) return;
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    m->has_volume = true;
+    m->volume = volume;
+}
+
+void omnia_dlna_mailbox_set_mute(omnia_dlna_mailbox_t *m, bool mute)
+{
+    if (!m) return;
+    m->has_mute = true;
+    m->mute = mute;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON веб-API (минимальный разбор известных ключей)                 */
+/* ------------------------------------------------------------------ */
+
+/* Значение после "key": в json (строка в кавычках или литерал). */
+static const char *json_value(const char *json, const char *key)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    p = skip_ws(p);
+    if (*p != ':') return NULL;
+    return skip_ws(p + 1);
+}
+
+static bool json_bool(const char *json, bool *on)
+{
+    const char *v = json_value(json, "on");
+    if (!v) return false;
+    if (strncmp(v, "true", 4) == 0) { *on = true; return true; }
+    if (strncmp(v, "false", 5) == 0) { *on = false; return true; }
+    return false;
+}
+
+bool omnia_dlna_parse_on(const char *json, bool *on)
+{
+    if (!json || !on) return false;
+    return json_bool(json, on);
+}
+
+bool omnia_dlna_parse_flag_body(const char *json, char *key, size_t key_cap, bool *on)
+{
+    if (!json || !key || key_cap == 0U || !on) return false;
+    const char *v = json_value(json, "key");
+    if (!v || *v != '"') return false;
+    ++v;
+    const char *end = strchr(v, '"');
+    if (!end) return false;
+    const size_t kl = (size_t)(end - v);
+    if (kl == 0U || kl + 1U > key_cap) return false;
+    memcpy(key, v, kl);
+    key[kl] = '\0';
+    return json_bool(json, on);
+}
+
+bool omnia_dlna_flag_set_by_key(omnia_dlna_flags_t *f, const char *key, bool on)
+{
+    if (!f || !key) return false;
+    if (strcmp(key, "dlna_en") == 0)     { f->dlna_en = on;     return true; }
+    if (strcmp(key, "next_en") == 0)     { f->next_en = on;     return true; }
+    if (strcmp(key, "takeover_en") == 0) { f->takeover_en = on; return true; }
+    if (strcmp(key, "vol_en") == 0)      { f->vol_en = on;      return true; }
+    return false;
+}

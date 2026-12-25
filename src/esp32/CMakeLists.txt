@@ -38,6 +38,9 @@ set(OMNIA_ESP32_SOURCES
     esp32/web/omnia_radio_favorites_store.c
     esp32/web/omnia_byte_ring.c
     esp32/web/omnia_ws.c
+    esp32/web/omnia_dlna.c
+    esp32/web/omnia_dlna_proto.c
+    esp32/web/omnia_dlna_http.c
     esp32/web/omnia_wifi.c
     esp32/web/omnia_radio.c
     esp32/web/omnia_hls_seg.c   # MP4-боксы/ADTS для HLS-сегментов (хост-тесты)

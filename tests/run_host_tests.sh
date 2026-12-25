@@ -338,6 +338,15 @@ gcc -O2 -Wall -Wextra -Werror -Itests/stubs -Ishared \
   tests/test_storage_disabled.c src/at32/spi_flash_sfdp.c -o /tmp/omnia-test-storage
 /tmp/omnia-test-storage
 
+echo "== Host: DLNA DMR protocol core (SOAP/DIDL, флаги, очередь, SSDP) =="
+gcc -O2 -Wall -Wextra -Werror -std=c11 -Isrc/esp32/web \
+  tests/test_dlna_proto.c src/esp32/web/omnia_dlna_proto.c -lm -o /tmp/omnia-test-dlna-proto
+/tmp/omnia-test-dlna-proto
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c11 \
+  -Isrc/esp32/web tests/test_dlna_proto.c src/esp32/web/omnia_dlna_proto.c -lm \
+  -o /tmp/omnia-test-dlna-proto-san
+/tmp/omnia-test-dlna-proto-san
+
 echo "== Node: production radio UI interactions =="
 node tests/test_radio_ui.cjs
 

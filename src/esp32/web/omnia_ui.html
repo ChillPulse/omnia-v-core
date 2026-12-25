@@ -191,6 +191,7 @@
   .radio-tabs button{flex:1}
   .radio-tabs [aria-selected="true"]{border-color:var(--acc);color:var(--acc)}
   .radio-panel[hidden]{display:none}
+  #dlnaQueueCard[hidden],#radioCard[hidden]{display:none}
   .radio-scroll{height:clamp(320px,55vh,540px);overflow-y:auto;overflow-x:hidden;
     overscroll-behavior-y:contain;scroll-behavior:smooth;-webkit-overflow-scrolling:touch;touch-action:pan-y}
   .radio-scroll:empty{display:block}
@@ -707,8 +708,8 @@
       <div class="src-sub">
         <div class="note" id="srcNote">Web-радио и DLNA</div>
         <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
-          <button type="button" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
-          <button type="button" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA-рендерер появится позже">DLNA</button>
+          <button type="button" id="netRadioBtn" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
+          <button type="button" id="netDlnaBtn" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA выключен в Настройках">DLNA</button>
         </div>
       </div>
     </div>
@@ -775,7 +776,22 @@
     </div>
   </section>
 
-  <section class="card" style="margin-top:12px">
+  <!-- Раздел 5.4a.3: очередь DLNA. Показывается вместо радио-карточки только в
+       режиме NETWORK · DLNA (через hidden); разметка радио не меняется. -->
+  <section class="card" id="dlnaQueueCard" style="margin-top:12px" hidden>
+    <div class="lbl">Очередь DLNA</div>
+    <div class="row">
+      <span class="note" style="margin:0">Сейчас играет</span>
+      <b id="dlnaNow">—</b>
+    </div>
+    <div class="row">
+      <span class="note" style="margin:0">Следующий в очереди</span>
+      <b id="dlnaNext">Не задан — управляется из приложения на телефоне</b>
+    </div>
+    <button id="dlnaBackBtn" type="button">Вернуться к Web-радио</button>
+  </section>
+
+  <section class="card" id="radioCard" style="margin-top:12px">
     <div class="radio-tabs" role="tablist" aria-label="Радиостанции">
       <button id="radioSearchTab" role="tab" aria-selected="false" aria-controls="radioSearchPanel" tabindex="-1">Поиск эфира</button>
       <button id="radioPlaylistTab" role="tab" aria-selected="true" aria-controls="radioPlaylistPanel">Плейлист</button>
@@ -962,6 +978,40 @@
           когда включён автозапуск. Статус и переключение — здесь, один клик.</div>
       </div>
       <label class="sw"><input type="checkbox" id="autoplaySw"><span></span></label>
+    </div>
+  </section>
+
+  <!-- Раздел 5.4a.3: DLNA DMR «OMNIA V-CORE». Все переключатели по умолчанию выключены;
+       хранятся в NVS (dlna_cfg), применяются без перепрошивки. -->
+  <section class="card" id="dlnaSettingsCard">
+    <div class="lbl">DLNA (OMNIA V-CORE)</div>
+    <div class="mclk-row">
+      <div>
+        <div>DLNA-рендерер</div>
+        <div class="note">Видно в приложениях телефона и NAS. Выключено — сеть не трогается.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="dlnaEnSw"><span></span></label>
+    </div>
+    <div class="mclk-row">
+      <div>
+        <div>Очередь следующего трека</div>
+        <div class="note">SetNextAVTransportURI и переход по концу трека.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="dlnaNextSw"><span></span></label>
+    </div>
+    <div class="mclk-row">
+      <div>
+        <div>Автоперехват эфира по Play</div>
+        <div class="note">Play с телефона гасит веб-радио. Требует DLNA-рендерера.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="dlnaTakeSw"><span></span></label>
+    </div>
+    <div class="mclk-row">
+      <div>
+        <div>Громкость с телефона</div>
+        <div class="note">SetVolume и SetMute меняют громкость OMNIA.</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="dlnaVolSw"><span></span></label>
     </div>
   </section>
 
@@ -1495,8 +1545,8 @@ function applyNetMode(mode){
   });
   updateSourceNote(state ? state.source : "esp32");   /* строка свёрнутой панели */
 }
-/* DLNA в этой сборке — заглушка (disabled): ручной выбор режима недоступен,
- * сервер всегда работает в режиме веб-радио. */
+/* DLNA (раздел 5.4a): кнопка активна только при dlna_en = 1. Режим DLNA —
+ * выбранный источник на сервере (POST /api/dlna/source); без него Web-радио. */
 function updateSourceNote(srcId){
   const active = SRC_DESC[srcId] ? srcId : "esp32";
   if ($("srcNote")) $("srcNote").textContent = SRC_DESC[active];
@@ -1509,6 +1559,82 @@ function updateSourceNote(srcId){
     $("srcCurrent").textContent = (src ? src.name : "NETWORK") + " · " + mode;
   }
 }
+/* ===== DLNA (раздел 5.4a): состояние, карточки и переключатели ===== */
+let dlnaState = {dlna_en:false, next_en:false, takeover_en:false, vol_en:false,
+  source_dlna:false, now_title:"", next_set:false, next_title:""};
+const DLNA_SWITCHES = [
+  ["dlnaEnSw", "dlna_en", "DLNA-рендерер"],
+  ["dlnaNextSw", "next_en", "Очередь следующего трека"],
+  ["dlnaTakeSw", "takeover_en", "Автоперехват по Play"],
+  ["dlnaVolSw", "vol_en", "Громкость с телефона"]
+];
+function dlnaCardsVisible(){ return netMode === "dlna" && !!dlnaState.dlna_en; }
+/* Карточки переключаются только через hidden; разметка радио не трогается. */
+function dlnaRenderCards(){
+  const show = dlnaCardsVisible();
+  if ($("radioCard")) $("radioCard").hidden = show;
+  if ($("dlnaQueueCard")) $("dlnaQueueCard").hidden = !show;
+  if (show){
+    const st = radioData && radioData.state;
+    const status = st === "playing" ? "PLAYING" : (st === "paused" ? "PAUSED" : "STOPPED");
+    const title = dlnaState.now_title || (radioData && radioData.title) || "—";
+    $("dlnaNow").textContent = title + " · " + status;
+    $("dlnaNext").textContent = dlnaState.next_set
+      ? (dlnaState.next_title || "DLNA-трек")
+      : "Не задан — управляется из приложения на телефоне";
+  }
+  const btn = $("netDlnaBtn");
+  if (btn){
+    btn.disabled = !dlnaState.dlna_en;
+    btn.classList.toggle("stub", !dlnaState.dlna_en);
+    btn.title = dlnaState.dlna_en ? "DLNA-рендерер OMNIA V-CORE" : "DLNA выключен в Настройках";
+  }
+  for (const [id, key] of DLNA_SWITCHES){
+    if ($(id)){
+      $(id).checked = !!dlnaState[key];
+      if (id === "dlnaNextSw" || id === "dlnaTakeSw" || id === "dlnaVolSw") $(id).disabled = !dlnaState.dlna_en;
+    }
+  }
+}
+/* Выбор источника «DLNA» или возврат на Web-радио (сервер сам гасит DLNA-трек). */
+async function dlnaSetSource(on){
+  if (on && !dlnaState.dlna_en){ toast("DLNA выключен в Настройках", "bad"); return; }
+  try {
+    await api("/api/dlna/source", {on: !!on});
+    dlnaState.source_dlna = !!on;
+    applyNetMode(on ? "dlna" : "radio");
+    dlnaRenderCards();
+  } catch(err){ toast(err.message, "bad"); }
+}
+async function dlnaLoad(){
+  try {
+    const r = await api("/api/dlna");
+    if (!r || !r.ok) return;
+    dlnaState = r;
+    if (netMode === "dlna" && !(r.dlna_en && r.source_dlna)) applyNetMode("radio");
+    if (r.dlna_en && r.source_dlna && netMode !== "dlna") applyNetMode("dlna");
+    dlnaRenderCards();
+  } catch(e){ /* устройство недоступно — состояние DLNA не меняем */ }
+}
+$("netDlnaBtn").onclick = () => dlnaSetSource(true);
+$("netRadioBtn").onclick = () => dlnaSetSource(false);
+if ($("dlnaBackBtn")) $("dlnaBackBtn").onclick = () => dlnaSetSource(false);
+for (const [id, key, label] of DLNA_SWITCHES){
+  if (!$(id)) continue;
+  $(id).onchange = async e => {
+    const want = e.target.checked;
+    e.target.disabled = true;
+    try {
+      await api("/api/dlna", {key: key, on: want});
+      toast(label + (want ? " включён" : " выключен"), "good");
+      await dlnaLoad();
+    } catch(err){ toast(err.message, "bad"); e.target.checked = !want; }
+    finally { e.target.disabled = false; }
+  };
+}
+dlnaLoad();
+setInterval(dlnaLoad, 2000);
+
 /* §Ревизия: раскрытие/свертка панели «Источник» (по умолчанию свёрнута). */
 $("srcToggle").onclick = () => {
   const body = $("srcBody");

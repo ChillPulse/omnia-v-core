@@ -1,5 +1,6 @@
 /* Minimal Internet radio pipeline: HTTP(S) -> ICY/M3U/PLS -> MP3 -> PSRAM PCM ring -> I2S. */
 #include "omnia_radio.h"
+#include "omnia_dlna.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -3585,6 +3586,10 @@ static void wait_and_finish_finite_eof(uint32_t generation)
     s_finite_track = false;
     s_natural_eof = true;
     set_state(OMNIA_RADIO_STOPPED, "");
+    /* Хук DLNA (раздел 5.4a.2): задача DLNA сама вызывает
+     * omnia_radio_consume_natural_eof() и решает, играть ли следующий трек.
+     * Здесь только неблокирующий сигнал — без мьютексов и сокетов. */
+    omnia_dlna_notify_natural_eof();
     ESP_LOGI(TAG, "Track EOF: естественное завершение трека → STOPPED (natural_eof=1)");
 }
 

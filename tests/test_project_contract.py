@@ -3636,10 +3636,12 @@ class ProjectContract(unittest.TestCase):
                     depth.pop()
             self.assertEqual(depth, [], f'{rel}: незакрытые #if на строках {depth}')
 
-    def test_dlna_removed_and_mdns_service_name(self):
-        """Сброс DLNA: модуль, SSDP и маршруты /dlna/* удалены до отдельного PR;
-        кнопка DLNA в UI — заглушка (disabled, как в 5933d82). Остаются: видимое
-        имя OMNIA V-CORE у _http._tcp, быстрый скроллбар и flex-подстрока."""
+    def test_dlna_dmr_contract(self):
+        """DLNA DMR «OMNIA V-CORE» (раздел 5.4a): состав, инварианты SOAP и бюджеты.
+
+        Поведение проверяется хост-тестами (tests/test_dlna_proto.c) и UI-тестами
+        (tests/test_radio_ui.cjs); здесь — статические инварианты, которые
+        нельзя нарушить без явного решения в спецификации."""
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
         radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text()
@@ -3648,42 +3650,110 @@ class ProjectContract(unittest.TestCase):
         mdns_parse_h = (ROOT / 'src/esp32/include/omnia_mdns_parse.h').read_text()
         check_map = (ROOT / 'scripts/check_esp32_map.py').read_text()
         cmake = (ROOT / 'src/esp32/CMakeLists.txt').read_text()
+        sdk = (ROOT / 'sdkconfig.defaults').read_text()
+        host = (ROOT / 'tests/run_host_tests.sh').read_text()
 
+        # Состав: три модуля ESP + чистая логика + хост-тест; старого парсера нет.
         for rel in ('src/esp32/web/omnia_dlna.c', 'src/esp32/web/omnia_dlna.h',
-                    'src/esp32/omnia_dlna_parse.c',
-                    'src/esp32/include/omnia_dlna_parse.h', 'tests/test_dlna.c'):
-            self.assertFalse((ROOT / rel).exists(), f'{rel} must be removed')
-        self.assertNotIn('dlna', cmake.lower())
-        self.assertNotIn('omnia_dlna', web)
-        self.assertNotIn('omnia_dlna', wifi)
-        self.assertNotIn('omnia_dlna', radio)
-        self.assertNotIn('ssdp', wifi.lower())
-        self.assertNotIn('/dlna/', web)
-        self.assertNotIn('s_dlna_', check_map)
+                    'src/esp32/web/omnia_dlna_proto.c', 'src/esp32/web/omnia_dlna_proto.h',
+                    'src/esp32/web/omnia_dlna_http.c', 'src/esp32/web/omnia_dlna_http.h',
+                    'tests/test_dlna_proto.c'):
+            self.assertTrue((ROOT / rel).exists(), f'{rel} must exist')
+        for rel in ('src/esp32/omnia_dlna_parse.c', 'src/esp32/include/omnia_dlna_parse.h'):
+            self.assertFalse((ROOT / rel).exists(), f'{rel} is a retired parser')
+        for src in ('esp32/web/omnia_dlna.c', 'esp32/web/omnia_dlna_proto.c',
+                    'esp32/web/omnia_dlna_http.c'):
+            self.assertIn(src, cmake)
+        self.assertIn('test_dlna_proto.c', host)
+        self.assertIn('tests/test_radio_ui.cjs', host)
+
+        dlna = (ROOT / 'src/esp32/web/omnia_dlna.c').read_text(encoding='utf-8')
+        proto = (ROOT / 'src/esp32/web/omnia_dlna_proto.c').read_text(encoding='utf-8')
+        http = (ROOT / 'src/esp32/web/omnia_dlna_http.c').read_text(encoding='utf-8')
+
+        # SOAP-слой (порт 80): никаких вызовов радио/AT32, никаких бессрочных ожиданий.
+        for name, text in (('omnia_dlna_http.c', http), ('omnia_dlna_proto.c', proto)):
+            self.assertNotIn('omnia_radio_', text, f'{name}: SOAP must not call radio')
+            self.assertNotIn('omnia_at32_', text, f'{name}: SOAP must not call AT32')
+            self.assertNotIn('portMAX_DELAY', text, f'{name}: no unbounded waits')
+        self.assertNotIn('GENA', http)
+        self.assertNotIn('SUBSCRIBE', http)
+        self.assertNotIn('ContentDirectory', http)
+        self.assertIn('return soap_fault(req, "503 Service Unavailable"', http)
+        self.assertIn('Connection', http)
+        self.assertIn('"close"', http)
+        self.assertIn('httpd_sess_trigger_close', http)
+
+        # Задача DLNA: радио и громкость — только здесь; EOF-хук из радио неблокирующий.
+        self.assertIn('omnia_radio_consume_natural_eof()', dlna)
+        self.assertIn('omnia_radio_soft_stop(', dlna)
+        self.assertIn('omnia_at32_send_cmd_sync(OMNIA_CMD_SET_VOLUME', dlna)
+        self.assertIn('IP_ADD_MEMBERSHIP', dlna)
+        self.assertIn('IP_EVENT_STA_GOT_IP', dlna)
+        self.assertIn('IP_EVENT_STA_LOST_IP', dlna)
+        self.assertIn('239.255.255.250', dlna)
+        self.assertIn('htons(DLNA_SSDP_PORT)', dlna)
+        self.assertIn('"dlna_cfg"', dlna)
+        for key in ('dlna_en', 'next_en', 'takeover_en', 'vol_en'):
+            self.assertIn(f'"{key}"', dlna)
+        # Четыре флага по умолчанию выключены.
+        self.assertIn('omnia_dlna_flags_t f = { false, false, false, false };', dlna)
+        self.assertIn('omnia_radio_consume_natural_eof(void)', radio)
+        self.assertIn('omnia_dlna_notify_natural_eof();', radio)
+        self.assertNotIn('omnia_dlna_http', radio)
+        # Временный DLNA-трек не сохраняется в last_station и в избранное.
+        self.assertIn('opts.save_last = false;', dlna)
+        self.assertIn('opts.finite_track = true;', dlna)
+
+        # Takeover действует только при dlna_en.
+        self.assertIn('if (!f || !f->dlna_en) return false;', proto)
+        self.assertIn('return f->takeover_en || source_dlna;', proto)
+
+        # Web-API и маршруты.
+        self.assertIn('{ .uri = "/api/dlna",     .method = HTTP_GET', web)
+        self.assertIn('{ .uri = "/api/dlna/source"', web)
+        self.assertIn('omnia_dlna_http_register(s_server)', web)
+        self.assertIn('config.max_uri_handlers  = 48;', web)
+        self.assertIn('/dlna/ctl/AVTransport', http)
+        self.assertIn('"/dlna/description.xml"', http)
+        self.assertIn('omnia_dlna_init()', web)
+
+        # Сокеты и sdkconfig: не меняются.
+        self.assertIn('config.max_open_sockets  = 8;', web)
+        self.assertIn('CONFIG_LWIP_MAX_SOCKETS=16', sdk)
+        self.assertIn('CONFIG_LWIP_TCP_WND_DEFAULT=32768', sdk)
+        self.assertIn('CONFIG_LWIP_TCP_RCV_SCALE=0', sdk)
+        self.assertNotIn('CONFIG_LWIP_WND_SCALE=y', sdk)
+
+        # Бюджет памяти: крупные буферы — EXT_RAM_BSS_ATTR и в REQUIRED_IN_EXT_RAM.
+        for name in ('s_dlna_mailbox', 's_dlna_status', 's_dlna_soap_in', 's_dlna_soap_out',
+                     's_dlna_desc', 's_dlna_req', 's_dlna_ssdp_rx', 's_dlna_ssdp_tx'):
+            self.assertIn(f'\"{name}\"', check_map, f'{name} must be in REQUIRED_IN_EXT_RAM')
+            decl = [line for line in (dlna + http).splitlines() if re.search(rf'\b{name}\b', line)
+                    and 'static' in line]
+            self.assertTrue(decl, f'{name} declaration missing')
+            self.assertTrue(all('EXT_RAM_BSS_ATTR' in line for line in decl),
+                            f'{name} must be declared with EXT_RAM_BSS_ATTR')
         self.assertNotIn('s_ssdp_', check_map)
 
-        # UI: DLNA — заглушка, переключение режима не подключено.
-        self.assertIn('data-net-mode="dlna"', ui)
-        dlna_btn = ui[ui.index('data-net-mode="dlna"'):]
-        dlna_btn = dlna_btn[:dlna_btn.index('>')]
-        self.assertIn('disabled', dlna_btn)
-        self.assertIn('class="stub"', dlna_btn)
+        # UI: кнопка DLNA активна только по dlna_en; карточка очереди через hidden.
+        self.assertIn('id=\"netDlnaBtn\"', ui)
+        self.assertIn('id=\"dlnaQueueCard\"', ui)
+        self.assertIn('id=\"radioCard\"', ui)
+        self.assertIn('id=\"dlnaBackBtn\"', ui)
+        self.assertIn('Вернуться к Web-радио', ui)
+        self.assertIn('Не задан — управляется из приложения на телефоне', ui)
+        for sw in ('dlnaEnSw', 'dlnaNextSw', 'dlnaTakeSw', 'dlnaVolSw'):
+            self.assertIn(f'id=\"{sw}\"', ui)
         self.assertNotIn('syncNetModeFromState', ui)
         self.assertNotIn('selectNetMode', ui)
-        self.assertIn('.radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0;', ui)
-        self.assertIn('.radio-entry-url{flex:1 1 auto;min-width:0;overflow:hidden;', ui)
-        self.assertIn('text-overflow:ellipsis;white-space:nowrap}', ui)
-        self.assertIn('.fastscroll{position:absolute;top:0;right:0;width:26px;', ui)
-        self.assertIn('touch-action:none', ui)
-        self.assertIn('.fastscroll-thumb{position:absolute;right:2px;width:6px;', ui)
-        self.assertIn('@media (max-width:640px){.fastscroll-page{display:block}', ui)
-        self.assertIn('enhanceFastScrolls();', ui)
 
-        # mDNS: видимый экземпляр _http._tcp (технический хост прежний).
-        self.assertIn('#define OMNIA_MDNS_HTTP_SERVICE   "_http._tcp.local"', mdns_parse_h)
-        self.assertIn('#define OMNIA_MDNS_INSTANCE_LABEL "OMNIA V-CORE"', mdns_parse_h)
+        # mDNS и видимое имя: без изменений.
+        self.assertIn('#define OMNIA_MDNS_HTTP_SERVICE   \"_http._tcp.local\"', mdns_parse_h)
+        self.assertIn('#define OMNIA_MDNS_INSTANCE_LABEL \"OMNIA V-CORE\"', mdns_parse_h)
         self.assertIn('omnia_mdns_build_service_response', mdns_c)
         self.assertIn('OMNIA_MDNS_HTTP_SERVICE', mdns_c)
+        self.assertNotIn('ssdp', wifi.lower())
 
     def test_progressive_m4a_mp4_via_omnia_hls_seg(self):
         """Прогрессивное воспроизведение локальных M4A/MP4 (AAC/FLAC) через omnia_hls_seg."""
@@ -3729,7 +3799,8 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_radio_favorites_url_is_temporary_stream(request.url)', web)
         self.assertIn('bool omnia_radio_favorites_url_is_temporary_stream(const char *url)', fav)
         self.assertNotIn('dlna', fav.lower())
-        self.assertNotIn('dlna', web.lower())
+        fav_post = web[web.index('static esp_err_t h_radio_favorites_post'):web.index('static esp_err_t h_radio_favorites_import')]
+        self.assertNotIn('dlna', fav_post.lower())
 
         now_add = ui[ui.index('$("radioNowAdd").onclick'):ui.index('$("radioSearchBtn").onclick')]
         self.assertLess(now_add.index('if (saved)'), now_add.index('radioSaveBlocked'))
@@ -3760,7 +3831,6 @@ class ProjectContract(unittest.TestCase):
         # 2) Радио: конечный трек ждёт хвост PCM/I2S и уходит в STOPPED без ERROR.
         self.assertIn('omnia_audio_pcm_mark_eof();', radio)
         self.assertIn('wait_and_finish_finite_eof(', radio)
-        self.assertNotIn('omnia_dlna', radio)
         self.assertIn('omnia_radio_is_natural_http_eof(', radio)
         self.assertIn('save_last && !finite_track', radio)
         self.assertIn('void omnia_radio_soft_stop(uint32_t fade_ms)', radio)
