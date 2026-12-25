@@ -59,6 +59,12 @@ const $ = id => nodes[id] ||= new Element();
 $('radioFormat').value = 'all';
 let items = [], plays = 0, radio = {state:'stopped'}, lufsEnabled = false;
 const toasts = [];   /* лог toast() для ассертов сообщений (п.5 duplicate) */
+/* Журнал api()-вызовов, режим имитации потери связи и перехват обработчиков
+ * document/navigator — для тестов устойчивости сканера (п.2 стенда). */
+const apiCalls = [];
+let apiFailMode = null;            /* 'network' | 'timeout' | null */
+const documentListeners = {};
+const wakeLockEvents = [];
 const context = vm.createContext({
   assert, URL, console, $, setInterval() {}, state:{muted:false}, muteDesired:null, audioPendingCount:0,
   toasts,   /* общий массив с toast-стабом: ассерты сообщений внутри vm */
@@ -72,6 +78,11 @@ const context = vm.createContext({
       clear: () => m.clear(),
     };
   })(),
+  /* Wake Lock: запрос и освобождение фиксируются в wakeLockEvents. */
+  navigator: {wakeLock: {request: async type => {
+    wakeLockEvents.push('request:' + type);
+    return {release: async () => { wakeLockEvents.push('release'); }, addEventListener() {}};
+  }}},
   /* Таймеры стаба выполняются сразу: окна suppressClick / отложенное
    * вешание сброса перестановки не требуют реального времени. */
   setTimeout(fn) { if (typeof fn === 'function') fn(); return 0; },
@@ -83,9 +94,13 @@ const context = vm.createContext({
     querySelectorAll: () => [...$('radioFavorites').children, ...$('radioResults').children],
     /* Вешание глобальных обработчиков (закрытие меню «Экспорт ▾» по клику
      * вне) — в проде всегда есть; в стабе просто no-op. */
-    addEventListener() {}
+    hidden: false,
+    addEventListener(type, fn) { (documentListeners[type] ||= []).push(fn); }
   },
   async api(path, body) {
+    apiCalls.push(path);
+    if (apiFailMode === 'network') throw new Error('нет связи с OMNIA');
+    if (apiFailMode === 'timeout') throw new Error('таймаут запроса');
     if (path === '/api/radio/lufs') {
       if (body && typeof body.enabled === 'boolean') lufsEnabled = body.enabled;
       return {ok:true, enabled:lufsEnabled};
@@ -277,7 +292,7 @@ vm.runInContext(`(() => {
   assert.equal(localStorage.getItem('omnia.radioTab'), 'playlist');
   assert.equal($('radioSearchPanel').hidden, true, 'back to Playlist');
 })()`, context);
-vm.runInContext(`(async () => {
+const pendingBlock = vm.runInContext(`(async () => {
   await radioFavoritesRefresh();
   await $('radioPlaylistTab').click();
   assert.equal($('radioPlaylistTab').attributes['aria-selected'], 'true');
@@ -1327,3 +1342,206 @@ vm.runInContext(`(async () => {
   Element.prototype.addEventListener = origAdd;
   console.log('[OK] fastscroll: обёртка, геометрия бегунка, drag одним пальцем, hide при коротком списке');
 }
+
+/* ==========================================================================
+ * Устойчивость сканера «Доступность + LUFS» (п.2 стенда): селекты в
+ * localStorage, очередь прохода, Wake Lock, visibilitychange, пауза при потере
+ * связи, восстановление очереди на паузе после перезагрузки.
+ * ========================================================================== */
+function findNestedCriticalSections(src){
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '')
+                  .replace(/"(\\.|[^"\\\n])*"/g, '""');
+  const found = [];
+  const stack = [];
+  let fn = '';
+  for (const line of code.split('\n')){
+    const head = line.match(/^[A-Za-z_][^;#]*?\b(\w+)\s*\([^;]*\)\s*\{?\s*$/);
+    if (head && !/^(if|for|while|switch|return)\b/.test(line)) fn = head[1];
+    const enter = line.match(/portENTER_CRITICAL\(&(\w+)\)/);
+    if (enter){
+      if (stack.length) found.push({fn, outer: stack[stack.length - 1], inner: enter[1]});
+      stack.push(enter[1]);
+    }
+    if (/portEXIT_CRITICAL\(&\w+\)/.test(line) && stack.length) stack.pop();
+  }
+  return found;
+}
+function criticalBodiesWith(src, pattern){
+  const lines = src.split('\n');
+  let depth = 0; const hits = [];
+  lines.forEach((l, i) => {
+    const code = l.replace(/\/\/.*$/, '');
+    if (depth > 0 && pattern.test(code)) hits.push(i + 1);
+    if (/portENTER_CRITICAL\(/.test(code)) depth++;
+    if (/portEXIT_CRITICAL\(/.test(code)) depth = Math.max(0, depth - 1);
+  });
+  return hits;
+}
+
+async function runScanResilienceTests(){
+  const URLS = ['https://s1.example/', 'https://s2.example/', 'https://s3.example/'];
+  const ctxRun = code => vm.runInContext(code, context);
+  const flush = async () => { for (let i = 0; i < 8; ++i) await context.settle(); };
+  const fire = type => (documentListeners[type] || []).forEach(fn => fn({}));
+  const pollCalls = () => apiCalls.filter(p => p.startsWith('/api/radio/favorites?url=')).length;
+  const hasClass = (el, name) => String(el.className || '').split(/\s+/).includes(name);
+  const reset = () => {
+    ctxRun('if (radioLufsScanState && radioLufsScanState.timer) clearInterval(radioLufsScanState.timer); radioLufsScanState = null;');
+    context.localStorage.clear();
+    apiFailMode = null; apiCalls.length = 0; wakeLockEvents.length = 0; toasts.length = 0;
+    context.document.hidden = false;
+  };
+  const setFavorites = urls => ctxRun(
+    `radioFavorites = ${JSON.stringify(urls.map((u, n) => ({name: 'S' + n, url: u, starred: false, lufs: 127})))}; radioFavoritesLoaded = true;`);
+  const runningState = (i, extra = '') => ctxRun(`radioLufsScanState = {mode:'lufs', list:radioFavorites.slice(), i:${i}, total:radioFavorites.length, done:${i}, timer:0, startedAt:Date.now(), playAt:0, originUrl:'https://origin.example/', originName:'Origin', after:'restore', scope:'uncalibrated', paused:false, fails:0, ${extra}};
+    radioData = {state:'playing', station:'S${i}', url:radioFavorites[${i}].url, requested_url:radioFavorites[${i}].url};`);
+  const pauseMsg = 'Связь с OMNIA потеряна — проверка приостановлена';
+
+  /* 1. Селекты: сохранение, восстановление при открытии, отбраковка мусора. */
+  reset();
+  $('radioScanScope').options = [{value:'uncalibrated'}, {value:'all'}];
+  $('radioScanAfter').options = [{value:'stop'}, {value:'restore'}, {value:'keep'}];
+  $('radioScanScope').value = 'all';
+  $('radioScanAfter').value = 'restore';
+  ctxRun('radioScanSelectSave()');
+  assert.equal(context.localStorage.getItem('omnia.scanScope'), 'all', 'scope saved');
+  assert.equal(context.localStorage.getItem('omnia.scanAfter'), 'restore', 'after saved');
+  $('radioScanScope').value = 'uncalibrated';
+  $('radioScanAfter').value = 'stop';
+  ctxRun('radioScanSelectRestore()');
+  assert.equal($('radioScanScope').value, 'all', 'scope restored on page open');
+  assert.equal($('radioScanAfter').value, 'restore', 'after restored on page open');
+  context.localStorage.setItem('omnia.scanScope', 'bogus');
+  $('radioScanScope').value = 'uncalibrated';
+  ctxRun('radioScanSelectRestore()');
+  assert.equal($('radioScanScope').value, 'uncalibrated', 'unknown stored value ignored');
+  console.log('[OK] scanner selects: localStorage save/restore, invalid value ignored');
+
+  /* 2. Очередь прохода сохраняется; Wake Lock берётся на старт и снимается на стоп. */
+  reset();
+  setFavorites(URLS);
+  $('radioScanScope').value = 'uncalibrated';
+  $('radioScanAfter').value = 'restore';
+  ctxRun("radioLufsScanState = null; radioData = {state:'stopped'}; radioLastSelection = {url:'https://origin.example/', name:'Origin'};");
+  await ctxRun('radioLufsScanStart()');
+  await flush();
+  const q = JSON.parse(context.localStorage.getItem('omnia.scanQueue'));
+  assert.ok(q, 'queue saved on start');
+  assert.deepEqual(q.urls, URLS, 'queue keeps the pass URL list');
+  assert.equal(q.i, 0, 'queue keeps the index');
+  assert.equal(q.after, 'restore', 'queue keeps the after rule');
+  assert.equal(q.scope, 'uncalibrated', 'queue keeps the scope');
+  assert.equal(q.originUrl, 'https://origin.example/', 'origin saved for restore');
+  assert.ok(wakeLockEvents.includes('request:screen'), 'wake lock requested on start');
+  $('radioLufsScan').onclick();
+  await flush();
+  assert.equal(context.localStorage.getItem('omnia.scanQueue'), null, 'queue cleared on stop');
+  assert.ok(wakeLockEvents.includes('release'), 'wake lock released on stop');
+  console.log('[OK] scanner queue: saved on start, cleared on stop, wake lock acquire/release');
+
+  /* 3. Три ошибки опроса подряд → пауза на текущем индексе. */
+  reset();
+  setFavorites(URLS);
+  runningState(1);
+  apiFailMode = 'network';
+  ctxRun('radioLufsScanTick()'); await flush();
+  ctxRun('radioLufsScanTick()'); await flush();
+  assert.equal(ctxRun('radioLufsScanState.paused'), false, 'two failures do not pause yet');
+  ctxRun('radioLufsScanTick()'); await flush();
+  assert.equal(ctxRun('radioLufsScanState.paused'), true, 'third failure in a row pauses the pass');
+  assert.equal(ctxRun('radioLufsScanState.i'), 1, 'pause keeps the current index (no skipping)');
+  assert.equal(JSON.parse(context.localStorage.getItem('omnia.scanQueue')).i, 1, 'paused position saved');
+  assert.equal(toasts.filter(t => t.msg === pauseMsg).length, 1, 'pause toast shown once');
+  assert.ok($('radioLufsScan').textContent.includes('Продолжить проверку (1 / 3)'), 'button offers continue');
+  assert.ok(!hasClass($('radioLufsScanReset'), 'hide'), 'reset button visible while paused');
+  console.log('[OK] link loss: 3 consecutive poll failures pause on the current index');
+
+  /* 4. Нет ответа дольше 5 с (таймаут опроса) → пауза сразу. */
+  reset();
+  setFavorites(URLS);
+  runningState(0);
+  apiFailMode = 'timeout';
+  ctxRun('radioLufsScanTick()'); await flush();
+  assert.equal(ctxRun('radioLufsScanState.paused'), true, 'poll timeout pauses at once');
+  assert.equal(ctxRun('radioLufsScanState.i'), 0, 'no station skipped on timeout');
+  assert.equal(toasts.filter(t => t.msg === pauseMsg).length, 1, 'timeout pause toast shown');
+  console.log('[OK] link loss: poll without answer > 5 s pauses at once');
+
+  /* 5. Продолжить с паузы; Сбросить очередь удаляет сохранённый проход. */
+  apiFailMode = null;
+  $('radioLufsScan').onclick();
+  await flush();
+  assert.equal(ctxRun('radioLufsScanState.paused'), false, 'continue resumes the pass');
+  assert.ok($('radioLufsScan').textContent.includes('Остановить проверку (0 / 3)'),
+    'running label after resume');
+  assert.ok(hasClass($('radioLufsScanReset'), 'hide'), 'reset hidden while running');
+  apiFailMode = 'timeout';
+  ctxRun('radioLufsScanTick()'); await flush();
+  apiFailMode = null;
+  assert.equal(ctxRun('radioLufsScanState.paused'), true, 'paused again');
+  $('radioLufsScanReset').onclick();
+  assert.equal(ctxRun('radioLufsScanState'), null, 'reset discards the pass');
+  assert.equal(context.localStorage.getItem('omnia.scanQueue'), null, 'reset clears saved queue');
+  assert.equal($('radioLufsScan').textContent, 'Запустить проверку', 'idle label after reset');
+  console.log('[OK] pause: continue resumes on the same index, reset discards the queue');
+
+  /* 6. visibilitychange: внеочередной тик, прогресс и селекты не сбрасываются. */
+  reset();
+  setFavorites(URLS);
+  runningState(0);
+  $('radioScanScope').value = 'all';
+  $('radioScanAfter').value = 'keep';
+  context.document.hidden = true;
+  fire('visibilitychange'); await flush();
+  assert.equal(pollCalls(), 0, 'no tick while the page is hidden');
+  context.document.hidden = false;
+  fire('visibilitychange'); await flush();
+  assert.equal(pollCalls(), 1, 'returning to the page runs one immediate scanner tick');
+  assert.equal(ctxRun('radioLufsScanState.i'), 0, 'progress kept on visibility return');
+  assert.equal(ctxRun('radioLufsScanState.paused'), false, 'no pause from visibility return');
+  assert.equal($('radioScanScope').value, 'all', 'scope select kept on visibility return');
+  assert.equal($('radioScanAfter').value, 'keep', 'after select kept on visibility return');
+  assert.ok(wakeLockEvents.includes('request:screen'), 'wake lock re-acquired on return');
+  reset();
+  console.log('[OK] visibilitychange: immediate tick without losing progress or selects');
+
+  /* 7. После перезагрузки проход возвращается на паузе, без автозапуска эфира. */
+  reset();
+  context.localStorage.setItem('omnia.scanQueue', JSON.stringify({v:1,
+    urls:['https://s1.example/', 'https://gone.example/', 'https://s2.example/'],
+    i:2, done:1, total:3, originUrl:'https://origin.example/', originName:'Origin',
+    scope:'all', after:'restore'}));
+  setFavorites(URLS);
+  const callsBefore = apiCalls.length;
+  ctxRun('radioScanQueueRestore()');
+  assert.equal(apiCalls.length, callsBefore, 'restore makes no network or playback calls');
+  const restored = ctxRun('radioLufsScanState');
+  assert.ok(restored && restored.paused === true, 'restored on pause, nothing auto-played');
+  assert.equal(restored.list.length, 2, 'station removed since save is skipped');
+  assert.equal(restored.i, 1, 'index shifted past the missing station');
+  assert.equal(restored.list[restored.i].url, 'https://s2.example/', 'resumes on the saved station');
+  assert.equal(restored.scope, 'all');
+  assert.equal(restored.after, 'restore');
+  assert.equal(restored.originUrl, 'https://origin.example/', 'origin restored for after=restore');
+  assert.ok($('radioLufsScan').textContent.includes('Продолжить проверку (1 / 2)'),
+    'restored button offers continue');
+  reset();
+  console.log('[OK] reload: queue restored on pause, index shifted past removed stations');
+
+  /* 8. Вложенные спинлоки radio: единственное допустимое — stream→state в record_stream_error. */
+  const radioC = fs.readFileSync('src/esp32/web/omnia_radio.c', 'utf8');
+  assert.deepEqual(findNestedCriticalSections(radioC),
+    [{fn: 'record_stream_error', outer: 's_stream_mux', inner: 's_state_mux'}],
+    'only the documented stream->state pairing may nest');
+  assert.ok(!/portENTER_CRITICAL\(&s_state_mux\);\s*portENTER_CRITICAL\(&s_snapshot_mux\)/.test(radioC) &&
+            !/portENTER_CRITICAL\(&s_lufs_mux\);\s*portENTER_CRITICAL\(&s_\w+_mux\)/.test(radioC),
+    'no nesting into snapshot/lufs locks');
+  const forbidden = /ESP_LOG[A-Z]*\(|omnia_diag_event|omnia_at32_\w+|omnia_radio_favorites_store_lock|malloc|heap_caps_malloc/;
+  assert.deepEqual(criticalBodiesWith(radioC, forbidden), [],
+    'no logs, diag, AT32, favorites lock or allocation inside critical sections');
+  console.log('[OK] radio spinlocks: no extra nesting, no logs/alloc/AT32 under portENTER_CRITICAL');
+}
+
+pendingBlock
+  .then(() => runScanResilienceTests())
+  .catch(error => { console.error(error); process.exitCode = 1; });

@@ -382,25 +382,40 @@ static const char *radio_state_name(omnia_radio_state_t st)
 }
 
 /* Неблокирующая синхронизация кэшированного web-снимка s_web_snapshot из
- * s_state. Строгий порядок спинлоков: s_snapshot_mux -> s_state_mux (обратный
- * порядок нигде не используется, взаимоблокировка исключена). */
+ * s_state. Вложенных спинлоков нет: поля копируются под s_state_mux в локальные
+ * переменные, блокировка освобождается, и только потом берётся s_snapshot_mux.
+ * Снимок — кэш для чтения, ему не нужна атомарность с другими полями состояния. */
 static void web_snapshot_sync_from_state(bool include_identity)
 {
-    portENTER_CRITICAL(&s_snapshot_mux);
+    char state_name[sizeof(s_web_snapshot.state_name)];
+    char station_id[sizeof(s_web_snapshot.station_id)];
+    char url[sizeof(s_web_snapshot.url)];
+    char requested_url[sizeof(s_web_snapshot.requested_url)];
+    uint16_t bitrate_kbps;
+    uint8_t bits_per_sample;
+
     portENTER_CRITICAL(&s_state_mux);
-    copy_text(s_web_snapshot.state_name, sizeof(s_web_snapshot.state_name),
-              radio_state_name(s_state.state));
-    s_web_snapshot.bitrate_kbps = s_state.bitrate_kbps;
-    s_web_snapshot.bits_per_sample = s_state.bits_per_sample;
+    copy_text(state_name, sizeof(state_name), radio_state_name(s_state.state));
+    bitrate_kbps = s_state.bitrate_kbps;
+    bits_per_sample = s_state.bits_per_sample;
     if (include_identity) {
-        copy_text(s_web_snapshot.station_id, sizeof(s_web_snapshot.station_id),
-                  s_state.station_id);
-        copy_text(s_web_snapshot.url, sizeof(s_web_snapshot.url),
+        copy_text(station_id, sizeof(station_id), s_state.station_id);
+        copy_text(url, sizeof(url),
                   s_state.requested_url[0] ? s_state.requested_url : s_state.url);
-        copy_text(s_web_snapshot.requested_url, sizeof(s_web_snapshot.requested_url),
-                  s_state.requested_url);
+        copy_text(requested_url, sizeof(requested_url), s_state.requested_url);
     }
     portEXIT_CRITICAL(&s_state_mux);
+
+    portENTER_CRITICAL(&s_snapshot_mux);
+    copy_text(s_web_snapshot.state_name, sizeof(s_web_snapshot.state_name), state_name);
+    s_web_snapshot.bitrate_kbps = bitrate_kbps;
+    s_web_snapshot.bits_per_sample = bits_per_sample;
+    if (include_identity) {
+        copy_text(s_web_snapshot.station_id, sizeof(s_web_snapshot.station_id), station_id);
+        copy_text(s_web_snapshot.url, sizeof(s_web_snapshot.url), url);
+        copy_text(s_web_snapshot.requested_url, sizeof(s_web_snapshot.requested_url),
+                  requested_url);
+    }
     portEXIT_CRITICAL(&s_snapshot_mux);
 }
 
@@ -979,7 +994,11 @@ static void set_state(omnia_radio_state_t state, const char *error)
 static bool record_stream_error(uint32_t generation, const char *message)
 {
     /* Pair the epoch check with the ERROR state update. A late HTTP callback or
-     * decoder result from the previous station must not stop/flush its successor. */
+     * decoder result from the previous station must not stop/flush its successor.
+     * Единственная намеренная вложенность радио-спинлоков: порядок всегда
+     * s_stream_mux -> s_state_mux (обратного пути нет, взаимоблокировки нет).
+     * Разбиение на две секции открыло бы гонку: queue_command_ex() сменяет
+     * поколение без ожидания воркера, и устаревшая ошибка попала бы в новую станцию. */
     portENTER_CRITICAL(&s_stream_mux);
     const bool current = s_stream_generation == generation && !s_stop_requested;
     if (current) {
