@@ -132,4 +132,213 @@ bool omnia_hls_seg_feed(omnia_hls_seg_ctx_t *ctx, const uint8_t *data, size_t le
                         omnia_hls_mp4_session_t *session,
                         omnia_hls_seg_write_fn write, void *user);
 
+/* ============================================================================
+ * Прогрессивный потоковый демуксер ISO BMFF (.m4a / .mp4)
+ *
+ * Вынесен в этот же модуль для локальных файлов M4A/MP4 (AAC mp4a + fLaC)
+ * со смартфона/NAS (в т.ч. DLNA), отдаваемых обычным HTTP с Content-Type:
+ * audio/mp4, audio/x-m4a, application/mp4, video/mp4 или расширением
+ * .m4a/.mp4. Потоково разбирает ftyp, moov произвольного размера (с обложками
+ * covr/JPEG и несколькими trak — выбирает аудио hdlr='soun'), stsd
+ * (mp4a->esds / wave->esds и fLaC->dfLa), stsc/stsz/stco/co64 без жёсткого
+ * потолка в 1024 сэмпла, все три формы размера mdat, несколько mdat и
+ * фрагменты moof/trun без HLS-манифеста; произвольная нарезка HTTP-чанков.
+ * ============================================================================ */
+
+#define OMNIA_MP4_BOX_STACK_MAX 12U
+#define OMNIA_MP4_BOX_BUF_CAP   1024U
+#define OMNIA_MP4_STSC_INLINE   64U
+#define OMNIA_MP4_STSZ_INLINE   1024U
+#define OMNIA_MP4_STCO_INLINE   512U
+#define OMNIA_MP4_TRUN_INLINE   512U
+
+typedef enum {
+    OMNIA_MP4_TOP_HDR = 0,
+    OMNIA_MP4_TOP_SKIP,
+    OMNIA_MP4_TOP_CONTAINER,
+    OMNIA_MP4_TOP_MDAT,
+} omnia_mp4_top_state_t;
+
+typedef enum {
+    OMNIA_MP4_LEAF_NONE = 0,
+    OMNIA_MP4_LEAF_SKIP,     /* пропуск нерелевантного бокса (covr/udta/...) */
+    OMNIA_MP4_LEAF_HDLR,
+    OMNIA_MP4_LEAF_STSC,
+    OMNIA_MP4_LEAF_STSZ,
+    OMNIA_MP4_LEAF_STCO,
+    OMNIA_MP4_LEAF_CO64,
+    OMNIA_MP4_LEAF_STSD,
+    OMNIA_MP4_LEAF_MP4A,
+    OMNIA_MP4_LEAF_FLAC,
+    OMNIA_MP4_LEAF_OPUS,
+    OMNIA_MP4_LEAF_ESDS,
+    OMNIA_MP4_LEAF_DFLA,
+    OMNIA_MP4_LEAF_DOPS,
+    OMNIA_MP4_LEAF_TRUN,
+} omnia_mp4_leaf_kind_t;
+
+typedef enum {
+    OMNIA_MP4_MDAT_RAW = 0,      /* без таблицы: прямой passthrough (FLAC/Opus/ADTS) */
+    OMNIA_MP4_MDAT_TABLE,        /* обычный MP4: stsc + stsz + stco/co64 */
+    OMNIA_MP4_MDAT_FRAGMENT,     /* фрагментированный MP4: moof/trun */
+} omnia_mp4_mdat_mode_t;
+
+typedef struct {
+    uint32_t first_chunk;        /* 1-based */
+    uint32_t samples_per_chunk;
+    uint32_t sample_desc_idx;
+} omnia_mp4_stsc_entry_t;
+
+typedef struct {
+    omnia_hls_mp4_codec_t codec;
+    uint8_t  adts_profile;
+    uint8_t  adts_freq;
+    uint8_t  adts_ch;
+    uint32_t mp4a_hz;
+    uint8_t  mp4a_ch;
+    uint8_t  mp4a_ver;
+    size_t   mp4a_hdr_need;      /* 28, 44 (v1) или 64 (v2) */
+    uint8_t  streaminfo[OMNIA_HLS_STREAMINFO_BYTES];
+    bool     has_streaminfo;
+    bool     flac_header_sent;
+    uint8_t  opus_head[19];
+    bool     has_opus_head;
+    bool     opus_ogg_hdr_sent;
+
+    uint32_t hdlr;               /* 4CC handler_type ('soun' / 'vide' / 0) */
+    bool     in_mdia;
+
+    /* stsc: инлайн + опциональный динамический буфер (PSRAM/heap) */
+    omnia_mp4_stsc_entry_t stsc_inline[OMNIA_MP4_STSC_INLINE];
+    omnia_mp4_stsc_entry_t *stsc_dyn;
+    uint32_t stsc_cap;
+    uint32_t stsc_count;
+    uint32_t stsc_expected;
+    uint32_t stsc_parsed;
+    uint8_t  stsc_hdr[12];
+    size_t   stsc_hdr_have;
+
+    /* stsz: инлайн + динамический буфер для длинных треков (>1024 сэмплов) */
+    uint32_t stsz_fixed;
+    uint32_t stsz_expected;
+    uint32_t stsz_count;
+    uint32_t stsz_parsed;
+    uint32_t stsz_inline[OMNIA_MP4_STSZ_INLINE];
+    uint32_t *stsz_dyn;
+    uint32_t stsz_cap;
+    uint8_t  stsz_hdr[12];
+    size_t   stsz_hdr_have;
+
+    /* stco (32-bit) / co64 (64-bit) */
+    bool     stco_is_64;
+    uint32_t stco_expected;
+    uint32_t stco_count;
+    uint32_t stco_parsed;
+    uint32_t stco32_inline[OMNIA_MP4_STCO_INLINE];
+    uint64_t *stco_dyn;
+    uint32_t stco_cap;
+    uint8_t  stco_hdr[8];
+    size_t   stco_hdr_have;
+    uint8_t  stco_entry_buf[8];
+    size_t   stco_entry_have;
+} omnia_mp4_trak_t;
+
+typedef struct {
+    char     type[4];
+    uint64_t rem;
+    bool     eof_box;
+} omnia_mp4_box_frame_t;
+
+typedef struct {
+    omnia_mp4_top_state_t top_state;
+    uint8_t  top_hdr[16];
+    size_t   top_hdr_have;
+    uint64_t top_box_rem;
+    bool     top_box_eof;
+    char     top_box_type[4];
+    uint64_t file_pos;          /* абсолютное смещение от начала потока */
+
+    /* Стек вложенных контейнеров внутри moov / moof (до 8 уровней). */
+    omnia_mp4_box_frame_t stack[OMNIA_MP4_BOX_STACK_MAX];
+    size_t   stack_depth;
+    bool     in_moof;
+
+    /* Текущий разбираемый листовой бокс (накапливается/стримится на лету). */
+    omnia_mp4_leaf_kind_t leaf;
+    uint64_t leaf_rem;
+    bool     leaf_eof;
+    char     leaf_type[4];
+    uint8_t  box_buf[OMNIA_MP4_BOX_BUF_CAP];
+    size_t   box_buf_len;
+    size_t   box_skip_need;     /* пропуск заголовка/префикса до полезных данных */
+    size_t   box_skip_done;
+
+    /* Стейджинг текущего trak и зафиксированный аудио-трак. */
+    bool     in_trak;
+    omnia_mp4_trak_t cur_trak;
+    omnia_mp4_trak_t audio;
+    bool     has_moov;
+
+    /* Фрагментированный MP4 (moof -> traf -> trun). */
+    uint32_t trun_inline[OMNIA_MP4_TRUN_INLINE];
+    uint32_t *trun_dyn;
+    uint32_t trun_cap;
+    uint32_t trun_count;
+    uint32_t trun_idx;
+
+    /* Состояние чтения mdat и выдачи сэмплов в сжатое кольцо. */
+    bool     in_mdat;
+    uint64_t mdat_rem;
+    bool     mdat_eof;
+    uint64_t mdat_payload_start;
+    omnia_mp4_mdat_mode_t mdat_mode;
+    bool     table_aligned;
+    int64_t  table_offset_delta;
+    bool     in_audio_sample;
+    bool     sample_header_pending;
+    uint8_t  sample_hdr[272]; /* до 42 Б fLaC / 7 Б ADTS / OggS+lacing Opus */
+    uint32_t opus_ogg_seq;
+    uint64_t opus_granule;
+    size_t   sample_hdr_len;
+    size_t   sample_hdr_sent;
+    uint32_t sample_rem;
+    uint32_t cur_chunk_idx;
+    uint32_t cur_sample_idx;
+    uint32_t chunk_samples_rem;
+    bool     chunk_pos_initialized;
+    uint64_t next_audio_offset;
+    bool     unsupported_codec;
+    bool     adts_passthrough_checked;
+    uint8_t  adts_sniff[2];
+    size_t   adts_sniff_len;
+
+    /* Телеметрия для лога владельца. */
+    uint32_t boxes_seen;
+    uint32_t samples_emitted;
+    uint32_t bytes_to_ring;
+} omnia_mp4_prog_t;
+
+/* Инициализация / сброс (освобождает динамические таблицы сэмплов). */
+void omnia_mp4_prog_begin(omnia_mp4_prog_t *prog);
+void omnia_mp4_prog_reset(omnia_mp4_prog_t *prog);
+
+/* Потоковая подача очередного HTTP-чанка .m4a/.mp4 → write() (ADTS или FLAC).
+ * false — ошибка записи в кольцо или остановка потока. */
+bool omnia_mp4_prog_feed(omnia_mp4_prog_t *prog, const uint8_t *data, size_t len,
+                         omnia_hls_seg_write_fn write, void *user);
+
+/* Признаки разобранного файла для радио (выбор декодера и лог старта). */
+omnia_hls_mp4_codec_t omnia_mp4_prog_codec(const omnia_mp4_prog_t *prog);
+bool omnia_mp4_prog_has_streaminfo(const omnia_mp4_prog_t *prog);
+bool omnia_mp4_prog_flac_format(const omnia_mp4_prog_t *prog,
+                                uint32_t *sample_rate_hz,
+                                uint8_t *bits_per_sample,
+                                uint8_t *channels);
+bool omnia_mp4_prog_unsupported(const omnia_mp4_prog_t *prog);
+bool omnia_mp4_prog_saw_mdat(const omnia_mp4_prog_t *prog);
+bool omnia_mp4_prog_saw_ftyp(const omnia_mp4_prog_t *prog);
+bool omnia_mp4_prog_has_audio(const omnia_mp4_prog_t *prog);
+void omnia_mp4_prog_aac_params(const omnia_mp4_prog_t *prog,
+                               uint8_t *profile, uint8_t *freq, uint8_t *ch);
+
 #endif /* OMNIA_HLS_SEG_H */

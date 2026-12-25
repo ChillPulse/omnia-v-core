@@ -385,6 +385,42 @@ static void copy_header_text(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
 }
 
+bool omnia_radio_mp4_is_m4a(const char *content_type, const char *url)
+{
+    if (content_type && content_type[0] != '\0') {
+        if (contains_ci(content_type, "mp4") || contains_ci(content_type, "m4a") ||
+            contains_ci(content_type, "m4b")) {
+            return true;
+        }
+    }
+    if (url && url[0] != '\0') {
+        size_t len = 0U;
+        while (url[len] != '\0' && url[len] != '?' && url[len] != '#') ++len;
+        if ((len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".m4a", 4U)) ||
+            (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".m4b", 4U)) ||
+            (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".mp4", 4U)) ||
+            (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".m4p", 4U)) ||
+            (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".m4r", 4U)) ||
+            (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".m4s", 4U))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool omnia_radio_mp4_sniff_box(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 8U) return false;
+    const uint32_t sz = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+                        ((uint32_t)buf[2] << 8)  |  (uint32_t)buf[3];
+    if (sz != 0U && sz != 1U && (sz < 8U || sz > 0x10000000U)) return false;
+    return memcmp(buf + 4U, "ftyp", 4U) == 0 ||
+           memcmp(buf + 4U, "moov", 4U) == 0 ||
+           memcmp(buf + 4U, "wide", 4U) == 0 ||
+           memcmp(buf + 4U, "free", 4U) == 0 ||
+           memcmp(buf + 4U, "skip", 4U) == 0;
+}
+
 bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
                                const char *key, const char *value)
 {
@@ -426,7 +462,9 @@ bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
             parser->audio_mode = false;
             parser->text_plain_pending = true;
         } else if (contains_ci(value, "audio/") ||
-                   contains_ci(value, "application/octet-stream")) {
+                   contains_ci(value, "application/octet-stream") ||
+                   contains_ci(value, "application/mp4") ||
+                   contains_ci(value, "video/mp4")) {
             parser->playlist_mode = false;
             parser->audio_mode = true;
         }

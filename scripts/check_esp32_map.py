@@ -71,6 +71,7 @@ REQUIRED_IN_EXT_RAM = (
     "s_plugin_out",                   # выход плагинов
     "s_resample_out",                 # выход ресамплера
     "s_lufs_meter",                   # метер BS.1770
+    "s_mp4_prog",                     # прогрессивный ISO BMFF демуксер (.m4a/.mp4)
 )
 
 SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$.]*$")

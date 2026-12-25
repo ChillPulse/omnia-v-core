@@ -114,6 +114,11 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     const size_t avail_frames = g_pools->pcm_filled / frame_bytes;
     const bool was_buffering = g_pcm_prebuffer.buffering;
     if (!omnia_pcm_prebuffer_try_start(&g_pcm_prebuffer, avail_frames)) {
+        /* Естественный EOF без остатка кадров — не underrun и не закрытие гейта. */
+        if (g_pcm_prebuffer.eof_pending && avail_frames == 0U) {
+            xSemaphoreGive(g_ring_lock);
+            return 0U;
+        }
         /* Гейт не открыт (буферизация после старта/underrun/смены станции). */
         xSemaphoreGive(g_ring_lock);
         if (gate_closed) *gate_closed = true;
@@ -122,6 +127,12 @@ static size_t pcm_ring_pop(int32_t *dst_lr, size_t max_frames, uint32_t *generat
     const uint32_t gate_target_ms = g_pcm_prebuffer.target_ms;
 
     if (avail_frames == 0U) {
+        if (g_pcm_prebuffer.eof_pending) {
+            /* Естественный конец конечного трека: хвост доигран полностью,
+             * не поднимаем порог и не фиксируем ложный underrun. */
+            xSemaphoreGive(g_ring_lock);
+            return 0U;
+        }
         /* РЕАЛЬНОМ опустошении (avail == 0): note_underrun включает полную
          * перебуферизацию (плавная восстановительная цель 600–700 мс
          * полноценной подушки) — и до неё гейт молчит, без чередования
@@ -214,6 +225,22 @@ void omnia_audio_pcm_stream_reset(bool accept_writes)
     omnia_pcm_prebuffer_reset(&g_pcm_prebuffer);
     xSemaphoreGive(g_ring_lock);
     if (was_open) omnia_diag_event("гейт закрыт: PCM-поток сброшен");
+}
+
+void omnia_audio_pcm_mark_eof(void)
+{
+    if (!g_ring_lock) return;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    omnia_pcm_prebuffer_mark_eof(&g_pcm_prebuffer);
+    xSemaphoreGive(g_ring_lock);
+}
+
+void omnia_audio_pcm_release_eof_gate(void)
+{
+    if (!g_ring_lock) return;
+    xSemaphoreTake(g_ring_lock, portMAX_DELAY);
+    omnia_pcm_prebuffer_release_eof(&g_pcm_prebuffer);
+    xSemaphoreGive(g_ring_lock);
 }
 
 bool omnia_audio_pcm_is_buffering(void)

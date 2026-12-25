@@ -40,10 +40,23 @@ typedef struct {
     uint32_t sample_rate_hz;
 } omnia_radio_status_t;
 
+typedef struct {
+    bool save_last;     /* сохранять URL в NVS last_station (false для DLNA) */
+    bool finite_track;  /* конечный трек (DLNA/NAS/M4A/MP4): EOF без Auto-Heal */
+} omnia_radio_play_opts_t;
+
 esp_err_t omnia_radio_init(omnia_static_pools_t *pools);
 esp_err_t omnia_radio_play(const char *url, const char *station);
+esp_err_t omnia_radio_play_with_opts(const char *url, const char *station,
+                                     const omnia_radio_play_opts_t *opts);
 esp_err_t omnia_radio_set_paused(bool paused);
 void omnia_radio_stop(void);
+/* Мягкая остановка текущего эфира (fade-out AT32 + Stop) при переключении в DLNA. */
+void omnia_radio_soft_stop(uint32_t fade_ms);
+/* true, если радио активно (connecting/buffering/playing/paused). */
+bool omnia_radio_is_active(void);
+/* Однократное чтение флага естественного EOF конечного трека. */
+bool omnia_radio_consume_natural_eof(void);
 void omnia_radio_get_status(omnia_radio_status_t *out);
 /* Идентичность текущей/последней станции для /api/state: исходный URL
  * (обрезается до cap) и station_id (OMNIA_STATION_ID_CAP). */

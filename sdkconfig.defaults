@@ -58,18 +58,12 @@ CONFIG_HTTPD_MAX_URI_LEN=256
 # while leaving headroom for the radio HTTP client and other network sockets.
 CONFIG_LWIP_MAX_SOCKETS=16
 # ── Приёмное TCP-окно по закону BDP (окно / RTT = скорость) ──────────────────
-# Дефолтные 5744 Б при RTT 0.2 с (серверы в США/Европе/Австралии, пинг >80 мс)
-# физически режут скачивание до ~28 КБ/с (~26 КБ/с по стенду [DIAG]): потоки
-# 320 kbps и FLAC упираются в потолок и проваливаются в underrun. 32 КиБ
-# поднимают пропускную способность дальних потоков в ~5.7 раза (>150 КБ/с).
-# Mailbox'ы синхронизируют крупные сегменты: TCP-сокет принимает до 32
-# сообщений, tcpiptask — до 64. Буферы lwIP/TLS уходят в Octal PSRAM
-# (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048) —
-# запас внутренней SRAM (INTERNAL >= 75 КБ, DMA >= 68 КБ под ST7789 + LVGL
-# 60 FPS) не расходуется.
-# Окно 128 КиБ требует масштабирования (RFC 1323): без LWIP_WND_SCALE 16-битное
-# поле окна режет его до 64 КиБ. RCV_SCALE=2 — сдвиг 2 бита (окно до 256 КиБ),
-# RECVMBOX 64 — запас сегментов на пике. Буферы остаются в PSRAM (см. выше).
+# Дефолтные 5744 Б (или устаревшие 32768 Б) при RTT 0.1–0.2 с режут дальние
+# потоки 320 kbps и FLAC. Окно 128 КиБ (CONFIG_LWIP_TCP_WND_DEFAULT=131072)
+# с масштабированием RFC 1323 (LWIP_WND_SCALE=y, RCV_SCALE=2) и mailbox 64
+# держит высокую скорость на дальних серверах; буферы lwIP/TLS уходят в Octal
+# PSRAM (SPIRAM_USE_MALLOC + SPIRAM_TRY_ALLOCATE_WIFI_LWIP, ALWAYSINTERNAL=2048),
+# не расходуя резерв внутренней SRAM (INTERNAL >= 75 КБ, DMA >= 68 КБ).
 CONFIG_LWIP_WND_SCALE=y
 CONFIG_LWIP_TCP_RCV_SCALE=2
 CONFIG_LWIP_TCP_WND_DEFAULT=131072

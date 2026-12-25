@@ -31,6 +31,8 @@
 
 #include "omnia_dlna.h"
 
+#include <errno.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +44,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -93,10 +96,20 @@ typedef enum {
 
 static dlna_transport_state_t s_state = DLNA_STOPPED;
 static volatile bool s_active;             /* DLNA владеет текущим эфиром */
+static volatile bool s_dlna_track_eof_pending; /* естественный EOF от omnia_radio */
+static volatile bool s_dlna_stopping;     /* явный SOAP Stop: не запускать next_uri */
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_ssdp_task;
 static char s_udn[48];                     /* "uuid:xxxxxxxx-...." (< 256 Б) */
 static char s_serial[16];                  /* MAC hex */
+
+/* Мультиплексор состояния SSDP multicast (привязка к активным интерфейсам). */
+static portMUX_TYPE s_ssdp_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_ssdp_sock = -1;
+static uint32_t s_ssdp_sta_joined_ip = 0U; /* network byte order */
+static uint32_t s_ssdp_ap_joined_ip = 0U;  /* network byte order */
+static volatile bool s_ssdp_sta_resync;
+static volatile bool s_ssdp_sta_lost;
 
 static const char *transport_state_name(dlna_transport_state_t state)
 {
@@ -109,12 +122,14 @@ static const char *transport_state_name(dlna_transport_state_t state)
 
 /* --- Адрес устройства для LOCATION/URLBase ------------------------------------- */
 
-/* IP интерфейса в сетевом порядке + строковое представление. */
+/* IP интерфейса в сетевом порядке + строковое представление.
+ * Проверяем esp_netif_is_netif_up(): у выключенного WIFI_AP_DEF в кэше может
+ * оставаться 192.168.4.1, но интерфейс DOWN и multicast на нём падает. */
 static bool netif_ipv4(const char *ifkey, uint32_t *addr_be,
                        char *str, size_t str_cap)
 {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey(ifkey);
-    if (!netif) return false;
+    if (!netif || !esp_netif_is_netif_up(netif)) return false;
     esp_netif_ip_info_t info;
     if (esp_netif_get_ip_info(netif, &info) != ESP_OK || info.ip.addr == 0U) {
         return false;
@@ -266,16 +281,29 @@ static void dlna_station_name(char *out, size_t cap)
     }
 }
 
-/* Запуск текущего трека через конвейер радио (soft-switch внутри play():
- * предыдущий эфир останавливается тем же 45-мс S-fade, что и веб-станция). */
+/* Запуск текущего трека через конвейер радио:
+ * - save_last=false: URL DLNA не перезаписывает NVS last_station веб-радио;
+ * - finite_track=true: конечный трек без Auto-Heal, с естественным EOF;
+ * - при переходе с играющего веб-радио делаем 60-мс fade-out (без щелчка),
+ *   а при gapless-переходе между треками DLNA не трогаем MUTE. */
 static esp_err_t dlna_start_current(void)
 {
+    if (!s_active && omnia_radio_is_active()) {
+        omnia_radio_soft_stop(60U);
+    }
     char station[DLNA_NAME_CAP * 2U + 4U];
     dlna_station_name(station, sizeof(station));
-    const esp_err_t err = omnia_radio_play(s_dlna_current_uri, station);
+    const omnia_radio_play_opts_t opts = {
+        .save_last = false,
+        .finite_track = true,
+    };
+    const esp_err_t err =
+        omnia_radio_play_with_opts(s_dlna_current_uri, station, &opts);
     if (err == ESP_OK) {
         s_state = DLNA_PLAYING;
         s_active = true;
+        s_dlna_stopping = false;
+        s_dlna_track_eof_pending = false;
         omnia_ws_notify();
     }
     return err;
@@ -293,26 +321,106 @@ static void dlna_promote_next(void)
                                        s_dlna_artist, sizeof(s_dlna_artist));
 }
 
-/* Монитор (задача SSDP, ~1 раз/с): бесшовный следующий трек и синхронизация
- * нашего состояния с реальным состоянием радио (стоп/пауза из веб-UI). */
+/* Монитор (задача SSDP и мгновенный вызов по EOF): бесшовный следующий трек
+ * (SetNextAVTransportURI) при естественном EOF и синхронизация состояния. */
 static void dlna_monitor_step(void)
 {
-    if (!s_lock || xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    const bool natural_eof = omnia_radio_consume_natural_eof();
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    if (natural_eof) {
+        s_dlna_track_eof_pending = true;
+    }
+    if (!s_active) {
+        s_dlna_track_eof_pending = false;
+        s_dlna_stopping = false;
+        xSemaphoreGive(s_lock);
+        return;
+    }
+
     omnia_radio_get_status(&s_dlna_radio_status);
     const omnia_radio_state_t rs = s_dlna_radio_status.state;
-    if (s_state == DLNA_PLAYING &&
-        (rs == OMNIA_RADIO_STOPPED || rs == OMNIA_RADIO_ERROR)) {
-        if (s_dlna_next_uri[0] != '\0') {
-            dlna_promote_next();
-            (void)dlna_start_current();
-        } else {
+    const bool radio_matches_dlna =
+        s_dlna_current_uri[0] != '\0' &&
+        s_dlna_radio_status.requested_url[0] != '\0' &&
+        strcmp(s_dlna_current_uri, s_dlna_radio_status.requested_url) == 0;
+
+    if (s_dlna_stopping) {
+        if (rs == OMNIA_RADIO_STOPPED || rs == OMNIA_RADIO_ERROR) {
+            s_dlna_stopping = false;
+        }
+        s_state = DLNA_STOPPED;
+        s_dlna_track_eof_pending = false;
+        xSemaphoreGive(s_lock);
+        return;
+    }
+
+    if (s_dlna_track_eof_pending) {
+        s_dlna_track_eof_pending = false;
+        if (s_state == DLNA_PLAYING) {
+            const omnia_dlna_eof_action_t act =
+                omnia_dlna_on_track_finished(s_dlna_next_uri[0] != '\0');
+            if (act == OMNIA_DLNA_EOF_PLAY_NEXT) {
+                ESP_LOGI(TAG, "DLNA EOF: dlna_promote_next -> %s", s_dlna_next_uri);
+                dlna_promote_next();
+                if (dlna_start_current() != ESP_OK) {
+                    ESP_LOGW(TAG, "DLNA EOF: не удалось запустить следующий трек");
+                    s_state = DLNA_STOPPED;
+                    omnia_ws_notify();
+                }
+            } else {
+                ESP_LOGI(TAG, "DLNA EOF: очередь пуста -> чистый STOPPED");
+                s_state = DLNA_STOPPED;
+                omnia_ws_notify();
+            }
+        }
+        xSemaphoreGive(s_lock);
+        return;
+    }
+
+    if (s_state == DLNA_PLAYING) {
+        if (rs == OMNIA_RADIO_PAUSED && radio_matches_dlna) {
+            s_state = DLNA_PAUSED;
+            omnia_ws_notify();
+        } else if (rs == OMNIA_RADIO_STOPPED || rs == OMNIA_RADIO_ERROR) {
+            if (radio_matches_dlna) {
+                if (s_dlna_next_uri[0] != '\0') {
+                    ESP_LOGI(TAG, "DLNA: следующий трек из очереди -> dlna_promote_next");
+                    dlna_promote_next();
+                    if (dlna_start_current() != ESP_OK) {
+                        s_state = DLNA_STOPPED;
+                        omnia_ws_notify();
+                    }
+                } else {
+                    s_state = DLNA_STOPPED;
+                    omnia_ws_notify();
+                }
+            } else if (rs == OMNIA_RADIO_CONNECTING || rs == OMNIA_RADIO_BUFFERING ||
+                       rs == OMNIA_RADIO_PLAYING) {
+                /* Эфир перехвачен веб-радио — отпускаем владение DLNA. */
+                s_state = DLNA_STOPPED;
+                s_active = false;
+                omnia_ws_notify();
+            } else if (s_dlna_radio_status.requested_url[0] == '\0') {
+                s_state = DLNA_STOPPED;
+                omnia_ws_notify();
+            }
+        } else if (!radio_matches_dlna &&
+                   (rs == OMNIA_RADIO_CONNECTING || rs == OMNIA_RADIO_BUFFERING ||
+                    rs == OMNIA_RADIO_PLAYING)) {
             s_state = DLNA_STOPPED;
             s_active = false;
+            omnia_ws_notify();
         }
-    } else if (s_state == DLNA_PLAYING && rs == OMNIA_RADIO_PAUSED) {
-        s_state = DLNA_PAUSED;
-    } else if (s_state == DLNA_PAUSED && rs == OMNIA_RADIO_PLAYING) {
+    } else if (s_state == DLNA_PAUSED && rs == OMNIA_RADIO_PLAYING && radio_matches_dlna) {
         s_state = DLNA_PLAYING;
+        omnia_ws_notify();
+    } else if (rs == OMNIA_RADIO_CONNECTING || rs == OMNIA_RADIO_BUFFERING ||
+               rs == OMNIA_RADIO_PLAYING) {
+        if (s_dlna_radio_status.requested_url[0] != '\0' && !radio_matches_dlna) {
+            s_active = false;
+            s_state = DLNA_STOPPED;
+            omnia_ws_notify();
+        }
     }
     xSemaphoreGive(s_lock);
 }
@@ -403,6 +511,8 @@ static esp_err_t h_av_transport(httpd_req_t *req)
                                 501U, "Action Failed");
         }
     } else if (strcmp(action, "Stop") == 0) {
+        s_dlna_stopping = true;
+        s_dlna_track_eof_pending = false;
         omnia_radio_stop();
         s_state = DLNA_STOPPED;
         s_active = false;
@@ -896,7 +1006,7 @@ static void ssdp_respond_search(int sock, const struct sockaddr_in *from,
                                 const char *st)
 {
     char ip[24];
-    (void)dlna_current_ip(ip, sizeof(ip));
+    if (!dlna_current_ip(ip, sizeof(ip))) return;
     char usn[224];
     ssdp_usn_for(st, usn, sizeof(usn));
     size_t len = 0U;
@@ -911,8 +1021,7 @@ static void ssdp_respond_search(int sock, const struct sockaddr_in *from,
                    "ST: %s\r\n"
                    "USN: %s\r\n"
                    "\r\n",
-                   DLNA_MAX_AGE_S,
-                   ip[0] ? ip : "omnia.local", OMNIA_DLNA_DESCRIPTION_PATH,
+                   DLNA_MAX_AGE_S, ip, OMNIA_DLNA_DESCRIPTION_PATH,
                    st, usn);
     omnia_dlna_append(s_ssdp_tx, sizeof(s_ssdp_tx), &len, tmp);
     (void)sendto(sock, s_ssdp_tx, len, 0,
@@ -922,8 +1031,9 @@ static void ssdp_respond_search(int sock, const struct sockaddr_in *from,
 /* NOTIFY ssdp:alive по одному целевому типу (multicast на группу). */
 static void ssdp_notify_alive(int sock, const char *nt)
 {
+    if (sock < 0 || !nt || !*nt) return;
     char ip[24];
-    (void)dlna_current_ip(ip, sizeof(ip));
+    if (!dlna_current_ip(ip, sizeof(ip))) return;
     char usn[224];
     ssdp_usn_for(nt, usn, sizeof(usn));
     size_t len = 0U;
@@ -940,8 +1050,7 @@ static void ssdp_notify_alive(int sock, const char *nt)
                    "USN: %s\r\n"
                    "\r\n",
                    OMNIA_DLNA_SSDP_GROUP, OMNIA_DLNA_SSDP_PORT,
-                   DLNA_MAX_AGE_S,
-                   ip[0] ? ip : "omnia.local", OMNIA_DLNA_DESCRIPTION_PATH,
+                   DLNA_MAX_AGE_S, ip, OMNIA_DLNA_DESCRIPTION_PATH,
                    nt, usn);
     omnia_dlna_append(s_ssdp_tx, sizeof(s_ssdp_tx), &len, tmp);
     struct sockaddr_in to;
@@ -955,6 +1064,7 @@ static void ssdp_notify_alive(int sock, const char *nt)
 
 static void ssdp_notify_all(int sock)
 {
+    if (sock < 0) return;
     static const char *const targets[] = {
         "upnp:rootdevice",
         OMNIA_DLNA_DEVICE_TYPE,
@@ -965,31 +1075,144 @@ static void ssdp_notify_all(int sock)
     for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); ++i) {
         ssdp_notify_alive(sock, targets[i]);
     }
+    if (s_udn[0] != '\0') {
+        ssdp_notify_alive(sock, s_udn);
+    }
 }
 
-static void ssdp_join_group(int sock)
+static void ssdp_set_multicast_if(int sock, uint32_t if_addr_be)
 {
-    /* Присоединяемся на каждом интерфейсе с адресом (APSTA: STA и AP),
-     * плюс INADDR_ANY как запасной вариант. Ошибки некритичны. */
-    static const char *const ifkeys[] = { "WIFI_STA_DEF", "WIFI_AP_DEF" };
-    for (size_t i = 0U; i < sizeof(ifkeys) / sizeof(ifkeys[0]) + 1U; ++i) {
-        struct ip_mreq mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        mreq.imr_multiaddr.s_addr = htonl(0xEFFFFFFAUL);
-        if (i < sizeof(ifkeys) / sizeof(ifkeys[0])) {
-            uint32_t addr = 0U;
-            if (!netif_ipv4(ifkeys[i], &addr, NULL, 0U)) continue;
-            mreq.imr_interface.s_addr = addr;
+    if (sock < 0 || if_addr_be == 0U) return;
+    struct in_addr if_addr;
+    if_addr.s_addr = if_addr_be;
+#ifdef IP_MULTICAST_IF
+    if (setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF,
+                   &if_addr, sizeof(if_addr)) != 0) {
+        ESP_LOGW(TAG, "SSDP: IP_MULTICAST_IF не выставлен (errno=%d)", errno);
+    }
+#endif
+#ifdef IP_MULTICAST_TTL
+    int ttl = 2;
+    (void)setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+#endif
+}
+
+static bool ssdp_drop_membership(int sock, uint32_t if_addr_be)
+{
+    if (sock < 0 || if_addr_be == 0U) return false;
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr.s_addr = htonl(0xEFFFFFFAUL);
+    mreq.imr_interface.s_addr = if_addr_be;
+    return setsockopt(sock, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+                      &mreq, sizeof(mreq)) == 0;
+}
+
+static bool ssdp_join_on_if(int sock, const char *ifname, uint32_t if_addr_be)
+{
+    if (sock < 0 || if_addr_be == 0U) return false;
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr.s_addr = htonl(0xEFFFFFFAUL);
+    mreq.imr_interface.s_addr = if_addr_be;
+    if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   &mreq, sizeof(mreq)) == 0 || errno == EADDRINUSE) {
+        char ip[24] = {0};
+        uint8_t b[4];
+        memcpy(b, &if_addr_be, 4U);
+        (void)snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                       (unsigned)b[0], (unsigned)b[1],
+                       (unsigned)b[2], (unsigned)b[3]);
+        ESP_LOGI(TAG, "SSDP: группа %s:%u присоединена на %s (%s)",
+                 OMNIA_DLNA_SSDP_GROUP, OMNIA_DLNA_SSDP_PORT, ifname, ip);
+        return true;
+    }
+    ESP_LOGW(TAG, "SSDP: не удалось присоединиться к группе (%s, errno=%d)",
+             ifname, errno);
+    return false;
+}
+
+/* Синхронизация членства в multicast-группе SSDP строго с UP-интерфейсами
+ * (WIFI_STA_DEF в приоритете, WIFI_AP_DEF — только если реально UP).
+ * Никогда не пытается присоединяться к выключенному AP с кэшированным IP. */
+static bool ssdp_sync_membership(int sock, bool force_notify)
+{
+    if (sock < 0) return false;
+    uint32_t sta_ip = 0U;
+    uint32_t ap_ip = 0U;
+    const bool sta_up = netif_ipv4("WIFI_STA_DEF", &sta_ip, NULL, 0U);
+    const bool ap_up  = netif_ipv4("WIFI_AP_DEF", &ap_ip, NULL, 0U);
+
+    uint32_t prev_sta = 0U;
+    uint32_t prev_ap = 0U;
+    bool resync = false;
+    bool sta_lost = false;
+    portENTER_CRITICAL(&s_ssdp_mux);
+    prev_sta = s_ssdp_sta_joined_ip;
+    prev_ap = s_ssdp_ap_joined_ip;
+    resync = s_ssdp_sta_resync;
+    sta_lost = s_ssdp_sta_lost;
+    s_ssdp_sta_resync = false;
+    s_ssdp_sta_lost = false;
+    portEXIT_CRITICAL(&s_ssdp_mux);
+
+    const omnia_dlna_ssdp_if_t primary =
+        omnia_dlna_ssdp_bind_interface(sta_up && sta_ip != 0U, sta_up, ap_up);
+    bool changed = false;
+    bool notify_needed = force_notify || resync;
+
+    if (prev_sta != 0U && (!sta_up || sta_lost || sta_ip != prev_sta)) {
+        (void)ssdp_drop_membership(sock, prev_sta);
+        prev_sta = 0U;
+        changed = true;
+    }
+    if (sta_up && sta_ip != 0U && (prev_sta != sta_ip || resync)) {
+        if (prev_sta != sta_ip) {
+            if (ssdp_join_on_if(sock, "WIFI_STA_DEF", sta_ip)) {
+                prev_sta = sta_ip;
+                changed = true;
+                notify_needed = true;
+            }
         } else {
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-        }
-        if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                       &mreq, sizeof(mreq)) != 0) {
-            ESP_LOGW(TAG, "SSDP: не удалось присоединиться к группе (%s)",
-                     i < sizeof(ifkeys) / sizeof(ifkeys[0]) ? ifkeys[i]
-                                                           : "ANY");
+            /* Повторный GOT_IP на том же адресе: обновляем IP_MULTICAST_IF и шлём alive. */
+            changed = true;
+            notify_needed = true;
         }
     }
+
+    if (!ap_up || ap_ip == 0U) {
+        if (prev_ap != 0U) {
+            (void)ssdp_drop_membership(sock, prev_ap);
+            prev_ap = 0U;
+            changed = true;
+        }
+    } else if (ap_ip != prev_ap) {
+        if (prev_ap != 0U) (void)ssdp_drop_membership(sock, prev_ap);
+        if (ssdp_join_on_if(sock, "WIFI_AP_DEF", ap_ip)) {
+            prev_ap = ap_ip;
+            changed = true;
+            if (primary == OMNIA_SSDP_IF_AP) notify_needed = true;
+        } else {
+            prev_ap = 0U;
+        }
+    }
+
+    const uint32_t tx_if =
+        (primary == OMNIA_SSDP_IF_STA) ? sta_ip :
+        (primary == OMNIA_SSDP_IF_AP)  ? ap_ip  : 0U;
+    if (tx_if != 0U) {
+        ssdp_set_multicast_if(sock, tx_if);
+    }
+
+    portENTER_CRITICAL(&s_ssdp_mux);
+    s_ssdp_sta_joined_ip = prev_sta;
+    s_ssdp_ap_joined_ip = prev_ap;
+    portEXIT_CRITICAL(&s_ssdp_mux);
+
+    if (notify_needed && tx_if != 0U) {
+        ssdp_notify_all(sock);
+    }
+    return prev_sta != 0U || prev_ap != 0U || changed;
 }
 
 static void dlna_ssdp_task(void *arg)
@@ -1005,8 +1228,8 @@ static void dlna_ssdp_task(void *arg)
     int reuse = 1;
     (void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     struct timeval tv;
-    tv.tv_sec = 1;
-    tv.tv_usec = 0;
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000; /* 100 мс: быстрый отклик на STA GOT_IP и EOF */
     (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in addr;
@@ -1021,11 +1244,19 @@ static void dlna_ssdp_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    ssdp_join_group(sock);
-    ESP_LOGI(TAG, "DLNA SSDP слушает %u (группа %s), имя «%s»",
-             OMNIA_DLNA_SSDP_PORT, OMNIA_DLNA_SSDP_GROUP,
-             OMNIA_DLNA_FRIENDLY_NAME);
-    ssdp_notify_all(sock);
+    portENTER_CRITICAL(&s_ssdp_mux);
+    s_ssdp_sock = sock;
+    portEXIT_CRITICAL(&s_ssdp_mux);
+
+    const bool joined_now = ssdp_sync_membership(sock, true);
+    if (joined_now) {
+        ESP_LOGI(TAG, "DLNA SSDP слушает %u (группа %s), имя «%s»",
+                 OMNIA_DLNA_SSDP_PORT, OMNIA_DLNA_SSDP_GROUP,
+                 OMNIA_DLNA_FRIENDLY_NAME);
+    } else {
+        ESP_LOGI(TAG, "SSDP: сокет :%u готов, ожидание IP интерфейса (WIFI_STA_DEF/WIFI_AP_DEF)",
+                 OMNIA_DLNA_SSDP_PORT);
+    }
     int64_t next_notify_us =
         esp_timer_get_time() + (int64_t)DLNA_NOTIFY_PERIOD_S * 1000000LL;
 
@@ -1058,10 +1289,17 @@ static void dlna_ssdp_task(void *arg)
                 }
             }
         }
+        bool need_sync = false;
+        portENTER_CRITICAL(&s_ssdp_mux);
+        need_sync = s_ssdp_sta_resync || s_ssdp_sta_lost;
+        portEXIT_CRITICAL(&s_ssdp_mux);
+        if (need_sync) {
+            (void)ssdp_sync_membership(sock, false);
+        }
         dlna_monitor_step();
         const int64_t now_us = esp_timer_get_time();
         if (now_us >= next_notify_us) {
-            ssdp_notify_all(sock);
+            (void)ssdp_sync_membership(sock, true);
             next_notify_us = now_us +
                              (int64_t)DLNA_NOTIFY_PERIOD_S * 1000000LL;
         }
@@ -1141,10 +1379,103 @@ bool omnia_dlna_active(void)
 
 bool omnia_dlna_is_current(const char *requested_url)
 {
-    if (!requested_url || !s_lock) return false;
+    if (!s_lock || !s_active) return false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
-    const bool match = s_dlna_current_uri[0] != '\0' &&
-                       strcmp(s_dlna_current_uri, requested_url) == 0;
+    bool match = false;
+    if (s_active) {
+        if (requested_url && requested_url[0] != '\0') {
+            match = s_dlna_current_uri[0] != '\0' &&
+                    strcmp(s_dlna_current_uri, requested_url) == 0;
+        } else {
+            /* Радио остановлено/пусто, но выбран режим DLNA (в т.ч. чистый EOF). */
+            match = true;
+        }
+    }
     xSemaphoreGive(s_lock);
     return match;
+}
+
+void omnia_dlna_notify_track_eof(void)
+{
+    s_dlna_track_eof_pending = true;
+    if (s_ssdp_task) {
+        xTaskNotifyGive(s_ssdp_task);
+    }
+    /* Немедленно обрабатываем EOF, чтобы промоушен SetNextAVTransportURI или
+     * переход в чистый DLNA_STOPPED произошли без задержки до 100–1000 мс. */
+    if (s_lock) {
+        dlna_monitor_step();
+    }
+}
+
+bool omnia_dlna_is_playing(void)
+{
+    if (!s_lock) return false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    const bool playing = s_active && (s_state == DLNA_PLAYING || s_state == DLNA_PAUSED);
+    xSemaphoreGive(s_lock);
+    return playing;
+}
+
+void omnia_dlna_enter_mode(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) return;
+    if (s_active && (s_state == DLNA_PLAYING || s_state == DLNA_PAUSED)) {
+        /* DLNA-трек уже играет — повторный выбор режима DLNA не должен его обрывать. */
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    if (omnia_radio_is_active()) {
+        omnia_radio_soft_stop(60U);
+    }
+    s_active = true;
+    s_state = DLNA_STOPPED;
+    s_dlna_stopping = false;
+    s_dlna_track_eof_pending = false;
+    omnia_ws_notify();
+    xSemaphoreGive(s_lock);
+}
+
+void omnia_dlna_yield_to_radio(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) return;
+    const bool was_playing_dlna =
+        s_active && (s_state == DLNA_PLAYING || s_state == DLNA_PAUSED);
+    s_active = false;
+    s_state = DLNA_STOPPED;
+    s_dlna_stopping = false;
+    s_dlna_track_eof_pending = false;
+    if (was_playing_dlna && omnia_radio_is_active()) {
+        omnia_radio_soft_stop(60U);
+    }
+    omnia_ws_notify();
+    xSemaphoreGive(s_lock);
+}
+
+void omnia_dlna_on_sta_got_ip(void)
+{
+    portENTER_CRITICAL(&s_ssdp_mux);
+    s_ssdp_sta_resync = true;
+    s_ssdp_sta_lost = false;
+    const int sock = s_ssdp_sock;
+    portEXIT_CRITICAL(&s_ssdp_mux);
+    if (s_ssdp_task) {
+        xTaskNotifyGive(s_ssdp_task);
+    }
+    if (sock >= 0) {
+        ESP_LOGI(TAG, "SSDP: получен IP на WIFI_STA_DEF — переприсоединяем multicast и шлём ssdp:alive");
+    }
+}
+
+void omnia_dlna_on_sta_lost_ip(void)
+{
+    portENTER_CRITICAL(&s_ssdp_mux);
+    s_ssdp_sta_lost = true;
+    s_ssdp_sta_resync = false;
+    portEXIT_CRITICAL(&s_ssdp_mux);
+    if (s_ssdp_task) {
+        xTaskNotifyGive(s_ssdp_task);
+    }
 }

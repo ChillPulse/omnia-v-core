@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- collector: байты, ушедшие в "сжатое кольцо" ---- */
@@ -56,8 +57,8 @@ static size_t make_init(uint8_t *o)
     entry[24] = 0; entry[25] = 2;           /* channelcount = 2 */
     entry[26] = 0; entry[27] = 16;          /* samplesize = 16 */
     entry[32] = 0xAC; entry[33] = 0x44;     /* samplerate Q16.16 = 44100 */
-    /* esds: fullbox + tag0x05 len2 + ASC {obj=2, freq=4, ch=2} = 0x11 0x08 */
-    uint8_t esds_pl[8] = { 0,0,0,0, 0x05, 0x02, 0x11, 0x08 };
+    /* esds: fullbox + tag0x05 len2 + ASC {obj=2, freq=4, ch=2} = 0x12 0x10 */
+    uint8_t esds_pl[8] = { 0,0,0,0, 0x05, 0x02, 0x12, 0x10 };
     const size_t esds_n = put_box(entry + 36, "esds", esds_pl, sizeof(esds_pl));
     const size_t entry_n = 36U + esds_n;
     entry[0] = (uint8_t)(entry_n >> 24); entry[1] = (uint8_t)(entry_n >> 16);
@@ -801,6 +802,339 @@ static void test_adts_channel_51(void)
     assert(ch == 6U);   /* channelConfiguration 6 (5.1) в ADTS */
 }
 
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+static void put_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+}
+
+/* hdlr box: FullBox(4) + pre_defined(4) + handler_type(4) + reserved(12) + name(1) */
+static size_t make_hdlr(uint8_t *o, const char *htype)
+{
+    uint8_t pl[25];
+    memset(pl, 0, sizeof(pl));
+    memcpy(pl + 8, htype, 4);
+    return put_box(o, "hdlr", pl, sizeof(pl));
+}
+
+/* Полный прогрессивный .m4a с видео-траком (который надо пропустить) и
+ * аудио-траком AAC-LC (stsd->mp4a->wave->esds + stsc + stsz + stco + mdat). */
+static void test_prog_m4a_aac_interleaved_and_chunked(void)
+{
+    uint8_t file[2048];
+    memset(file, 0, sizeof(file));
+
+    /* ftyp */
+    uint8_t ftyp_pl[12] = { 'M','4','A',' ', 0,0,0,0, 'M','4','A',' ' };
+    size_t off = put_box(file, "ftyp", ftyp_pl, sizeof(ftyp_pl));
+
+    /* --- видео-трак (hdlr='vide') — демуксер обязан его пропустить --- */
+    uint8_t vhdlr[64];
+    const size_t vhdlr_n = make_hdlr(vhdlr, "vide");
+    uint8_t vmdia_pl[128];
+    memcpy(vmdia_pl, vhdlr, vhdlr_n);
+    uint8_t vmdia[136];
+    const size_t vmdia_n = put_box(vmdia, "mdia", vmdia_pl, vhdlr_n);
+    uint8_t vtrak[144];
+    const size_t vtrak_n = put_box(vtrak, "trak", vmdia, vmdia_n);
+
+    /* --- аудио-трак (hdlr='soun', mp4a->wave->esds AAC-LC 44.1kHz stereo) --- */
+    uint8_t ahdlr[64];
+    const size_t ahdlr_n = make_hdlr(ahdlr, "soun");
+
+    uint8_t entry[128];
+    memset(entry, 0, sizeof(entry));
+    memcpy(entry + 4, "mp4a", 4);
+    put_be16(entry + 14, 1U);          /* data_reference_index */
+    put_be16(entry + 24, 2U);          /* channelcount = 2 */
+    put_be16(entry + 26, 16U);         /* samplesize = 16 */
+    put_be16(entry + 32, 0xAC44U);     /* samplerate = 44100 */
+    /* QuickTime wave -> frma('mp4a') + esds {ASC: LC(2), freq=4 (44100), ch=2 => 0x11 0x08} */
+    uint8_t frma_pl[4] = { 'm','p','4','a' };
+    uint8_t frma_box[12];
+    const size_t frma_n = put_box(frma_box, "frma", frma_pl, sizeof(frma_pl));
+    uint8_t esds_pl[8] = { 0,0,0,0, 0x05, 0x02, 0x12, 0x10 };
+    uint8_t esds_box[16];
+    const size_t esds_n = put_box(esds_box, "esds", esds_pl, sizeof(esds_pl));
+    uint8_t wave_pl[32];
+    memcpy(wave_pl, frma_box, frma_n);
+    memcpy(wave_pl + frma_n, esds_box, esds_n);
+    uint8_t wave_box[44];
+    const size_t wave_n = put_box(wave_box, "wave", wave_pl, frma_n + esds_n);
+    memcpy(entry + 36, wave_box, wave_n);
+    const size_t entry_n = 36U + wave_n;
+    put_be32(entry, (uint32_t)entry_n);
+
+    uint8_t stsd_pl[160];
+    memset(stsd_pl, 0, 8);
+    put_be32(stsd_pl + 4, 1U);
+    memcpy(stsd_pl + 8, entry, entry_n);
+    uint8_t stsd_box[176];
+    const size_t stsd_n = put_box(stsd_box, "stsd", stsd_pl, 8U + entry_n);
+
+    /* stsc: 1 chunk, 3 samples/chunk, desc=1 */
+    uint8_t stsc_pl[20];
+    memset(stsc_pl, 0, sizeof(stsc_pl));
+    put_be32(stsc_pl + 4, 1U);         /* entry_count = 1 */
+    put_be32(stsc_pl + 8, 1U);         /* first_chunk = 1 */
+    put_be32(stsc_pl + 12, 3U);        /* samples_per_chunk = 3 */
+    put_be32(stsc_pl + 16, 1U);        /* sample_desc_idx = 1 */
+    uint8_t stsc_box[32];
+    const size_t stsc_n = put_box(stsc_box, "stsc", stsc_pl, sizeof(stsc_pl));
+
+    /* stsz: 3 samples (40, 0 [padding], 32) — проверяем и пропуск пустого сэмпла! */
+    uint8_t stsz_pl[28];
+    memset(stsz_pl, 0, sizeof(stsz_pl));
+    put_be32(stsz_pl + 8, 3U);         /* sample_count = 3 */
+    put_be32(stsz_pl + 12, 40U);
+    put_be32(stsz_pl + 16, 0U);
+    put_be32(stsz_pl + 20, 32U);
+    uint8_t stsz_box[40];
+    const size_t stsz_n = put_box(stsz_box, "stsz", stsz_pl, 12U + 12U);
+
+    /* stco: смещение mdat вычислим сразу после сборки moov */
+    uint8_t stco_pl[12];
+    memset(stco_pl, 0, sizeof(stco_pl));
+    put_be32(stco_pl + 4, 1U);         /* entry_count = 1 */
+    uint8_t stco_box[20];
+    const size_t stco_n = put_box(stco_box, "stco", stco_pl, sizeof(stco_pl));
+
+    uint8_t stbl_pl[512];
+    size_t stbl_pl_n = 0U;
+    memcpy(stbl_pl + stbl_pl_n, stsd_box, stsd_n); stbl_pl_n += stsd_n;
+    memcpy(stbl_pl + stbl_pl_n, stsc_box, stsc_n); stbl_pl_n += stsc_n;
+    memcpy(stbl_pl + stbl_pl_n, stsz_box, stsz_n); stbl_pl_n += stsz_n;
+    memcpy(stbl_pl + stbl_pl_n, stco_box, stco_n); stbl_pl_n += stco_n;
+    uint8_t stbl_box[528];
+    const size_t stbl_n = put_box(stbl_box, "stbl", stbl_pl, stbl_pl_n);
+
+    uint8_t minf_box[544];
+    const size_t minf_n = put_box(minf_box, "minf", stbl_box, stbl_n);
+
+    uint8_t mdia_pl[640];
+    size_t mdia_pl_n = 0U;
+    memcpy(mdia_pl + mdia_pl_n, ahdlr, ahdlr_n);   mdia_pl_n += ahdlr_n;
+    memcpy(mdia_pl + mdia_pl_n, minf_box, minf_n); mdia_pl_n += minf_n;
+    uint8_t mdia_box[656];
+    const size_t mdia_n = put_box(mdia_box, "mdia", mdia_pl, mdia_pl_n);
+
+    uint8_t atrak_pl[672];
+    memcpy(atrak_pl, mdia_box, mdia_n);
+    uint8_t atrak_box[688];
+    const size_t atrak_n = put_box(atrak_box, "trak", atrak_pl, mdia_n);
+
+    uint8_t moov_pl[1024];
+    size_t moov_pl_n = 0U;
+    memcpy(moov_pl + moov_pl_n, vtrak, vtrak_n);   moov_pl_n += vtrak_n;
+    memcpy(moov_pl + moov_pl_n, atrak_box, atrak_n); moov_pl_n += atrak_n;
+    uint8_t moov_box[1040];
+    const size_t moov_n = put_box(moov_box, "moov", moov_pl, moov_pl_n);
+
+    /* Вычисляем точное смещение начала payload mdat (сразу после ftyp + moov + 8). */
+    const uint32_t mdat_payload_off = (uint32_t)(off + moov_n + 8U);
+    /* Находим stco внутри moov_box и прописываем mdat_payload_off. */
+    size_t patched = 0U;
+    for (size_t i = 0; i + 16U <= moov_n; ++i) {
+        if (memcmp(moov_box + i, "stco", 4) == 0) {
+            put_be32(moov_box + i + 12U, mdat_payload_off);
+            patched = 1U;
+            break;
+        }
+    }
+    assert(patched == 1U);
+    memcpy(file + off, moov_box, moov_n);
+    off += moov_n;
+
+    /* mdat payload: 40 байт (sample 0) + 32 байта (sample 2) = 72 байта */
+    uint8_t mdat_pl[72];
+    for (size_t i = 0; i < sizeof(mdat_pl); ++i) mdat_pl[i] = (uint8_t)(0x10U + i);
+    off += put_box(file + off, "mdat", mdat_pl, sizeof(mdat_pl));
+
+    omnia_mp4_prog_t *prog = (omnia_mp4_prog_t *)calloc(1U, sizeof(*prog));
+    assert(prog != NULL);
+    omnia_mp4_prog_begin(prog);
+    ring_reset();
+
+    /* Подаём крошечными чанками по 13 байт (жёсткий стресс границ боксов). */
+    for (size_t pos = 0; pos < off; pos += 13U) {
+        const size_t step = (off - pos < 13U) ? (off - pos) : 13U;
+        assert(omnia_mp4_prog_feed(prog, file + pos, step, ring_write, NULL));
+    }
+
+    assert(!omnia_mp4_prog_unsupported(prog));
+    assert(omnia_mp4_prog_saw_ftyp(prog));
+    assert(omnia_mp4_prog_saw_mdat(prog));
+    assert(omnia_mp4_prog_has_audio(prog));
+    assert(omnia_mp4_prog_codec(prog) == OMNIA_HLS_MP4_AAC);
+
+    uint8_t prof = 0, freq = 0, ch = 0;
+    omnia_mp4_prog_aac_params(prog, &prof, &freq, &ch);
+    assert(prof == 1U && freq == 4U && ch == 2U);
+
+    /* 2 непустых сэмпла: (7 + 40) + (7 + 32) = 86 байт ADTS, без пустого сэмпла. */
+    assert(g_out_len == 86U);
+    expect_adts(0U, 40U + 7U);
+    assert(memcmp(g_out + 7U, mdat_pl, 40U) == 0);
+    expect_adts(47U, 32U + 7U);
+    assert(memcmp(g_out + 54U, mdat_pl + 40U, 32U) == 0);
+
+    /* Повторный begin() и reset() не текут. */
+    omnia_mp4_prog_begin(prog);
+    omnia_mp4_prog_reset(prog);
+    free(prog);
+}
+
+/* Прогрессивный .mp4 с FLAC (stsd->fLaC->dfLa STREAMINFO) и сырым mdat. */
+static void test_prog_mp4_flac_streaminfo_and_mdat(void)
+{
+    uint8_t file[1024];
+    memset(file, 0, sizeof(file));
+
+    uint8_t ftyp_pl[12] = { 'm','p','4','2', 0,0,0,0, 'i','s','o','m' };
+    size_t off = put_box(file, "ftyp", ftyp_pl, sizeof(ftyp_pl));
+
+    /* 34-байтовый STREAMINFO: 96000 Гц (20 бит), 24 бит (-1=23, 5 бит), 2 ch (-1=1, 3 бит) */
+    uint8_t si[34];
+    memset(si, 0, sizeof(si));
+    /* min/max blocksize = 4096 */
+    si[0] = 0x10; si[1] = 0x00; si[2] = 0x10; si[3] = 0x00;
+    /* bytes 10..17: sample_rate(20)=96000(0x17700), channels(3)=1 (2ch), bps(5)=23 (24bit), total(36) */
+    si[10] = 0x17;
+    si[11] = 0x70;
+    si[12] = 0x03; /* hz low 4 bits=0, ch-1=1 (001 << 1 = 010), bps top bit=1 */
+    si[13] = 0x70; /* bps low 4 bits=7 (0111 << 4 = 0x70), bps=23 -> 24 bit */
+
+    /* dfLa FullBox: version/flags(4) + metadata block hdr(4: 0x80 00 00 22) + STREAMINFO(34) */
+    uint8_t dfla_pl[4U + 4U + 34U];
+    memset(dfla_pl, 0, 4);
+    dfla_pl[4] = 0x80; dfla_pl[5] = 0x00; dfla_pl[6] = 0x00; dfla_pl[7] = 0x22;
+    memcpy(dfla_pl + 8, si, sizeof(si));
+    uint8_t dfla_box[8U + sizeof(dfla_pl)];
+    const size_t dfla_n = put_box(dfla_box, "dfLa", dfla_pl, sizeof(dfla_pl));
+
+    /* fLaC AudioSampleEntry: 28 Б + dfLa */
+    uint8_t flac_entry[8U + 28U + sizeof(dfla_box)];
+    memset(flac_entry, 0, sizeof(flac_entry));
+    memcpy(flac_entry + 4, "fLaC", 4);
+    put_be16(flac_entry + 24, 2U);
+    put_be16(flac_entry + 26, 24U);
+    put_be32(flac_entry, (uint32_t)(36U + dfla_n));
+    memcpy(flac_entry + 36, dfla_box, dfla_n);
+    const size_t flac_entry_n = 36U + dfla_n;
+
+    uint8_t stsd_pl[8U + sizeof(flac_entry)];
+    memset(stsd_pl, 0, 8);
+    put_be32(stsd_pl + 4, 1U);
+    memcpy(stsd_pl + 8, flac_entry, flac_entry_n);
+    uint8_t stsd_box[8U + sizeof(stsd_pl)];
+    const size_t stsd_n = put_box(stsd_box, "stsd", stsd_pl, 8U + flac_entry_n);
+
+    uint8_t hdlr_box[64];
+    const size_t hdlr_n = make_hdlr(hdlr_box, "soun");
+    uint8_t stbl_box[128];
+    const size_t stbl_n = put_box(stbl_box, "stbl", stsd_box, stsd_n);
+    uint8_t minf_box[144];
+    const size_t minf_n = put_box(minf_box, "minf", stbl_box, stbl_n);
+    uint8_t mdia_pl[256];
+    memcpy(mdia_pl, hdlr_box, hdlr_n);
+    memcpy(mdia_pl + hdlr_n, minf_box, minf_n);
+    uint8_t mdia_box[272];
+    const size_t mdia_n = put_box(mdia_box, "mdia", mdia_pl, hdlr_n + minf_n);
+    uint8_t trak_box[288];
+    const size_t trak_n = put_box(trak_box, "trak", mdia_box, mdia_n);
+    uint8_t moov_box[304];
+    const size_t moov_n = put_box(moov_box, "moov", trak_box, trak_n);
+
+    memcpy(file + off, moov_box, moov_n);
+    off += moov_n;
+
+    uint8_t raw_frames[64];
+    for (size_t i = 0; i < sizeof(raw_frames); ++i) raw_frames[i] = (uint8_t)(0x50U + i);
+    off += put_box(file + off, "mdat", raw_frames, sizeof(raw_frames));
+
+    omnia_mp4_prog_t *prog = (omnia_mp4_prog_t *)calloc(1U, sizeof(*prog));
+    assert(prog != NULL);
+    omnia_mp4_prog_begin(prog);
+    ring_reset();
+
+    for (size_t pos = 0; pos < off; pos += 11U) {
+        const size_t step = (off - pos < 11U) ? (off - pos) : 11U;
+        assert(omnia_mp4_prog_feed(prog, file + pos, step, ring_write, NULL));
+    }
+
+    assert(omnia_mp4_prog_codec(prog) == OMNIA_HLS_MP4_FLAC);
+    assert(omnia_mp4_prog_has_streaminfo(prog));
+    uint32_t hz = 0U;
+    uint8_t bits = 0U, ch = 0U;
+    assert(omnia_mp4_prog_flac_format(prog, &hz, &bits, &ch));
+    assert(hz == 96000U && bits == 24U && ch == 2U);
+    assert(g_out_len == OMNIA_HLS_FLAC_PREFIX_BYTES + sizeof(raw_frames));
+    assert(memcmp(g_out, "fLaC", 4U) == 0);
+    assert(g_out[7] == 0x22U);
+    assert(memcmp(g_out + 8U, si, 34U) == 0);
+    assert(memcmp(g_out + OMNIA_HLS_FLAC_PREFIX_BYTES, raw_frames, sizeof(raw_frames)) == 0);
+
+    omnia_mp4_prog_reset(prog);
+    free(prog);
+}
+
+/* Фрагментированный прогрессивный .mp4 (ftyp + moov + moof/trun + mdat) и
+ * видео-only .mp4 (unsupported_codec == true). */
+static void test_prog_mp4_fragmented_and_video_only(void)
+{
+    uint8_t init[512];
+    const size_t init_n = make_init(init);
+    uint8_t frag[512];
+    const size_t frag_n = make_media(frag);
+
+    omnia_mp4_prog_t *prog = (omnia_mp4_prog_t *)calloc(1U, sizeof(*prog));
+    assert(prog != NULL);
+    omnia_mp4_prog_begin(prog);
+    ring_reset();
+
+    assert(omnia_mp4_prog_feed(prog, init, init_n, ring_write, NULL));
+    assert(omnia_mp4_prog_codec(prog) == OMNIA_HLS_MP4_AAC);
+    assert(omnia_mp4_prog_feed(prog, frag, frag_n, ring_write, NULL));
+    assert(!omnia_mp4_prog_unsupported(prog));
+    assert(g_out_len == (100U + 7U) + (50U + 7U) + (30U + 7U));
+    expect_adts(0U, 107U);
+    expect_adts(107U, 57U);
+    expect_adts(164U, 37U);
+
+    /* Видео-only MP4 (только hdlr='vide') -> unsupported_codec = true. */
+    uint8_t vfile[256];
+    memset(vfile, 0, sizeof(vfile));
+    uint8_t ftyp_pl[12] = { 'i','s','o','m', 0,0,0,1, 'i','s','o','m' };
+    size_t off = put_box(vfile, "ftyp", ftyp_pl, sizeof(ftyp_pl));
+    uint8_t vhdlr[64];
+    const size_t vhdlr_n = make_hdlr(vhdlr, "vide");
+    uint8_t vmdia[72];
+    const size_t vmdia_n = put_box(vmdia, "mdia", vhdlr, vhdlr_n);
+    uint8_t vtrak[80];
+    const size_t vtrak_n = put_box(vtrak, "trak", vmdia, vmdia_n);
+    uint8_t vmoov[96];
+    const size_t vmoov_n = put_box(vmoov, "moov", vtrak, vtrak_n);
+    memcpy(vfile + off, vmoov, vmoov_n);
+    off += vmoov_n;
+    uint8_t dummy[16] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+    off += put_box(vfile + off, "mdat", dummy, sizeof(dummy));
+
+    omnia_mp4_prog_begin(prog);
+    ring_reset();
+    assert(omnia_mp4_prog_feed(prog, vfile, off, ring_write, NULL));
+    assert(omnia_mp4_prog_unsupported(prog));
+    assert(!omnia_mp4_prog_has_audio(prog));
+    assert(omnia_mp4_prog_codec(prog) == OMNIA_HLS_MP4_NONE);
+
+    omnia_mp4_prog_reset(prog);
+    free(prog);
+}
+
 int main(void)
 {
     test_box_payload_forms();
@@ -814,6 +1148,9 @@ int main(void)
     test_dfla_fullbox_offset();
     test_mpeg_ts_demux();
     test_adts_channel_51();
+    test_prog_m4a_aac_interleaved_and_chunked();
+    test_prog_mp4_flac_streaminfo_and_mdat();
+    test_prog_mp4_fragmented_and_video_only();
     printf("test_hls_seg: OK\n");
     return 0;
 }

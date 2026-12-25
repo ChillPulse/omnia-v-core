@@ -14,6 +14,7 @@
 #include "omnia_wifi.h"
 
 #include "omnia_wifi_merge.h"
+#include "omnia_dlna.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "lwip/opt.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -638,9 +640,13 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             }
         }
         if (g_events) xEventGroupSetBits(g_events, WIFI_CONNECTED_BIT);
+        /* SSDP/DLNA: присоединяем multicast 239.255.255.250 на WIFI_STA_DEF,
+         * выставляем IP_MULTICAST_IF и рассылаем NOTIFY ssdp:alive с новым IP. */
+        omnia_dlna_on_sta_got_ip();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         g_status.sta_connected = 0U;
         g_status.rssi = 0;
+        omnia_dlna_on_sta_lost_ip();
     }
 }
 
@@ -730,14 +736,30 @@ esp_err_t omnia_wifi_start(void)
         if (esp_netif_set_hostname(g_sta_netif, OMNIA_WIFI_MDNS_HOST) != ESP_OK) {
             ESP_LOGW(TAG, "не удалось выставить hostname STA=%s", OMNIA_WIFI_MDNS_HOST);
         }
-        /* Стартовая диагностика lwIP: фактические окно приёма и масштаб. */
-#if defined(CONFIG_LWIP_TCP_RCV_SCALE)
+        /* Стартовая диагностика lwIP: фактические скомпилированные окно приёма
+         * (TCP_WND), масштаб (TCP_RCV_SCALE) и глубина mbox (TCPIP_RECVMBOX_SIZE). */
+        const int tcp_wnd = (int)TCP_WND;
+        const int tcp_mbox = (int)TCPIP_RECVMBOX_SIZE;
+#if defined(LWIP_WND_SCALE) && (LWIP_WND_SCALE != 0) && defined(TCP_RCV_SCALE)
+        const int tcp_scale = (int)TCP_RCV_SCALE;
         ESP_LOGI(TAG, "lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d",
-                 (int)CONFIG_LWIP_TCP_WND_DEFAULT, (int)CONFIG_LWIP_TCP_RCV_SCALE,
-                 (int)CONFIG_LWIP_TCPIP_RECVMBOX_SIZE);
+                 tcp_wnd, tcp_scale, tcp_mbox);
+        if (tcp_wnd < 131072 || tcp_scale <= 0) {
+            ESP_LOGW(TAG, "lwIP: TCP window < 128 KiB или scale=0 — удалите устаревший sdkconfig/sdkconfig.esp32s3_omnia и пересоберите");
+        }
+#elif defined(CONFIG_LWIP_TCP_RCV_SCALE)
+        const int tcp_scale = (int)CONFIG_LWIP_TCP_RCV_SCALE;
+        ESP_LOGI(TAG, "lwIP: tcp rx win %d, rcv scale %d, tcpip mbox %d",
+                 tcp_wnd, tcp_scale, tcp_mbox);
+        if (tcp_wnd < 131072 || tcp_scale <= 0) {
+            ESP_LOGW(TAG, "lwIP: TCP window < 128 KiB или scale=0 — удалите устаревший sdkconfig/sdkconfig.esp32s3_omnia и пересоберите");
+        }
 #else
         ESP_LOGI(TAG, "lwIP: tcp rx win %d, window scale OFF, tcpip mbox %d",
-                 (int)CONFIG_LWIP_TCP_WND_DEFAULT, (int)CONFIG_LWIP_TCPIP_RECVMBOX_SIZE);
+                 tcp_wnd, tcp_mbox);
+        if (tcp_wnd < 131072) {
+            ESP_LOGW(TAG, "lwIP: TCP window < 128 KiB или scale=0 — удалите устаревший sdkconfig/sdkconfig.esp32s3_omnia и пересоберите");
+        }
 #endif
     
         wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -840,6 +862,8 @@ static void ap_hold_cb(TimerHandle_t t)
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "STA работает — точка доступа «%s» выключена", OMNIA_WIFI_AP_SSID);
+        /* AP выключена — перепривязываем SSDP multicast строго к WIFI_STA_DEF. */
+        omnia_dlna_on_sta_got_ip();
     } else {
         /* На некоторых ревизиях IDF AP нельзя погасить без перезапуска STA.
          * Тогда оставляем AP: доступ важнее «чистоты» режима. */

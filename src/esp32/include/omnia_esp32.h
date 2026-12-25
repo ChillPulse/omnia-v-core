@@ -97,6 +97,9 @@ size_t    omnia_audio_pcm_write(const int32_t *interleaved_lr, size_t stereo_fra
 void      omnia_audio_pcm_clear(void);
 /* Flush the PCM ring and atomically enable/disable producer writes for a radio epoch. */
 void      omnia_audio_pcm_stream_reset(bool accept_writes);
+/* Естественный EOF конечного трека: доиграть хвост PCM/I2S без ложного underrun. */
+void      omnia_audio_pcm_mark_eof(void);
+void      omnia_audio_pcm_release_eof_gate(void);
 bool      omnia_audio_pcm_is_buffering(void);
 /* Текущее заполнение PCM-кольца в стерео-кадрах (диагностика buffering-стадий). */
 size_t    omnia_audio_pcm_filled_frames(void);

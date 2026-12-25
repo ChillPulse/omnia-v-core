@@ -89,6 +89,41 @@ bool omnia_dlna_ssdp_header(const char *request, const char *name,
                             char *out, size_t cap);
 bool omnia_dlna_ssdp_st_matches(const char *st, const char *udn_with_prefix);
 
+/* Естественный конец конечного DLNA-трека: запустить следующий (если задан
+ * SetNextAVTransportURI) либо перейти в чистый STOPPED. */
+typedef enum {
+    OMNIA_DLNA_EOF_STOP = 0,
+    OMNIA_DLNA_EOF_PLAY_NEXT = 1,
+} omnia_dlna_eof_action_t;
+
+omnia_dlna_eof_action_t omnia_dlna_on_track_finished(bool has_next_uri);
+
+/* Сохранять ли URL в NVS last_station для автозапуска: никогда не затирать
+ * сохранённую веб-станцию временным/локальным URL DLNA-рендерера. */
+bool omnia_radio_should_save_autostart(bool save_last_requested,
+                                       bool is_dlna_url);
+
+/* Признак естественного EOF конечного HTTP-трека (2xx + чистый FIN + данные). */
+bool omnia_radio_is_natural_http_eof(bool finite_track, int http_status,
+                                      int body_result, bool received_audio);
+
+/* Нужен ли Auto-Heal при завершении HTTP-чтения: для конечного трека или
+ * естественного EOF конечного файла автопереподключение и ошибка запрещены. */
+bool omnia_radio_should_autoheal_on_eof(bool finite_track, bool http_ok,
+                                         int body_result, bool received_audio);
+
+/* Выбор активного сетевого интерфейса для multicast-группы SSDP:
+ * игнорирует DOWN-интерфейсы с кэшированным IP (WIFI_AP_DEF в режиме STA). */
+typedef enum {
+    OMNIA_SSDP_IF_NONE = 0,
+    OMNIA_SSDP_IF_STA  = 1,
+    OMNIA_SSDP_IF_AP   = 2,
+} omnia_dlna_ssdp_if_t;
+
+omnia_dlna_ssdp_if_t omnia_dlna_ssdp_bind_interface(bool sta_has_ip,
+                                                     bool sta_up,
+                                                     bool ap_up);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1179,7 +1179,36 @@ vm.runInContext(`(async () => {
   assert.equal(vm.runInContext('netMode', context), 'radio',
     'server transition back to radio restores radio mode');
   assert.equal($('srcCurrent').textContent, 'NETWORK · Web-радио');
-  console.log('[OK] netMode: soft-switch NETWORK·DLNA по кадру состояния, ручной выбор не откатывается');
+
+  /* Ручной выбор NETWORK·DLNA мягко глушит веб-радио (stop + soft + enter_dlna),
+   * возврат к Web-радио отпускает DLNA (yield_dlna); applyNetMode() запросов не шлёт. */
+  vm.runInContext(`
+    var __netCalls = [];
+    var __origApi = typeof api === "function" ? api : null;
+    var __origRefresh = typeof radioRefresh === "function" ? radioRefresh : null;
+    api = (url, body) => { __netCalls.push({url, body}); return Promise.resolve({ok:true}); };
+    radioRefresh = () => Promise.resolve();
+  `, context);
+  vm.runInContext('applyNetMode("dlna");', context);
+  assert.equal(vm.runInContext('__netCalls.length', context), 0,
+    'applyNetMode stays pure (no network side effects)');
+  vm.runInContext('selectNetMode("dlna");', context);
+  assert.equal(vm.runInContext('netMode', context), 'dlna');
+  assert.equal(vm.runInContext('__netCalls.length', context), 1,
+    'manual selectNetMode("dlna") sends one /api/radio request');
+  assert.equal(vm.runInContext('__netCalls[0].url', context), '/api/radio');
+  const body0 = vm.runInContext('__netCalls[0].body', context);
+  assert.equal(body0.action, 'stop');
+  assert.equal(body0.soft, true);
+  assert.equal(body0.enter_dlna, true);
+  vm.runInContext('selectNetMode("radio");', context);
+  assert.equal(vm.runInContext('netMode', context), 'radio');
+  assert.equal(vm.runInContext('__netCalls.length', context), 2,
+    'manual selectNetMode("radio") sends yield_dlna');
+  const body1 = vm.runInContext('__netCalls[1].body', context);
+  assert.equal(body1.action, 'yield_dlna');
+  vm.runInContext('api = __origApi; radioRefresh = __origRefresh;', context);
+  console.log('[OK] netMode: soft-switch NETWORK·DLNA по кадру состояния, ручной выбор с soft-stop и yield_dlna');
 
   /* --- Fastscroll: wrap, геометрия бегунка, drag, smooth-toggle --- */
   const origAdd = Element.prototype.addEventListener;

@@ -355,3 +355,40 @@ bool omnia_dlna_ssdp_st_matches(const char *st, const char *udn_with_prefix)
     }
     return udn_with_prefix && strcmp(st, udn_with_prefix) == 0;
 }
+
+/* --- Чистые политики EOF / автозапуска / SSDP-интерфейса -------------------- */
+
+omnia_dlna_eof_action_t omnia_dlna_on_track_finished(bool has_next_uri)
+{
+    return has_next_uri ? OMNIA_DLNA_EOF_PLAY_NEXT : OMNIA_DLNA_EOF_STOP;
+}
+
+bool omnia_radio_should_save_autostart(bool save_last_requested,
+                                       bool is_dlna_url)
+{
+    return save_last_requested && !is_dlna_url;
+}
+
+bool omnia_radio_is_natural_http_eof(bool finite_track, int http_status,
+                                      int body_result, bool received_audio)
+{
+    return finite_track && http_status >= 200 && http_status < 300 &&
+           body_result == 0 && received_audio;
+}
+
+bool omnia_radio_should_autoheal_on_eof(bool finite_track, bool http_ok,
+                                         int body_result, bool received_audio)
+{
+    if (finite_track) return false;
+    if (http_ok && body_result == 0 && received_audio) return true;
+    return true;
+}
+
+omnia_dlna_ssdp_if_t omnia_dlna_ssdp_bind_interface(bool sta_has_ip,
+                                                     bool sta_up,
+                                                     bool ap_up)
+{
+    if (sta_has_ip && sta_up) return OMNIA_SSDP_IF_STA;
+    if (ap_up) return OMNIA_SSDP_IF_AP;
+    return OMNIA_SSDP_IF_NONE;
+}
