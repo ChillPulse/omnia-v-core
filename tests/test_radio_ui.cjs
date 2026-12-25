@@ -1174,6 +1174,77 @@ vm.runInContext(`(async () => {
   assert.ok(toasts.some(t => t.msg.includes('Не откалибровалась')),
     'real timeout after measurement still reports the skip');
 
+  /* DLNA/Web-radio separation: additions are restricted, removals are not. */
+  const dlnaUrl = 'http://192.168.1.50:8080/track.mp3';
+  const activeDlnaUrl = 'https://dlna.example/current-track';
+  netMode = 'dlna';
+  radioData = {state:'playing', station:'DLNA', url:dlnaUrl, requested_url:dlnaUrl};
+  radioFavorites = [];
+  radioUpdateSelection();
+  assert.equal($('radioNowAdd').disabled, true, 'DLNA now-playing cannot be added');
+  assert.equal($('radioNowAdd').title,
+    'Локальный трек DLNA нельзя сохранить как радиостанцию');
+
+  netMode = 'radio';
+  radioData = {state:'playing', station:'DLNA', source:'dlna',
+    url:activeDlnaUrl, requested_url:activeDlnaUrl};
+  radioUpdateSelection();
+  assert.equal($('radioNowAdd').disabled, true,
+    'active DLNA source/URI disables saving without relying on netMode');
+  netMode = 'dlna'; // стальной режим не должен помечать другую веб-станцию
+  assert.equal(radioSourceForUrl('https://web.example/new'), 'radio');
+  assert.equal(radioSourceForUrl(activeDlnaUrl), 'dlna');
+
+  radioData = {state:'playing', station:'Web', source:'radio',
+    url:'https://web.example/live', requested_url:'https://web.example/live'};
+  radioFavorites = [{name:'Web', url:'https://web.example/live', lufs:127}];
+  radioUpdateSelection();
+  assert.equal($('radioNowAdd').disabled, false, 'ordinary Web radio stays removable');
+
+  /* An already-saved local DLNA entry remains removable through the same button. */
+  netMode = 'dlna';
+  radioData = {state:'playing', station:'DLNA', source:'dlna',
+    url:dlnaUrl, requested_url:dlnaUrl};
+  radioFavorites = [{name:'Local DLNA', url:dlnaUrl, lufs:127}];
+  radioUpdateSelection();
+  assert.equal($('radioNowAdd').disabled, false, 'existing DLNA entry can be removed');
+  assert.equal($('radioNowAdd').title, 'Убрать из плейлиста');
+  const originalFavoriteRemove = radioFavoriteRemove;
+  let removedUrl = '';
+  radioFavoriteRemove = async url => { removedUrl = url; return true; };
+  await $('radioNowAdd').onclick();
+  assert.equal(removedUrl, dlnaUrl, 'DLNA restriction does not block remove');
+  radioFavoriteRemove = originalFavoriteRemove;
+
+  /* The availability + LUFS scanner skips both local and active DLNA entries,
+   * including entries that were saved before this restriction was introduced. */
+  netMode = 'radio';
+  radioData = {state:'playing', station:'DLNA', source:'dlna',
+    url:activeDlnaUrl, requested_url:activeDlnaUrl};
+  radioFavorites = [
+    {name:'Web', url:'https://web.example/live', lufs:127},
+    {name:'Local DLNA', url:dlnaUrl, lufs:127},
+    {name:'Active DLNA', url:activeDlnaUrl, lufs:127}
+  ];
+  radioDeadUrls.clear();
+  $('radioLufsSw').checked = true;
+  $('radioScanScope').value = 'all';
+  if (radioLufsScanState && typeof clearInterval === 'function')
+    clearInterval(radioLufsScanState.timer);
+  radioLufsScanState = null;
+  const originalRadioPlay = radioPlay;
+  radioPlay = async () => {};
+  await radioLufsScanStart();
+  assert.equal(radioLufsScanState.list.length, 1,
+    'scanner excludes temporary and active DLNA entries');
+  assert.equal(radioLufsScanState.list[0].url, 'https://web.example/live');
+  assert.equal(radioDeadUrls.has(dlnaUrl), false,
+    'skipped DLNA entry is never marked as a dead Web station');
+  if (typeof clearInterval === 'function') clearInterval(radioLufsScanState.timer);
+  radioLufsScanState = null;
+  radioPlay = originalRadioPlay;
+  console.log('[OK] DLNA save restriction, deletion exception and scanner exclusions');
+
   console.log('[OK] Radio UI: tabs, +/✓, ★ filter, edit/remove propagation, play/pause/stop preservation, station_id redirect highlight, human names без UUID в «Сейчас играет», FLAC-фильтр по тегам, CSV-кнопка, Hi-End бейдж, нумерация/ drag-and-drop / LUFS-бейдж / единый сканер «Доступность + LUFS» (охват, правило завершения, мгновенный trim), логотип станции в квадрате обложки + кэш favicon + поиск byurl/byname, живой суффикс статуса по кадрам WebSocket, финальный UX: 5 кнопок (4 транспорта + ✓/+), двухколоночная карточка >480px, бесконечный поиск, marquee, таймер сна');
 })()`, context).catch(error => { console.error(error); process.exitCode = 1; });
 

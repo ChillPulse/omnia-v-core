@@ -721,6 +721,115 @@ bool omnia_radio_favorites_parse_request(const char *body, size_t len,
  * Переполнение out (нет завершающего NUL) -> пустой ключ, -1 (caller
  * отвечает отказом). Методы локации/звёздочек НЕ нормализуют «https» из
  * исторических плейлистов — им нужен ровно тот URL, что в файле. */
+static char favorites_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool favorites_ascii_equal_ci(const char *text, const char *word,
+                                     size_t len)
+{
+    for (size_t i = 0U; i < len; ++i) {
+        if (favorites_ascii_lower(text[i]) != favorites_ascii_lower(word[i]))
+            return false;
+    }
+    return true;
+}
+
+/* DLNA-маркер — отдельный токен в URL (/dlna/..., ?source=dlna и т.п.),
+ * а не просто подстрока в имени обычной радиостанции. */
+static bool favorites_url_has_dlna_marker(const char *url, size_t len)
+{
+    for (size_t i = 0U; i + 4U <= len; ++i) {
+        if (!favorites_ascii_equal_ci(url + i, "dlna", 4U)) continue;
+        const bool left_ok = (i == 0U) || url[i - 1U] == '/' ||
+            url[i - 1U] == '?' || url[i - 1U] == '&' ||
+            url[i - 1U] == '#' || url[i - 1U] == '=';
+        const size_t after = i + 4U;
+        const bool right_ok = (after == len) || url[after] == '/' ||
+            url[after] == '?' || url[after] == '&' || url[after] == '#' ||
+            url[after] == '=';
+        if (left_ok && right_ok) return true;
+    }
+    return false;
+}
+
+bool omnia_radio_favorites_url_is_temporary_dlna(const char *url)
+{
+    if (!url || !url[0]) return false;
+    const size_t len = strlen(url);
+    size_t scheme_len = 0U;
+    if (len >= 7U && favorites_ascii_equal_ci(url, "http://", 7U)) {
+        scheme_len = 7U;
+    } else if (len >= 8U && favorites_ascii_equal_ci(url, "https://", 8U)) {
+        scheme_len = 8U;
+    } else {
+        return false;
+    }
+    if (favorites_url_has_dlna_marker(url, len)) return true;
+
+    const char *authority = url + scheme_len;
+    const char *authority_end = authority;
+    while (*authority_end && *authority_end != '/' && *authority_end != '?' &&
+           *authority_end != '#') {
+        ++authority_end;
+    }
+    if (authority_end == authority) return false;
+
+    /* Userinfo не является хостом: берём часть после последнего '@'. */
+    const char *host = authority;
+    for (const char *p = authority; p < authority_end; ++p) {
+        if (*p == '@') host = p + 1;
+    }
+    if (host >= authority_end || *host == '[') return false; /* только IPv4 */
+
+    const char *host_end = host;
+    while (host_end < authority_end && *host_end != ':') ++host_end;
+    if (host_end == host) return false;
+
+    unsigned octets[4] = {0U, 0U, 0U, 0U};
+    size_t octet_count = 0U;
+    unsigned value = 0U;
+    bool have_digit = false;
+    for (const char *p = host; p <= host_end; ++p) {
+        const char c = (p < host_end) ? *p : '.';
+        if (c == '.') {
+            if (!have_digit || octet_count >= 4U || value > 255U) return false;
+            octets[octet_count++] = value;
+            value = 0U;
+            have_digit = false;
+        } else if (c >= '0' && c <= '9') {
+            value = value * 10U + (unsigned)(c - '0');
+            if (value > 255U) return false;
+            have_digit = true;
+        } else {
+            return false;
+        }
+    }
+    if (octet_count != 4U) return false;
+
+    /* Без явного порта это обычный HTTP(S)-адрес, не эфемерный DLNA-поток. */
+    if (host_end >= authority_end || host_end + 1 >= authority_end) return false;
+    const char *port = host_end + 1;
+    unsigned port_value = 0U;
+    for (const char *p = port; p < authority_end; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        const unsigned digit = (unsigned)(*p - '0');
+        if (port_value > 6553U || (port_value == 6553U && digit > 5U))
+            return false;
+        port_value = port_value * 10U + digit;
+    }
+    if (port_value < 1024U) return false;
+
+    const unsigned a = octets[0];
+    const unsigned b = octets[1];
+    const bool local_ipv4 = (a == 0U) || (a == 10U) || (a == 127U) ||
+        (a == 169U && b == 254U) ||
+        (a == 172U && b >= 16U && b <= 31U) ||
+        (a == 192U && b == 168U);
+    return local_ipv4;
+}
+
 int omnia_radio_favorites_url_key(const char *url, char *out, size_t cap)
 {
     if (!url || !out || cap < 4U) return -1;

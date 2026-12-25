@@ -776,6 +776,23 @@ int main(void)
     (void)remove(RADIO_ORDER_SLOT0); (void)remove(RADIO_ORDER_SLOT1);
     reboot();
     bool dup = true;
+    bool dlna_dup = true;
+    assert(omnia_radio_favorites_store_add(
+               "Temporary DLNA", "http://192.168.1.50:8080/track.mp3",
+               &dlna_dup) == ESP_ERR_INVALID_ARG);
+    assert(!dlna_dup && s_favorites.count == 0U);
+
+    /* Legacy entries are still removable, and a duplicate is not a new add. */
+    const char *legacy_dlna = "http://192.168.1.50:8080/legacy.mp3";
+    omnia_radio_favorites_store_lock();
+    assert(omnia_radio_favorites_upsert(&s_favorites, "Legacy DLNA", legacy_dlna));
+    omnia_radio_favorites_store_unlock();
+    dup = false;
+    assert(omnia_radio_favorites_store_add("Legacy DLNA", legacy_dlna, &dup) == ESP_OK);
+    assert(dup && s_favorites.count == 1U);
+    assert(omnia_radio_favorites_store_remove(legacy_dlna) == ESP_OK);
+    assert(s_favorites.count == 0U);
+
     assert(omnia_radio_favorites_store_add("Soma FM Groove Salad",
             "https://SomaFM.com/groovesalad.mp3/", &dup) == ESP_OK);
     assert(!dup && s_favorites.count == 1U);

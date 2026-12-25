@@ -31,12 +31,16 @@ extern "C" {
 #define OMNIA_RADIO_PACE_MIN_BYTES        1024U
 #define OMNIA_RADIO_PACE_DELAY_MS         1U
 
-/* Целевое заполнение сжатого кольца зависит от формата: MP3/AAC держим на
- * ~320 КиБ (внутри диапазона 256-384 КиБ), чтобы сокет вычитывался
- * регулярно каждые ~50-150 мс и не копил десятки секунд молчания с
- * последующим TCP ZeroWindow и обрывом Icecast. 0 — без лимита (FLAC и
- * Ogg-кодеки: полное кольцо 1.5 МиБ, как и раньше). */
-#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (320U * 1024U)
+/* Целевое заполнение сжатого кольца зависит от формата: MP3/AAC накапливаем
+ * до 1 МиБ, но чтение сокета приостанавливаем на этом потолке. Гистерезис
+ * 992 КиБ не даёт циклу read/ожидание дёргаться на границе: после паузы
+ * декодер должен освободить 32 КиБ, и только тогда сокет снова читает
+ * обычными пачками по 16 КиБ. 0 — без лимита (FLAC/Opus/Vorbis: полное
+ * кольцо 1.5 МиБ, как и раньше). */
+#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (1024U * 1024U)
+#define OMNIA_RADIO_PACE_MP3_REFILL_HYSTERESIS_BYTES (32U * 1024U)
+#define OMNIA_RADIO_PACE_MP3_RESUME_BYTES \
+    (OMNIA_RADIO_PACE_MP3_TARGET_BYTES - OMNIA_RADIO_PACE_MP3_REFILL_HYSTERESIS_BYTES)
 
 /* Ограничивает свободное место кольца целевым заполнением: пока занято
  * меньше target_fill — отдаём min(ring_free, остаток до цели); при
@@ -63,6 +67,41 @@ static inline size_t omnia_radio_pace_read_len(size_t ring_free,
         return 0U;
     }
     return (ring_free >= max_read_bytes) ? max_read_bytes : ring_free;
+}
+
+/* Состояние гейта принадлежит одной radio-сессии (run_station), а не этому
+ * header-файлу. target_fill == 0 отключает pacing для FLAC/Opus/Vorbis. */
+typedef struct {
+    bool paused;
+} omnia_radio_pace_gate_t;
+
+static inline void omnia_radio_pace_gate_init(omnia_radio_pace_gate_t *gate)
+{
+    if (gate) gate->paused = false;
+}
+
+/* true — можно читать сокет; false — пауза до освобождения кольца декодером.
+ * Пауза включается при occupancy >= 1024 KiB и снимается только при
+ * occupancy <= 992 KiB. Состояние переживает reconnect внутри сессии: сброс
+ * на новом сокете не должен обходить нижний порог гистерезиса. */
+static inline bool omnia_radio_pace_gate_step(omnia_radio_pace_gate_t *gate,
+                                               size_t ring_used,
+                                               size_t target_fill)
+{
+    if (!gate) return true;
+    if (target_fill == 0U) {
+        gate->paused = false;
+        return true;
+    }
+    if (gate->paused) {
+        if (ring_used > OMNIA_RADIO_PACE_MP3_RESUME_BYTES) return false;
+        gate->paused = false;
+    }
+    if (ring_used >= target_fill) {
+        gate->paused = true;
+        return false;
+    }
+    return true;
 }
 
 /* Возвращает true, если переход current_url -> next_url образует 1-шаговый

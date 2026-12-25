@@ -1086,6 +1086,12 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_audio_pcm_filled_frames', decoder)
         self.assertIn('compressed_ring_used', decoder)
         self.assertIn('fail_stream(generation, "Буферизация зависла', decoder)
+        # One warning/diagnostic episode while the network task owns reconnect.
+        warning_at = decoder.index('ESP_LOGW(TAG, "BUFFERING watchdog (6 с)')
+        guard_at = decoder.rindex('if (!s_watchdog_reconnect)', 0, warning_at)
+        self.assertGreater(guard_at, decoder.rindex('} else if (now >= buffer_fill_deadline_us)', 0, warning_at))
+        reconnect_at = decoder.index('s_watchdog_reconnect = true', warning_at)
+        self.assertGreater(reconnect_at, guard_at)
         # После успешного старта (mp3_frame=1) watchdog ведёт в Auto-Heal
         # (переподключение), ERROR — только если старт невозможен.
         self.assertIn('s_watchdog_reconnect = true', decoder)
@@ -2504,9 +2510,9 @@ class ProjectContract(unittest.TestCase):
         1) FLAC: ровно один кадр за decode_chunk (пакетный декод до 4 кадров
            из PR #53 убран — burst ~200 КБ по шине PSRAM глушить I2S feeder),
            окно пика 16 КиБ -> 64 КиБ только по возврату NEED_INPUT;
-        2) целевое заполнение сжатого кольца MP3/AAC 320 КиБ (сокет
-           вычитывается каждые 50-150 мс, без TCP ZeroWindow и обрыва
-           Icecast); FLAC/Opus/Vorbis — полные 1.5 МиБ;
+        2) накопление сжатого кольца MP3/AAC до 1024 КиБ с возобновлением
+           чтения только при занятости <= 992 КиБ (гистерезис 32 КиБ);
+           FLAC/Opus/Vorbis — полные 1.5 МиБ;
         3) микро-фейд 45 мс S-кривой (fade-in при открытии гейта, fade-out перед
            закрытием/стопом/сменой станции) — без поп-щелчков на УНЧ
            без линии MUTE;
@@ -2526,8 +2532,12 @@ class ProjectContract(unittest.TestCase):
 
         # --- 2) Целевое заполнение кольца зависит от формата.
         pacing = (ROOT / 'src/esp32/web/omnia_radio_pacing.h').read_text()
-        self.assertIn('#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (320U * 1024U)',
+        self.assertIn('#define OMNIA_RADIO_PACE_MP3_TARGET_BYTES (1024U * 1024U)',
                       pacing)
+        self.assertIn('#define OMNIA_RADIO_PACE_MP3_REFILL_HYSTERESIS_BYTES (32U * 1024U)',
+                      pacing)
+        self.assertIn('OMNIA_RADIO_PACE_MP3_RESUME_BYTES', pacing)
+        self.assertIn('omnia_radio_pace_gate_step', pacing)
         self.assertIn('omnia_radio_pace_ring_free', pacing)
         self.assertIn('omnia_radio_pace_ring_free(', radio)
         self.assertIn('compressed_ring_target_bytes', radio)
@@ -3671,6 +3681,33 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_hls_mp4_parse_init(', radio)
         self.assertIn('omnia_mp4_prog_aac_params(', hls_c)
         self.assertIn('omnia_mp4_prog_flac_format(&s_mp4_prog', radio)
+
+    def test_radio_dlna_save_separation_contract(self):
+        """DLNA additions are rejected without restricting legacy removal."""
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
+        ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text(encoding='utf-8')
+        store = (ROOT / 'src/esp32/web/omnia_radio_favorites_store.c').read_text()
+
+        self.assertIn('Локальный трек DLNA нельзя сохранить как радиостанцию', ui)
+        self.assertIn('Локальный трек DLNA нельзя сохранить в плейлист радио', web)
+        self.assertIn('send_dlna_save_error', web)
+        self.assertIn('radio_save_blocked_as_dlna(url, source)', web)
+        self.assertIn('if (save && radio_save_blocked_as_dlna(url, source))', web)
+        self.assertIn('omnia_dlna_is_current(url)', web)
+        self.assertIn('radio_source_is_dlna(source)', web)
+        self.assertIn('omnia_radio_favorites_url_is_temporary_dlna(url)', web)
+        self.assertIn('dlna_now ? "dlna" : "radio"', web)
+
+        now_add = ui[ui.index('$("radioNowAdd").onclick'):ui.index('$("radioSearchBtn").onclick')]
+        self.assertLess(now_add.index('if (saved)'), now_add.index('radioDlnaSaveBlocked'))
+        self.assertIn('await radioFavoriteRemove(saved.url)', now_add)
+        self.assertIn('!saved && radioDlnaSaveBlocked(url, data)', ui)
+        self.assertIn('radioFavorites.filter(s => !radioIsDlnaPlaylistEntry(s))', ui)
+
+        add = store[store.index('esp_err_t omnia_radio_favorites_store_add('):]
+        self.assertLess(add.index('omnia_radio_favorites_find_url'),
+                        add.index('omnia_radio_favorites_url_is_temporary_dlna'))
+        self.assertIn('ESP_ERR_INVALID_ARG', add)
 
     def test_dlna_natural_eof_next_uri_nvs_guard_and_ui_soft_stop(self):
         """DLNA: естественный EOF без Auto-Heal, промоушен SetNextAVTransportURI,
