@@ -1879,9 +1879,10 @@ esp_err_t omnia_web_start(void)
     config.global_user_ctx  = NULL;   /* handlers use no process-wide heap/static context */
     /* Browser tab + phone + keep-alive/scan requests must not evict one another. */
     /* ESP-IDF HTTPD needs max_open_sockets + 3 lwIP sockets internally.
-     * sdkconfig.defaults raises LWIP_MAX_SOCKETS to 16; leave socket headroom
-     * for radio streaming and other network clients. */
-    config.max_open_sockets  = 10;
+     * sdkconfig.defaults keeps LWIP_MAX_SOCKETS = 16. Бюджет: 3 (httpd) + 8 (клиенты)
+     * + 1 (радио/NAS) + 1 (mDNS, на время ответа) + 1 (будущий SSDP) = 14, оставляя
+     * 2 сокета запаса на TLS-редиректы и ответы mDNS. */
+    config.max_open_sockets  = 8;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
     config.uri_match_fn     = httpd_uri_match_wildcard;

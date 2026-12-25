@@ -1061,9 +1061,14 @@ static esp_err_t queue_command_ex(radio_cmd_kind_t kind,
                                   const char *url, const char *station,
                                   bool finite_track)
 {
-    if (!s_queue || !s_submit_lock || !s_compressed_lock ||
-        !s_decoder_task || xSemaphoreTake(s_submit_lock, portMAX_DELAY) != pdTRUE) {
+    if (!s_queue || !s_submit_lock || !s_compressed_lock || !s_decoder_task) {
         return ESP_ERR_INVALID_STATE;
+    }
+    /* Ограниченное ожидание вместо бесконечного: HTTP-задача (httpd) не может
+     * зависнуть на мьютексе воркера. Занято дольше 50 мс — ESP_ERR_TIMEOUT,
+     * команда не ставится, вызывающий решает (повторить или ответить 503). */
+    if (xSemaphoreTake(s_submit_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
 
     ++s_submit_generation;
@@ -4405,7 +4410,11 @@ esp_err_t omnia_radio_set_paused(bool paused)
 
 void omnia_radio_stop(void)
 {
-    (void)queue_command(RADIO_CMD_STOP, NULL, NULL);
+    const esp_err_t err = queue_command(RADIO_CMD_STOP, NULL, NULL);
+    if (err != ESP_OK) {
+        /* Очередь занята: STOP не поставлен, эфир продолжается — повторите команду. */
+        ESP_LOGW(TAG, "STOP не поставлен: %s", esp_err_to_name(err));
+    }
 }
 
 void omnia_radio_soft_stop(uint32_t fade_ms)
@@ -4435,7 +4444,10 @@ void omnia_radio_soft_stop(uint32_t fade_ms)
         }
     }
     omnia_audio_pcm_clear();
-    (void)queue_command(RADIO_CMD_STOP, NULL, NULL);
+    const esp_err_t err = queue_command(RADIO_CMD_STOP, NULL, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "soft STOP не поставлен: %s", esp_err_to_name(err));
+    }
 }
 
 bool omnia_radio_is_active(void)
