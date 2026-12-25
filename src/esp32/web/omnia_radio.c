@@ -55,7 +55,6 @@ _Static_assert((TCP_WND) == 32768,
                "lwIP TCP_WND is pinned to 32768; run scripts/sync_esp32_sdkconfig.py");
 #endif
 #endif
-#endif
 _Static_assert(CONFIG_FREERTOS_HZ == 1000,
                "CONFIG_FREERTOS_HZ must be 1000 (delete stale sdkconfig/sdkconfig.esp32s3_omnia and rebuild from sdkconfig.defaults)");
 #endif

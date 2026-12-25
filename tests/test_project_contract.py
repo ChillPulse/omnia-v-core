@@ -3569,6 +3569,37 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('omnia_radio_favorites_store_set_star(', web)
         self.assertIn('omnia_radio_favorites_store_remove(', web)
 
+    def test_esp32_preprocessor_conditionals_balanced(self):
+        """Регрессия CI: непарный #endif в omnia_radio.c ломал обе ESP-IDF сборки.
+        Проверяем баланс #if/#endif в изменённых ESP32-исходниках без IDF."""
+        import re
+        files = ['src/esp32/web/omnia_radio.c', 'src/esp32/web/omnia_web.c',
+                 'src/esp32/web/omnia_wifi.c', 'src/esp32/web/omnia_radio.h',
+                 'src/esp32/web/omnia_radio_favorites.c', 'src/esp32/web/omnia_radio_parser.c',
+                 'src/esp32/web/omnia_radio_pacing.h', 'src/esp32/include/omnia_pcm_prebuffer.h']
+        for rel in files:
+            depth = []
+            in_comment = False
+            for lineno, line in enumerate((ROOT / rel).read_text(encoding='utf-8').splitlines(), 1):
+                s_line = line.strip()
+                if in_comment:
+                    if '*/' in s_line:
+                        in_comment = False
+                    continue
+                if s_line.startswith('/*') and '*/' not in s_line:
+                    in_comment = True
+                    continue
+                m = re.match(r'#\s*(if|ifdef|ifndef|elif|else|endif)\b', s_line)
+                if not m:
+                    continue
+                kw = m.group(1)
+                if kw in ('if', 'ifdef', 'ifndef'):
+                    depth.append(lineno)
+                elif kw == 'endif':
+                    self.assertTrue(depth, f'{rel}:{lineno}: #endif без #if')
+                    depth.pop()
+            self.assertEqual(depth, [], f'{rel}: незакрытые #if на строках {depth}')
+
     def test_dlna_removed_and_mdns_service_name(self):
         """Сброс DLNA: модуль, SSDP и маршруты /dlna/* удалены до отдельного PR;
         кнопка DLNA в UI — заглушка (disabled, как в 5933d82). Остаются: видимое
