@@ -226,6 +226,42 @@ class ProjectContract(unittest.TestCase):
         # Ошибка регистрации не должна молча проглатываться
         self.assertIn('registered != route_count', web)
 
+    def test_radio_command_queue_bounded_wait_and_socket_reserve(self):
+        """Подготовка к DLNA: постановка команд радио не ждёт мьютекс вечно,
+        httpd оставляет 2 сокета запаса под будущий SSDP/mDNS/TLS-редиректы."""
+        radio = (ROOT / 'src/esp32/web/omnia_radio.c').read_text(encoding='utf-8')
+        web = (ROOT / 'src/esp32/web/omnia_web.c').read_text(encoding='utf-8')
+        spec = (ROOT / 'docs/OMNIA_MASTER_SPEC_v2.0.md').read_text(encoding='utf-8')
+
+        start = radio.index('static esp_err_t queue_command_ex(')
+        body = radio[start:radio.index('\n}\n', start)]
+        self.assertIn('xSemaphoreTake(s_submit_lock, pdMS_TO_TICKS(50)) != pdTRUE', body)
+        self.assertIn('return ESP_ERR_TIMEOUT;', body)
+        self.assertNotIn('portMAX_DELAY', body, 'queue_command_ex must not wait forever')
+        # Занятость проверяется до изменения состояния: иначе часть полей окажется без команды.
+        self.assertLess(body.index('ESP_ERR_TIMEOUT'), body.index('++s_submit_generation'))
+        # Перезапись слота и генерация сохранены (поведение не меняется).
+        self.assertIn('xQueueOverwrite(s_queue, &s_submit_command)', body)
+
+        # STOP при занятости не теряется молча.
+        self.assertIn('ESP_LOGW(TAG, "STOP не поставлен: %s"', radio)
+        self.assertIn('ESP_LOGW(TAG, "soft STOP не поставлен: %s"', radio)
+
+        # Бюджет сокетов: httpd(3) + клиенты + радио(1) + mDNS(1) + SSDP(1) и запас 2.
+        open_sockets = int(re.search(r'config\.max_open_sockets\s*=\s*(\d+)', web).group(1))
+        lwip = int(re.search(r'^CONFIG_LWIP_MAX_SOCKETS=(\d+)$',
+                             (ROOT / 'sdkconfig.defaults').read_text(), re.MULTILINE).group(1))
+        self.assertEqual(open_sockets, 8)
+        self.assertEqual(lwip, 16, 'LWIP_MAX_SOCKETS не меняется этим PR')
+        self.assertLessEqual(open_sockets + 3 + 1 + 1 + 1, lwip - 2,
+                             'бюджет сокетов должен оставлять 2 сокета запаса')
+
+        # Спецификация фиксирует принятые решения и новое имя ключа.
+        self.assertIn('`dlna_en`', spec)
+        self.assertNotIn('`dmr_en`', spec)
+        self.assertIn('3 + 8 + 1 + 1 + 1 = 14', spec)
+        self.assertIn('#### 5.4a.9.', spec)
+
     def test_every_fetch_path_has_a_route(self):
         """Каждый путь из fetch() в UI имеет зарегистрированный маршрут.
 
@@ -873,7 +909,7 @@ class ProjectContract(unittest.TestCase):
         web = (ROOT / 'src/esp32/web/omnia_web.c').read_text()
         wifi = (ROOT / 'src/esp32/web/omnia_wifi.c').read_text()
         ui = (ROOT / 'src/esp32/web/omnia_ui.html').read_text()
-        self.assertIn('config.max_open_sockets  = 10;', web)
+        self.assertIn('config.max_open_sockets  = 8;', web)
         self.assertIn('config.recv_wait_timeout = 5;', web)
         self.assertIn('config.send_wait_timeout = 5;', web)
         self.assertIn('config.lru_purge_enable = true;', web)
