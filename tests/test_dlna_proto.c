@@ -310,11 +310,116 @@ static void test_json_bodies(void)
     CHECK(!omnia_dlna_parse_on("{}", &on));
 }
 
+/* Числовые XML-сущности (контроллеры кодируют кириллицу и & так): &#NNN; и &#xHHH;. */
+static void test_numeric_entities(void)
+{
+    omnia_dlna_soap_req_t r;
+    const char numeric[] =
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID>"
+        "<CurrentURI>http://nas/a.flac?x=1&#x26;y=2&#38;z=3</CurrentURI>"
+        "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;"
+        "&#1047;&#x434;&#x0410;&#1077;&#x26;</dc:title&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        "</CurrentURIMetaData></u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(numeric, &r));
+    CHECK(strcmp(r.uri, "http://nas/a.flac?x=1&y=2&z=3") == 0);
+    CHECK(r.has_meta);
+    /* З (U+0417) = D0 97, д (U+0434) = D0 B4, А (U+0410) = D0 90, е (U+0435) = D0 B5 */
+    CHECK(strstr(r.meta, "\xD0\x97\xD0\xB4\xD0\x90\xD0\xB5&") != NULL);
+
+    /* Четырёхбайтная точка U+1F3B5 (♫) → F0 9F8EB5 в UTF-8. */
+    const char emoji[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>a</CurrentURI>"
+        "<CurrentURIMetaData>&#x1F3B5;</CurrentURIMetaData>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(emoji, &r));
+    CHECK(r.has_meta);
+    CHECK(strcmp(r.meta, "\xF0\x9F\x8E\xB5") == 0);
+
+    /* Невалидная числовая сущность в URI — ошибка (URI строгий). */
+    const char zero[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>a&#0;b</CurrentURI>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(!omnia_dlna_soap_parse(zero, &r));
+    const char surrogate[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>a&#xD800;b</CurrentURI>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(!omnia_dlna_soap_parse(surrogate, &r));
+    const char overflow[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>a&#x110000;b</CurrentURI>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(!omnia_dlna_soap_parse(overflow, &r));
+}
+
+/* Метаданные не срывают SetAVTransportURI: гигантские, с плохой сущностью, с голым &. */
+static void test_meta_best_effort(void)
+{
+    static char body[OMNIA_DLNA_SOAP_BODY_CAP];
+    static char filler[3500];
+    memset(filler, 'x', sizeof(filler) - 1U);
+    filler[sizeof(filler) - 1U] = '\0';
+
+    /* 1. Метаданные 3500 Б (больше meta-буфера 1024) — URI разобран, meta отброшена. */
+    snprintf(body, sizeof(body),
+             "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID>"
+             "<CurrentURI>http://nas/big.flac</CurrentURI>"
+             "<CurrentURIMetaData>%s</CurrentURIMetaData>"
+             "</u:SetAVTransportURI></s:Body>", filler);
+    omnia_dlna_soap_req_t r;
+    CHECK(omnia_dlna_soap_parse(body, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_AV_URI);
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/big.flac") == 0);
+    CHECK(!r.has_meta);
+    CHECK(r.meta[0] == '\0');
+
+    /* 2. Метаданные с нестандартной сущностью — тоже best-effort, URI на месте. */
+    const char bad_meta[] =
+        "<s:Body><u:SetNextAVTransportURI><NextURI>http://nas/next.mp3</NextURI>"
+        "<NextURIMetaData>&lt;item&gt;&nbsp;&lt;/item&gt;</NextURIMetaData>"
+        "</u:SetNextAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(bad_meta, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_NEXT_AV_URI);
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/next.mp3") == 0);
+    /* Нестандартная сущность в meta остаётся литералом (не ломает URI). */
+    CHECK(r.has_meta && strstr(r.meta, "&nbsp;") != NULL);
+
+    /* 3. Голый & в метаданных остаётся литералом (как в DIDL-Lite контроллеров). */
+    const char bare_amp[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>http://nas/a.mp3</CurrentURI>"
+        "<CurrentURIMetaData>&lt;dc:title&gt;A & B&lt;/dc:title&gt;</CurrentURIMetaData>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(bare_amp, &r));
+    CHECK(r.has_meta);
+    CHECK(strstr(r.meta, "A & B") != NULL);
+
+    /* 4. Метаданные с числовой сущностью вне допустимых — best-effort, URI цел. */
+    const char bad_num[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>http://nas/b.mp3</CurrentURI>"
+        "<CurrentURIMetaData>&#xFFFFFFFF;</CurrentURIMetaData>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(bad_num, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/b.mp3") == 0);
+    CHECK(r.has_meta && strstr(r.meta, "&#xFFFFFFFF;") != NULL);
+
+    /* 5. Тело, обрезанное посреди метаданных (после сброса хвоста в HTTP-слое):
+     *    URI уже в буфере — разбирается; обрезанный URI без '<' — ошибка. */
+    const char cut_meta[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>http://nas/c.mp3</CurrentURI>"
+        "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item";
+    CHECK(omnia_dlna_soap_parse(cut_meta, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/c.mp3") == 0);
+    CHECK(!r.has_meta);
+    const char cut_uri[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>http://nas/d.mp3";
+    CHECK(!omnia_dlna_soap_parse(cut_uri, &r));
+}
+
 int main(void)
 {
     test_parse_set_uri();
     test_parse_play_and_unknown();
     test_parse_rejects();
+    test_numeric_entities();
+    test_meta_best_effort();
     test_volume_and_mute_args();
     test_gates();
     test_play_allowed_matrix();

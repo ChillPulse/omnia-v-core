@@ -1274,8 +1274,10 @@ const pendingBlock = vm.runInContext(`(async () => {
  * ========================================================================== */
 {
   /* --- Статика разметки/CSS --- */
-  assert(/<button[^>]*data-net-mode="dlna"[^>]*class="stub"[^>]*disabled/.test(html),
-    'DLNA net-mode button is the disabled stub (as in 5933d82)');
+  const dlnaBtnTag = (html.match(/<button[^>]*id="netDlnaBtn"[^>]*>/) || [''])[0];
+  assert(dlnaBtnTag.includes('data-net-mode="dlna"'), 'DLNA net-mode button exists');
+  assert(!/\bdisabled\b/.test(dlnaBtnTag) && !/class="[^"]*\bstub\b/.test(dlnaBtnTag),
+    'DLNA net-mode button is active in the source block (no disabled, no stub)');
   assert(html.includes('.radio-entry-info small{display:flex;align-items:center;gap:6px;min-width:0'),
     'subrow is flex with gap 6px');
   assert(/\.radio-entry-url\{[^}]*flex:1 1 auto;min-width:0;overflow:hidden/.test(html),
@@ -1309,7 +1311,7 @@ const pendingBlock = vm.runInContext(`(async () => {
     'collapsed source line shows Web-радио');
   assert.equal(vm.runInContext('typeof selectNetMode', context), 'undefined',
     'DLNA mode switching is not wired in this build');
-  console.log('[OK] netMode: DLNA disabled stub, режим Web-радио');
+  console.log('[OK] netMode: режим по умолчанию Web-радио');
 
   /* --- Fastscroll: wrap, геометрия бегунка, drag, smooth-toggle --- */
   const origAdd = Element.prototype.addEventListener;
@@ -1570,16 +1572,16 @@ async function runDlnaCardTests(){
   await ctxRun('dlnaLoad()'); await flush();
   assert.deepEqual(Object.values(dlnaServer).slice(0, 4), [false, false, false, false],
     'all four DLNA switches default to off');
-  assert.equal(dlnaBtn.disabled, true, 'DLNA source button disabled while dlna_en = 0');
+  assert.equal(dlnaBtn.disabled, false, 'DLNA source button active (one click enables dlna_en)');
   assert.equal(dlnaCard.hidden, true, 'queue card hidden while dlna_en = 0');
   assert.equal(radioCard.hidden, false, 'radio card visible while dlna_en = 0');
-  console.log('[OK] DLNA defaults: switches off, source button disabled, radio card visible');
+  console.log('[OK] DLNA defaults: switches off, source button active, radio card visible');
 
   /* 2. Включение dlna_en через карточку настроек: кнопка становится активной. */
   sw.dlna_en.checked = true;
   await sw.dlna_en.onchange({target: sw.dlna_en}); await flush();
   assert.equal(dlnaServer.dlna_en, true, 'dlna_en posted to /api/dlna');
-  assert.equal(dlnaBtn.disabled, false, 'DLNA source button enabled when dlna_en = 1');
+  assert.equal(dlnaBtn.disabled, false, 'DLNA source button still active when dlna_en = 1');
   assert.equal(sw.takeover_en.disabled, false, 'takeover switch usable when dlna_en = 1');
   assert.equal(radioCard.hidden, false, 'radio card still visible before picking DLNA');
   console.log('[OK] dlna_en on: source button enabled');
@@ -1620,15 +1622,32 @@ async function runDlnaCardTests(){
   await sw.dlna_en.onchange({target: sw.dlna_en}); await flush();
   assert.equal(dlnaCard.hidden, true, 'queue card hidden when dlna_en turned off');
   assert.equal(radioCard.hidden, false, 'radio card visible when dlna_en turned off');
-  assert.equal(dlnaBtn.disabled, true, 'DLNA button disabled when dlna_en turned off');
+  assert.equal(dlnaBtn.disabled, false, 'DLNA button stays active when dlna_en turned off');
   assert.equal(ctxRun('netMode'), 'radio', 'mode falls back to radio when DLNA disabled');
   console.log('[OK] dlna_en off: queue card hidden, radio card restored, DLNA disabled');
 
-  /* 7. Серверный отказ при включении источника DLNA при dlna_en = 0 не меняет режим UI. */
+  /* 7. Одно нажатие DLNA при dlna_en = 0 включает dlna_en и сразу выбирает источник.
+   *    Остальные переключатели не меняются (next_en/vol_en остаются как были,
+   *    takeover_en остаётся выключенным). */
+  dlnaServer.dlna_en = false;
+  dlnaServer.source_dlna = false;
+  await ctxRun('dlnaLoad()'); await flush();
+  assert.equal(sw.dlna_en.checked, false, 'dlna_en switch off before one-click enable');
+  reset();
   await dlnaBtn.click(); await flush();
-  assert.equal(dlnaServer.source_dlna, false, 'no DLNA source while dlna_en = 0');
-  assert.equal(ctxRun('netMode'), 'radio', 'UI stays on radio when DLNA disabled');
-  console.log('[OK] DLNA source refused while dlna_en = 0');
+  const enableAt = apiCalls.indexOf('/api/dlna');
+  const sourceAt = apiCalls.indexOf('/api/dlna/source');
+  assert.ok(enableAt >= 0 && sourceAt > enableAt, 'dlna_en posted before the source: ' + apiCalls.join(' '));
+  assert.equal(dlnaServer.dlna_en, true, 'one click turns dlna_en on');
+  assert.equal(dlnaServer.source_dlna, true, 'one click selects DLNA source');
+  assert.equal(dlnaServer.takeover_en, false, 'takeover_en untouched by one click');
+  assert.equal(dlnaServer.next_en, true, 'next_en untouched by one click');
+  assert.equal(dlnaServer.vol_en, true, 'vol_en untouched by one click');
+  assert.equal(ctxRun('netMode'), 'dlna', 'UI switches to NETWORK · DLNA');
+  assert.equal(radioCard.hidden, true, 'radio card hidden after one click');
+  assert.equal(dlnaCard.hidden, false, 'queue card shown after one click');
+  assert.equal(sw.dlna_en.checked, true, 'dlna_en switch reflects the one-click enable');
+  console.log('[OK] one click on DLNA enables dlna_en and selects the DLNA source');
   reset();
 }
 

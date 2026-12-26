@@ -3683,6 +3683,13 @@ class ProjectContract(unittest.TestCase):
         self.assertIn('Connection', http)
         self.assertIn('"close"', http)
         self.assertIn('httpd_sess_trigger_close', http)
+        # Отказ SOAP виден в UART (действие + код); длинное тело не даёт 413.
+        self.assertIn('ESP_LOGW(DLNA_HTTP_TAG, "SOAP %s: отказ UPnP %d', http)
+        self.assertNotIn('413 Payload Too Large', http)
+        self.assertIn('хвост сброшен', http)
+        # Метаданные best-effort: строгий разбор только у URI (разбор в proto).
+        self.assertIn('capture_text(gt + 1, out->meta, sizeof(out->meta), false)', proto)
+        self.assertIn('parse_char_ref(e, el, &cp)', proto)
 
         # Задача DLNA: радио и громкость — только здесь; EOF-хук из радио неблокирующий.
         self.assertIn('omnia_radio_consume_natural_eof()', dlna)

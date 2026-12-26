@@ -81,36 +81,107 @@ static const char *local_part(const char *name, size_t len, size_t *llen)
     return name + start;
 }
 
-/* Декодирование пяти стандартных XML-сущностей. Неизвестная сущность — ошибка. */
-/* strict=true: неизвестная сущность — ошибка (SOAP-конверт). strict=false:
- * «голый» & остаётся литералом (DIDL-Lite из контроллеров часто не
- * экранирован дважды). */
+/* Числовая ссылка &#NNN; или &#xHHH; → кодовая точка. e указывает на символ
+ * после '&', el — длина до ';'. Невалидная ссылка (пусто, слишком длинно,
+ * 0, суррогаты, больше U+10FFFF) — ошибка. */
+static bool parse_char_ref(const char *e, size_t el, uint32_t *cp)
+{
+    if (el < 2U || e[0] != '#') return false;
+    size_t i = 1U;
+    unsigned base = 10U;
+    size_t max_digits = 7U;
+    if (e[1] == 'x' || e[1] == 'X') {
+        base = 16U;
+        max_digits = 6U;
+        i = 2U;
+    }
+    const size_t nd = el - i;
+    if (nd == 0U || nd > max_digits) return false;
+    uint32_t v = 0U;
+    for (; i < el; ++i) {
+        const char c = e[i];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (base == 16U && c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10U;
+        else if (base == 16U && c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10U;
+        else return false;
+        v = v * base + d;
+    }
+    if (v == 0U || v > 0x10FFFFU || (v >= 0xD800U && v <= 0xDFFFU)) return false;
+    *cp = v;
+    return true;
+}
+
+/* Кодирование кодовой точки в UTF-8; возвращает число байт (1..4). */
+static size_t utf8_put(uint32_t cp, char *out)
+{
+    if (cp < 0x80U) {
+        out[0] = (char)cp;
+        return 1U;
+    }
+    if (cp < 0x800U) {
+        out[0] = (char)(0xC0U | (cp >> 6));
+        out[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    }
+    if (cp < 0x10000U) {
+        out[0] = (char)(0xE0U | (cp >> 12));
+        out[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        out[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    }
+    out[0] = (char)(0xF0U | (cp >> 18));
+    out[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+    out[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[3] = (char)(0x80U | (cp & 0x3FU));
+    return 4U;
+}
+
+/* Декодирование XML-сущностей: пять именованных и числовые &#NNN; / &#xHHH; (UTF-8).
+ * strict=true: неизвестная или невалидная сущность — ошибка (URI, громкость, SOAP).
+ * strict=false: «голый» & и неизвестная сущность остаются литералом (DIDL-Lite,
+ * который контроллеры присылают в разных кодировках). */
 static bool decode_entities(const char *src, size_t n, char *dst, size_t cap, bool strict)
 {
     size_t o = 0U;
     for (size_t i = 0U; i < n; ) {
-        char c;
-        if (src[i] == '&') {
-            const char *semi = memchr(src + i, ';', n - i);
-            size_t el = semi ? (size_t)(semi - (src + i)) - 1U : 0U;
-            const char *e = src + i + 1U;
-            if (!semi) {
-                if (strict) return false;
-                c = '&';
-                i += 1U;
-            } else if (el == 3U && memcmp(e, "amp", 3) == 0)       { c = '&'; i = (size_t)(semi - src) + 1U; }
-            else if (el == 2U && memcmp(e, "lt", 2) == 0)         { c = '<'; i = (size_t)(semi - src) + 1U; }
-            else if (el == 2U && memcmp(e, "gt", 2) == 0)         { c = '>'; i = (size_t)(semi - src) + 1U; }
-            else if (el == 4U && memcmp(e, "quot", 4) == 0)       { c = '"'; i = (size_t)(semi - src) + 1U; }
-            else if (el == 4U && memcmp(e, "apos", 4) == 0)       { c = '\''; i = (size_t)(semi - src) + 1U; }
-            else if (strict) return false;
-            else { c = '&'; i += 1U; }
-        } else {
-            c = src[i];
-            ++i;
+        if (src[i] != '&') {
+            if (o + 1U >= cap) return false;
+            dst[o++] = src[i++];
+            continue;
         }
-        if (o + 1U >= cap) return false;
-        dst[o++] = c;
+        const char *semi = memchr(src + i, ';', n - i);
+        if (!semi) {
+            if (strict) return false;
+            if (o + 1U >= cap) return false;
+            dst[o++] = '&';
+            i += 1U;
+            continue;
+        }
+        const size_t el = (size_t)(semi - (src + i)) - 1U;
+        const char *e = src + i + 1U;
+        char out[4];
+        size_t olen = 1U;
+        size_t next = (size_t)(semi - src) + 1U;
+        if (el == 3U && memcmp(e, "amp", 3) == 0)       out[0] = '&';
+        else if (el == 2U && memcmp(e, "lt", 2) == 0)   out[0] = '<';
+        else if (el == 2U && memcmp(e, "gt", 2) == 0)   out[0] = '>';
+        else if (el == 4U && memcmp(e, "quot", 4) == 0) out[0] = '"';
+        else if (el == 4U && memcmp(e, "apos", 4) == 0) out[0] = '\'';
+        else {
+            uint32_t cp = 0U;
+            if (el > 0U && e[0] == '#' && parse_char_ref(e, el, &cp)) {
+                olen = utf8_put(cp, out);
+            } else {
+                if (strict) return false;
+                out[0] = '&';                 /* литерал: дальше разбираем как обычный текст */
+                next = i + 1U;
+            }
+        }
+        if (o + olen >= cap) return false;
+        memcpy(dst + o, out, olen);
+        o += olen;
+        i = next;
     }
     if (o >= cap) return false;
     dst[o] = '\0';
@@ -325,11 +396,16 @@ bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
         out->has_uri = true;
     }
 
+    /* Метаданные — best-effort: их разбор не должен сорвать SetAVTransportURI.
+     * Длинные или с нестандартной сущностью метаданные просто отбрасываются. */
+    out->meta[0] = '\0';
+    out->has_meta = false;
     gt = find_open(from, "CurrentURIMetaData", &lt);
     if (!gt) gt = find_open(from, "NextURIMetaData", &lt);
-    if (gt) {
-        if (!capture_text(gt + 1, out->meta, sizeof(out->meta), true)) return false;
+    if (gt && capture_text(gt + 1, out->meta, sizeof(out->meta), false) && out->meta[0] != '\0') {
         out->has_meta = true;
+    } else {
+        out->meta[0] = '\0';
     }
 
     char tmp[32];

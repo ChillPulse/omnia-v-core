@@ -709,7 +709,7 @@
         <div class="note" id="srcNote">Web-радио и DLNA</div>
         <div class="net-mode" id="netModeBtns" role="group" aria-label="Режим Network">
           <button type="button" id="netRadioBtn" data-net-mode="radio" class="sel" aria-pressed="true">Web-радио</button>
-          <button type="button" id="netDlnaBtn" data-net-mode="dlna" class="stub" disabled aria-pressed="false" title="DLNA выключен в Настройках">DLNA</button>
+          <button type="button" id="netDlnaBtn" data-net-mode="dlna" aria-pressed="false" title="DLNA-рендерер OMNIA V-CORE">DLNA</button>
         </div>
       </div>
     </div>
@@ -1585,9 +1585,8 @@ function dlnaRenderCards(){
   }
   const btn = $("netDlnaBtn");
   if (btn){
-    btn.disabled = !dlnaState.dlna_en;
-    btn.classList.toggle("stub", !dlnaState.dlna_en);
-    btn.title = dlnaState.dlna_en ? "DLNA-рендерер OMNIA V-CORE" : "DLNA выключен в Настройках";
+    btn.title = dlnaState.dlna_en ? "DLNA-рендерер OMNIA V-CORE"
+      : "Включить DLNA-рендерер и выбрать источник DLNA";
   }
   for (const [id, key] of DLNA_SWITCHES){
     if ($(id)){
@@ -1596,10 +1595,16 @@ function dlnaRenderCards(){
     }
   }
 }
-/* Выбор источника «DLNA» или возврат на Web-радио (сервер сам гасит DLNA-трек). */
+/* Выбор источника «DLNA» или возврат на Web-радио (сервер сам гасит DLNA-трек).
+ * Одно нажатие DLNA при dlna_en = 0 сначала включает dlna_en (только этот
+ * переключатель; остальные три остаются как были), затем выбирает источник. */
 async function dlnaSetSource(on){
-  if (on && !dlnaState.dlna_en){ toast("DLNA выключен в Настройках", "bad"); return; }
   try {
+    if (on && !dlnaState.dlna_en){
+      await api("/api/dlna", {key: "dlna_en", on: true});
+      dlnaState.dlna_en = true;
+      toast("DLNA-рендерер включён", "good");
+    }
     await api("/api/dlna/source", {on: !!on});
     dlnaState.source_dlna = !!on;
     applyNetMode(on ? "dlna" : "radio");
