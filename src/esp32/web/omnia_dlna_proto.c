@@ -188,8 +188,30 @@ static bool decode_entities(const char *src, size_t n, char *dst, size_t cap, bo
     return true;
 }
 
-/* Ищет первый открывающий тег с локальным именем want, начиная с p.
- * Возвращает указатель на '<' (через lt_out) и на '>' в конце тега. */
+/* Сравнение имён без учёта регистра (XML-имена в SOAP контроллеры пишут по-разному). */
+static bool ieq_len(const char *a, size_t al, const char *b, size_t bl)
+{
+    if (al != bl) return false;
+    for (size_t i = 0U; i < al; ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+void omnia_dlna_soap_sanitize(char *buf, size_t len)
+{
+    if (!buf) return;
+    for (size_t i = 0U; i < len; ++i) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+}
+
+/* Ищет первый открывающий тег с локальным именем want (без учёта регистра и
+ * префикса), начиная с p. Возвращает указатель на '>' в конце тега; на '<' — через lt_out. */
 static const char *find_open(const char *p, const char *want, const char **lt_out)
 {
     const size_t wl = strlen(want);
@@ -198,7 +220,7 @@ static const char *find_open(const char *p, const char *want, const char **lt_ou
         size_t nl = tag_name_len(lt + 1);
         size_t ll = 0U;
         const char *ln = local_part(lt + 1, nl, &ll);
-        if (ll == wl && memcmp(ln, want, wl) == 0) {
+        if (ieq_len(ln, ll, want, wl)) {
             const char *gt = strchr(lt, '>');
             if (!gt) return NULL;
             if (lt_out) *lt_out = lt;
@@ -206,6 +228,16 @@ static const char *find_open(const char *p, const char *want, const char **lt_ou
         }
     }
     return NULL;
+}
+
+/* Сначала внутри элемента действия (from), затем по всему конверту (xml):
+ * порядок полей и вложенность у контроллеров не фиксированы. */
+static const char *find_open_any(const char *from, const char *xml, const char *want,
+                                 const char **lt_out)
+{
+    const char *gt = find_open(from, want, lt_out);
+    if (!gt) gt = find_open(xml, want, lt_out);
+    return gt;
 }
 
 /* Текст элемента от from до следующего '<' с декодированием сущностей. */
@@ -392,8 +424,8 @@ bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
     /* URI — терпимо к «голому» & (query-строки контроллеров): strict = false.
      * Уже декодированные &amp; / &#NNN; / &#xHHH; дают символы, неизвестное
      * остаётся литералом. Отказ возможен только при переполнении или без '<'. */
-    gt = find_open(from, "CurrentURI", &lt);
-    if (!gt) gt = find_open(from, "NextURI", &lt);
+    gt = find_open_any(from, xml, "CurrentURI", &lt);
+    if (!gt) gt = find_open_any(from, xml, "NextURI", &lt);
     if (gt) {
         if (!capture_text(gt + 1, out->uri, sizeof(out->uri), false)) {
             out->err = "uri_parse";
@@ -406,8 +438,8 @@ bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
      * Длинные или с нестандартной сущностью метаданные просто отбрасываются. */
     out->meta[0] = '\0';
     out->has_meta = false;
-    gt = find_open(from, "CurrentURIMetaData", &lt);
-    if (!gt) gt = find_open(from, "NextURIMetaData", &lt);
+    gt = find_open_any(from, xml, "CurrentURIMetaData", &lt);
+    if (!gt) gt = find_open_any(from, xml, "NextURIMetaData", &lt);
     if (gt && capture_text(gt + 1, out->meta, sizeof(out->meta), false) && out->meta[0] != '\0') {
         out->has_meta = true;
     } else {

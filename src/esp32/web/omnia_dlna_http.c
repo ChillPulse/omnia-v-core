@@ -96,6 +96,21 @@ static void build_title(const omnia_dlna_soap_req_t *r, char *out, size_t cap)
     }
 }
 
+/* Одна строка для UART при отсутствии CurrentURI: длина и начало принятого тела.
+ * Управляющие символы (переводы строк) заменяются пробелом. */
+static void log_body_snippet(size_t content_len)
+{
+    char snip[221];
+    size_t n = 0U;
+    for (; n < 220U && s_dlna_soap_in[n] != '\0'; ++n) {
+        const char c = s_dlna_soap_in[n];
+        snip[n] = ((unsigned char)c < 0x20U) ? ' ' : c;
+    }
+    snip[n] = '\0';
+    ESP_LOGW(DLNA_HTTP_TAG, "SOAP: нет CurrentURI, content_len=%u, тело[0..220]: %s",
+             (unsigned)content_len, snip);
+}
+
 static esp_err_t h_control(httpd_req_t *req)
 {
     omnia_dlna_flags_t f;
@@ -118,6 +133,7 @@ static esp_err_t h_control(httpd_req_t *req)
         }
         got += (size_t)r;
     }
+    omnia_dlna_soap_sanitize(s_dlna_soap_in, got);   /* NUL внутри тела → пробел */
     s_dlna_soap_in[got] = '\0';
     if (total > keep) {
         char drop[256];
@@ -149,6 +165,7 @@ static esp_err_t h_control(httpd_req_t *req)
     case OMNIA_DLNA_ACT_SET_AV_URI:
     case OMNIA_DLNA_ACT_SET_NEXT_AV_URI: {
         if (!r->has_uri || r->uri[0] == '\0') {
+            if (!r->has_uri) log_body_snippet(total);
             return soap_fault(req, "500 Internal Server Error", 402, "Invalid Args", r->action_name, r->has_uri ? "empty_uri" : "no_uri");
         }
         char title[OMNIA_DLNA_TITLE_CAP * 2U + 4U];

@@ -496,6 +496,83 @@ static void test_symfonium_setavtransporturi(void)
     CHECK(r.err != NULL && strcmp(r.err, "body_parse") == 0);
 }
 
+/* Регистр имён тегов, порядок полей и NUL в теле: CurrentURI не должен теряться. */
+static void test_case_order_nul(void)
+{
+    omnia_dlna_soap_req_t r;
+    static char body[OMNIA_DLNA_SOAP_BODY_CAP];
+
+    /* 1. Регистронезависимо и с префиксом: <currentURI>, <CURRENTURI>, <u:currentUri>. */
+    const char lower[] =
+        "<s:Body><u:SetAVTransportURI><instanceid>0</instanceid>"
+        "<currentURI>http://nas/lower.flac</currentURI>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(lower, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/lower.flac") == 0);
+
+    const char upper[] =
+        "<s:Body><u:SetAVTransportURI><CURRENTURI>http://nas/upper.flac</CURRENTURI>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(upper, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/upper.flac") == 0);
+
+    const char prefixed[] =
+        "<s:Body><u:SetNextAVTransportURI><n:nextuRI>http://nas/next.mp3</n:nextuRI>"
+        "</u:SetNextAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(prefixed, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/next.mp3") == 0);
+
+    /* 2. CurrentURI вне элемента действия (раньше него в конверте) — находится
+     *    запасным проходом по всему конверту. */
+    const char outside[] =
+        "<s:Envelope><CurrentURI>http://nas/outside.flac</CurrentURI>"
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID>"
+        "</u:SetAVTransportURI></s:Body></s:Envelope>";
+    CHECK(omnia_dlna_soap_parse(outside, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/outside.flac") == 0);
+
+    /* 3. CurrentURI после метаданных больше 8 КиБ (но в пределах 16 КиБ). */
+    size_t pos = (size_t)snprintf(body, sizeof(body),
+                                  "<s:Body><u:SetAVTransportURI><CurrentURIMetaData>");
+    for (int i = 0; i < 9000; ++i) body[pos++] = 'm';
+    body[pos] = '\0';
+    pos += (size_t)snprintf(body + pos, sizeof(body) - pos,
+                            "</CurrentURIMetaData><CurrentURI>http://nas/after8k.flac</CurrentURI>"
+                            "</u:SetAVTransportURI></s:Body>");
+    CHECK(strlen(body) > 8192U && strlen(body) < OMNIA_DLNA_SOAP_BODY_CAP);
+    CHECK(omnia_dlna_soap_parse(body, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/after8k.flac") == 0);
+    CHECK(!r.has_meta);                       /* 9000 Б метаданных — best-effort, отброшены */
+
+    /* 4. Тело ~15 КиБ: всё ещё в пределах буфера, URI на месте. */
+    pos = (size_t)snprintf(body, sizeof(body),
+                           "<s:Body><u:SetAVTransportURI><CurrentURIMetaData>");
+    for (int i = 0; i < 15000; ++i) body[pos++] = 'm';
+    body[pos] = '\0';
+    pos += (size_t)snprintf(body + pos, sizeof(body) - pos,
+                            "</CurrentURIMetaData><CurrentURI>http://nas/15k.flac</CurrentURI>"
+                            "</u:SetAVTransportURI></s:Body>");
+    CHECK(strlen(body) < OMNIA_DLNA_SOAP_BODY_CAP);
+    CHECK(omnia_dlna_soap_parse(body, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/15k.flac") == 0);
+
+    /* 5. NUL-байт внутри тела (до CurrentURI): без очистки разбор обрывается по strlen. */
+    static char raw[512];
+    memset(raw, 0, sizeof(raw));
+    const char part1[] = "<s:Body><u:SetAVTransportURI><CurrentURIMetaData>abc";
+    const char part2[] = "</CurrentURIMetaData><CurrentURI>http://nas/nul.flac</CurrentURI>"
+                         "</u:SetAVTransportURI></s:Body>";
+    const size_t p1 = sizeof(part1) - 1U;
+    memcpy(raw, part1, p1);
+    raw[p1] = '\0';                            /* NUL посреди метаданных */
+    memcpy(raw + p1 + 1U, part2, sizeof(part2));
+    const size_t total = p1 + 1U + sizeof(part2) - 1U;
+    CHECK(omnia_dlna_soap_parse(raw, &r) && !r.has_uri);  /* до очистки: обрыв по NUL */
+    omnia_dlna_soap_sanitize(raw, total);
+    CHECK(omnia_dlna_soap_parse(raw, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/nul.flac") == 0);
+}
+
 int main(void)
 {
     test_parse_set_uri();
@@ -504,6 +581,7 @@ int main(void)
     test_numeric_entities();
     test_meta_best_effort();
     test_symfonium_setavtransporturi();
+    test_case_order_nul();
     test_volume_and_mute_args();
     test_gates();
     test_play_allowed_matrix();
