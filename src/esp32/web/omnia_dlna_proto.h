@@ -11,11 +11,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define OMNIA_DLNA_URI_CAP       512
+#define OMNIA_DLNA_URI_CAP       1024   /* = OMNIA_RADIO_URL_CAP: тот же предел для URL трека */
 #define OMNIA_DLNA_META_CAP      1024   /* DIDL-Lite после декодирования XML */
 #define OMNIA_DLNA_TITLE_CAP     128
 #define OMNIA_DLNA_NAME_CAP      40
-#define OMNIA_DLNA_SOAP_BODY_CAP 4096   /* тело SOAP-запроса (включая DIDL) */
+#define OMNIA_DLNA_SOAP_BODY_CAP 8192   /* тело SOAP-запроса; метаданные могут идти до URI */
 #define OMNIA_DLNA_SOAP_OUT_CAP  2048
 
 /* Четыре переключателя (NVS namespace dlna_cfg, по умолчанию все 0). */
@@ -67,6 +67,7 @@ typedef struct {
     int  volume;                                /* DesiredVolume, 0..100 */
     bool has_mute;
     bool mute;                                  /* DesiredMute */
+    const char *err;                            /* причина отказа разбора: body_parse / uri_parse */
 } omnia_dlna_soap_req_t;
 
 /* Транспорт и снимок для GetTransportInfo / GetPositionInfo / GetMediaInfo. */
