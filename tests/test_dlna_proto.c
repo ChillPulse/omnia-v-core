@@ -6,6 +6,10 @@
 #include <string.h>
 
 #include "omnia_dlna_proto.h"
+#include "omnia_radio_parser.h"
+
+/* URI трека DLNA не короче URL радио: тот же предел для очереди и радио. */
+_Static_assert(OMNIA_DLNA_URI_CAP >= OMNIA_RADIO_URL_CAP, "DLNA URI cap < radio URL cap");
 
 static int g_fail;
 static int g_pass;
@@ -84,7 +88,8 @@ static void test_parse_rejects(void)
     const char bad_ent[] =
         "<s:Body><u:SetAVTransportURI><CurrentURI>a&bogus;b</CurrentURI>"
         "</u:SetAVTransportURI></s:Body>";
-    CHECK(!omnia_dlna_soap_parse(bad_ent, &r));
+    CHECK(omnia_dlna_soap_parse(bad_ent, &r));          /* URI терпим к сущностям */
+    CHECK(strcmp(r.uri, "a&bogus;b") == 0);
     /* Поле длиннее буфера URI — ошибка, а не молчаливое обрезание. */
     static char big[OMNIA_DLNA_SOAP_BODY_CAP];
     memset(big, 'a', sizeof(big) - 1U);
@@ -335,19 +340,22 @@ static void test_numeric_entities(void)
     CHECK(r.has_meta);
     CHECK(strcmp(r.meta, "\xF0\x9F\x8E\xB5") == 0);
 
-    /* Невалидная числовая сущность в URI — ошибка (URI строгий). */
+    /* Невалидная числовая сущность в URI — литерал, а не ошибка (strict = false). */
     const char zero[] =
         "<s:Body><u:SetAVTransportURI><CurrentURI>a&#0;b</CurrentURI>"
         "</u:SetAVTransportURI></s:Body>";
-    CHECK(!omnia_dlna_soap_parse(zero, &r));
+    CHECK(omnia_dlna_soap_parse(zero, &r));
+    CHECK(strcmp(r.uri, "a&#0;b") == 0);
     const char surrogate[] =
         "<s:Body><u:SetAVTransportURI><CurrentURI>a&#xD800;b</CurrentURI>"
         "</u:SetAVTransportURI></s:Body>";
-    CHECK(!omnia_dlna_soap_parse(surrogate, &r));
+    CHECK(omnia_dlna_soap_parse(surrogate, &r));
+    CHECK(strcmp(r.uri, "a&#xD800;b") == 0);
     const char overflow[] =
         "<s:Body><u:SetAVTransportURI><CurrentURI>a&#x110000;b</CurrentURI>"
         "</u:SetAVTransportURI></s:Body>";
-    CHECK(!omnia_dlna_soap_parse(overflow, &r));
+    CHECK(omnia_dlna_soap_parse(overflow, &r));
+    CHECK(strcmp(r.uri, "a&#x110000;b") == 0);
 }
 
 /* Метаданные не срывают SetAVTransportURI: гигантские, с плохой сущностью, с голым &. */
@@ -413,6 +421,81 @@ static void test_meta_best_effort(void)
     CHECK(!omnia_dlna_soap_parse(cut_uri, &r));
 }
 
+/* Symfonium: метаданные до URI, неэкранированный & в query, percent-encoded кириллица,
+ * числовые сущности; URL длиной почти на весь предел; тело больше прежнего 4 КиБ. */
+static void test_symfonium_setavtransporturi(void)
+{
+    omnia_dlna_soap_req_t r;
+    static char body[OMNIA_DLNA_SOAP_BODY_CAP];
+
+    const char sym[] =
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+        "<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+        "<InstanceID>0</InstanceID>"
+        "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;"
+        "&#1055;&#1077;&#1089;&#1085;&#1103;&lt;/dc:title&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        "</CurrentURIMetaData>"
+        "<CurrentURI>http://192.168.1.20:8200/MediaItems/"
+        "%D0%9F%D0%B5%D1%81%D0%BD%D1%8F.flac?token=ab12&lang=ru</CurrentURI>"
+        "</u:SetAVTransportURI></s:Body></s:Envelope>";
+    CHECK(omnia_dlna_soap_parse(sym, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_AV_URI);
+    CHECK(r.has_uri);
+    CHECK(strcmp(r.uri, "http://192.168.1.20:8200/MediaItems/"
+                        "%D0%9F%D0%B5%D1%81%D0%BD%D1%8F.flac?token=ab12&lang=ru") == 0);
+    CHECK(r.has_meta && strstr(r.meta, "\xD0\x9F\xD0\xB5\xD1\x81\xD0\xBD\xD1\x8F") != NULL);
+
+    /* Неэкранированный & проходит и через очередь (mailbox), без обрезания. */
+    omnia_dlna_mailbox_t mb;
+    omnia_dlna_mailbox_init(&mb);
+    CHECK(omnia_dlna_mailbox_set_uri(&mb, r.uri, "Песня", false));
+    CHECK(strcmp(mb.uri, r.uri) == 0);
+
+    /* Длинный percent-encoded кириллический URL (~1014 Б) укладывается в URI_CAP = 1024. */
+    char longuri[OMNIA_DLNA_URI_CAP];
+    size_t n = (size_t)snprintf(longuri, sizeof(longuri), "http://nas.local/a/");
+    for (int i = 0; i < 33; ++i) {
+        n += (size_t)snprintf(longuri + n, sizeof(longuri) - n, "%%D0%%9F%%D0%%B5%%D1%%81%%D0%%BD%%D1%%8F");
+    }
+    n += (size_t)snprintf(longuri + n, sizeof(longuri) - n, ".flac");
+    CHECK(n < OMNIA_DLNA_URI_CAP);
+    snprintf(body, sizeof(body),
+             "<s:Body><u:SetAVTransportURI><CurrentURI>%s&amp;x=1</CurrentURI>"
+             "</u:SetAVTransportURI></s:Body>", longuri);
+    CHECK(omnia_dlna_soap_parse(body, &r));
+    CHECK(r.has_uri && strlen(r.uri) == n + 4U);       /* + "&x=1" */
+    CHECK(strncmp(r.uri, "http://nas.local/a/%D0%9F", 25) == 0);
+    CHECK(omnia_dlna_mailbox_set_uri(&mb, r.uri, "", false));
+
+    /* URI длиннее предела — отказ с причиной uri_parse (не молчаливое обрезание). */
+    static char huge[OMNIA_DLNA_URI_CAP + 200];
+    memset(huge, 'a', sizeof(huge) - 1U);
+    huge[sizeof(huge) - 1U] = '\0';
+    snprintf(body, sizeof(body),
+             "<s:Body><u:SetAVTransportURI><CurrentURI>%s</CurrentURI>"
+             "</u:SetAVTransportURI></s:Body>", huge);
+    CHECK(!omnia_dlna_soap_parse(body, &r));
+    CHECK(r.err != NULL && strcmp(r.err, "uri_parse") == 0);
+
+    /* Тело ~4.4 КиБ с метаданными до URI (прежний предел 4096 его бы отверг). */
+    char *big = body;
+    size_t pos = (size_t)snprintf(big, sizeof(body),
+                                  "<s:Body><u:SetAVTransportURI><CurrentURIMetaData>");
+    for (int i = 0; i < 600; ++i) {
+        pos += (size_t)snprintf(big + pos, sizeof(body) - pos, "&#1047;");
+    }
+    snprintf(big + pos, sizeof(body) - pos,
+             "</CurrentURIMetaData><CurrentURI>http://nas/big.flac?a=1&b=2</CurrentURI>"
+             "</u:SetAVTransportURI></s:Body>");
+    CHECK(strlen(big) > 4096U);
+    CHECK(omnia_dlna_soap_parse(big, &r));
+    CHECK(strcmp(r.uri, "http://nas/big.flac?a=1&b=2") == 0);
+
+    /* Причина по умолчанию для тела без Body — body_parse. */
+    CHECK(!omnia_dlna_soap_parse("<x>no body</x>", &r));
+    CHECK(r.err != NULL && strcmp(r.err, "body_parse") == 0);
+}
+
 int main(void)
 {
     test_parse_set_uri();
@@ -420,6 +503,7 @@ int main(void)
     test_parse_rejects();
     test_numeric_entities();
     test_meta_best_effort();
+    test_symfonium_setavtransporturi();
     test_volume_and_mute_args();
     test_gates();
     test_play_allowed_matrix();

@@ -362,12 +362,12 @@ static bool parse_bool_text(const char *txt, bool *out)
 bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
 {
     if (!xml || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->action = OMNIA_DLNA_ACT_UNKNOWN;
+    out->err = "body_parse";        /* причина по умолчанию; уточняется ниже */
     if (strlen(xml) >= OMNIA_DLNA_SOAP_BODY_CAP) return false;
     /* Защита от «billion laughs»: внешние и внутренние сущности не принимаем. */
     if (strstr(xml, "<!DOCTYPE") != NULL || strstr(xml, "<!ENTITY") != NULL) return false;
-
-    memset(out, 0, sizeof(*out));
-    out->action = OMNIA_DLNA_ACT_UNKNOWN;
 
     const char *body = find_open(xml, "Body", NULL);
     if (!body) return false;
@@ -389,10 +389,16 @@ bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
     const char *lt = NULL;
     const char *gt = NULL;
 
+    /* URI — терпимо к «голому» & (query-строки контроллеров): strict = false.
+     * Уже декодированные &amp; / &#NNN; / &#xHHH; дают символы, неизвестное
+     * остаётся литералом. Отказ возможен только при переполнении или без '<'. */
     gt = find_open(from, "CurrentURI", &lt);
     if (!gt) gt = find_open(from, "NextURI", &lt);
     if (gt) {
-        if (!capture_text(gt + 1, out->uri, sizeof(out->uri), true)) return false;
+        if (!capture_text(gt + 1, out->uri, sizeof(out->uri), false)) {
+            out->err = "uri_parse";
+            return false;
+        }
         out->has_uri = true;
     }
 
