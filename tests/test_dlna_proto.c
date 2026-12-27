@@ -63,6 +63,50 @@ static void test_parse_set_uri(void)
     CHECK(!omnia_dlna_didl_field(r.meta, "album", artist, sizeof(artist)));
 }
 
+/* Штатный сброс Symfonium: самозакрывающийся элемент действия и пустые аргументы.
+ * Это не ошибка: разбор успешен, URI пуст (очистка), отказа нет. */
+static void test_clear_uri_is_reset(void)
+{
+    omnia_dlna_soap_req_t r;
+
+    const char selfclose[] =
+        "<s:Envelope xmlns:s=\"http://xmlsoap.org\" s:encodingStyle=\"http://xmlsoap.org\">"
+        "<s:Body><u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/>"
+        "</s:Body></s:Envelope>";
+    CHECK(omnia_dlna_soap_parse(selfclose, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_AV_URI);
+    CHECK(!r.has_uri);                         /* нет URI → HTTP-слой очищает, не 402 */
+
+    const char empty_cur[] =
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID>"
+        "<CurrentURI></CurrentURI></u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(empty_cur, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_AV_URI);
+    CHECK(r.has_uri && r.uri[0] == '\0');
+
+    const char empty_next[] =
+        "<s:Body><u:SetNextAVTransportURI><InstanceID>0</InstanceID>"
+        "<NextURI></NextURI></u:SetNextAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(empty_next, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_NEXT_AV_URI);
+    CHECK(r.has_uri && r.uri[0] == '\0');
+
+    const char selfclose_next[] =
+        "<s:Body><u:SetNextAVTransportURI xmlns:u=\"urn:x\"/></s:Body>";
+    CHECK(omnia_dlna_soap_parse(selfclose_next, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_NEXT_AV_URI);
+    CHECK(!r.has_uri);
+
+    /* Очередь: пустой NextURI принимается mailbox'ом как очистка (has_next, пустой URI). */
+    omnia_dlna_mailbox_t mb;
+    omnia_dlna_mailbox_init(&mb);
+    CHECK(omnia_dlna_mailbox_set_uri(&mb, "", "", true));
+    CHECK(mb.has_next && mb.next_uri[0] == '\0');
+    CHECK(!mb.has_uri);
+    CHECK(omnia_dlna_mailbox_set_uri(&mb, "", "", false));
+    CHECK(mb.has_uri && mb.uri[0] == '\0');
+}
+
 static void test_parse_play_and_unknown(void)
 {
     omnia_dlna_soap_req_t r;
@@ -587,6 +631,7 @@ int main(void)
     test_play_allowed_matrix();
     test_flags_independent_and_effective();
     test_mailbox_last_wins();
+    test_clear_uri_is_reset();
     test_volume_mapping();
     test_action_response_and_escape();
     test_description_and_scpd();
