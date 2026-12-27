@@ -15,7 +15,7 @@
 #define OMNIA_DLNA_META_CAP      1024   /* DIDL-Lite после декодирования XML */
 #define OMNIA_DLNA_TITLE_CAP     128
 #define OMNIA_DLNA_NAME_CAP      40
-#define OMNIA_DLNA_SOAP_BODY_CAP 8192   /* тело SOAP-запроса; метаданные могут идти до URI */
+#define OMNIA_DLNA_SOAP_BODY_CAP 16384U /* тело SOAP-запроса; метаданные могут идти до URI */
 #define OMNIA_DLNA_SOAP_OUT_CAP  2048
 
 /* Четыре переключателя (NVS namespace dlna_cfg, по умолчанию все 0). */
@@ -121,6 +121,10 @@ typedef struct {
  * разбора: вернётся ACT_UNKNOWN. */
 bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out);
 omnia_dlna_action_t omnia_dlna_action_from_name(const char *name);
+
+/* Заменяет NUL-байты внутри принятого тела на пробел: иначе разбор, идущий по
+ * strlen, обрывается раньше CurrentURI. len — число реально принятых байт. */
+void omnia_dlna_soap_sanitize(char *buf, size_t len);
 const char *omnia_dlna_action_name(omnia_dlna_action_t a);
 omnia_dlna_gate_t omnia_dlna_gate(omnia_dlna_action_t a, const omnia_dlna_flags_t *f);
 /* Play принимается только при dlna_en и (takeover_en или активном источнике DLNA). */
