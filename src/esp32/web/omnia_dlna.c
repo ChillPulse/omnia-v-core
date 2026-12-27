@@ -361,7 +361,7 @@ static void drain_mailbox(const omnia_dlna_flags_t *f)
             strncpy(s_dlna_status.next_title, m->next_title,
                     sizeof(s_dlna_status.next_title) - 1U);
             s_dlna_status.next_title[sizeof(s_dlna_status.next_title) - 1U] = '\0';
-            s_dlna_status.next_set = true;
+            s_dlna_status.next_set = (m->next_uri[0] != '\0');   /* пустой NextURI — очистка */
         }
         unlock_mtx();
     }
