@@ -746,45 +746,164 @@ int omnia_dlna_build_description(const char *uuid, const char *ip,
     return wr_result(&w);
 }
 
-/* SCPD: только действия из 5.4a.6 и состояние транспорта. Статический текст —
- * без ОЗУ. Полный список аргументов можно расширить отдельным PR. */
+/* SCPD определяет форму запросов у контроллера: без argumentList для
+ * SetAVTransportURI телефон присылает лишь имя действия, без CurrentURI.
+ * Объявляем только поддерживаемые действия; eventing здесь не реализован. */
+#define SCPD_ARG(name, dir, state) \
+    "<argument><name>" name "</name><direction>" dir \
+    "</direction><relatedStateVariable>" state "</relatedStateVariable></argument>"
+#define SCPD_VAR(name, type) \
+    "<stateVariable sendEvents=\"no\"><name>" name "</name><dataType>" type \
+    "</dataType></stateVariable>"
+
 static const char k_scpd_avtransport[] =
     "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
     "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
-    "<action><name>SetAVTransportURI</name></action>"
-    "<action><name>SetNextAVTransportURI</name></action>"
-    "<action><name>Play</name></action>"
-    "<action><name>Pause</name></action>"
-    "<action><name>Stop</name></action>"
-    "<action><name>GetTransportInfo</name></action>"
-    "<action><name>GetPositionInfo</name></action>"
-    "<action><name>GetMediaInfo</name></action>"
+    "<action><name>SetAVTransportURI</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("CurrentURI", "in", "AVTransportURI")
+    SCPD_ARG("CurrentURIMetaData", "in", "AVTransportURIMetaData")
+    "</argumentList></action>"
+    "<action><name>SetNextAVTransportURI</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("NextURI", "in", "NextAVTransportURI")
+    SCPD_ARG("NextURIMetaData", "in", "NextAVTransportURIMetaData")
+    "</argumentList></action>"
+    "<action><name>Play</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Speed", "in", "A_ARG_TYPE_TransportPlaySpeed")
+    "</argumentList></action>"
+    "<action><name>Pause</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    "</argumentList></action>"
+    "<action><name>Stop</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    "</argumentList></action>"
+    "<action><name>GetTransportInfo</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("CurrentTransportState", "out", "TransportState")
+    SCPD_ARG("CurrentTransportStatus", "out", "TransportStatus")
+    SCPD_ARG("CurrentSpeed", "out", "TransportPlaySpeed")
+    "</argumentList></action>"
+    "<action><name>GetPositionInfo</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Track", "out", "CurrentTrack")
+    SCPD_ARG("TrackDuration", "out", "CurrentTrackDuration")
+    SCPD_ARG("TrackMetaData", "out", "CurrentTrackMetaData")
+    SCPD_ARG("TrackURI", "out", "CurrentTrackURI")
+    SCPD_ARG("RelTime", "out", "RelativeTimePosition")
+    SCPD_ARG("AbsTime", "out", "AbsoluteTimePosition")
+    SCPD_ARG("RelCount", "out", "RelativeCounterPosition")
+    SCPD_ARG("AbsCount", "out", "AbsoluteCounterPosition")
+    "</argumentList></action>"
+    "<action><name>GetMediaInfo</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("NrTracks", "out", "NumberOfTracks")
+    SCPD_ARG("MediaDuration", "out", "CurrentMediaDuration")
+    SCPD_ARG("CurrentURI", "out", "AVTransportURI")
+    SCPD_ARG("CurrentURIMetaData", "out", "AVTransportURIMetaData")
+    SCPD_ARG("NextURI", "out", "NextAVTransportURI")
+    SCPD_ARG("NextURIMetaData", "out", "NextAVTransportURIMetaData")
+    SCPD_ARG("PlayMedium", "out", "PlaybackStorageMedium")
+    SCPD_ARG("RecordMedium", "out", "RecordStorageMedium")
+    SCPD_ARG("WriteStatus", "out", "RecordMediumWriteStatus")
+    "</argumentList></action>"
     "</actionList><serviceStateTable>"
-    "<stateVariable sendEvents=\"no\"><name>TransportState</name><dataType>string</dataType></stateVariable>"
-    "<stateVariable sendEvents=\"no\"><name>AVTransportURI</name><dataType>string</dataType></stateVariable>"
+    SCPD_VAR("A_ARG_TYPE_InstanceID", "ui4")
+    "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_TransportPlaySpeed</name>"
+    "<dataType>string</dataType><allowedValueList><allowedValue>1</allowedValue>"
+    "</allowedValueList></stateVariable>"
+    SCPD_VAR("TransportState", "string")
+    SCPD_VAR("TransportStatus", "string")
+    SCPD_VAR("TransportPlaySpeed", "string")
+    SCPD_VAR("AVTransportURI", "string")
+    SCPD_VAR("AVTransportURIMetaData", "string")
+    SCPD_VAR("NextAVTransportURI", "string")
+    SCPD_VAR("NextAVTransportURIMetaData", "string")
+    SCPD_VAR("NumberOfTracks", "ui4")
+    SCPD_VAR("CurrentMediaDuration", "string")
+    SCPD_VAR("CurrentTrack", "ui4")
+    SCPD_VAR("CurrentTrackDuration", "string")
+    SCPD_VAR("CurrentTrackMetaData", "string")
+    SCPD_VAR("CurrentTrackURI", "string")
+    SCPD_VAR("RelativeTimePosition", "string")
+    SCPD_VAR("AbsoluteTimePosition", "string")
+    SCPD_VAR("RelativeCounterPosition", "i4")
+    SCPD_VAR("AbsoluteCounterPosition", "i4")
+    SCPD_VAR("PlaybackStorageMedium", "string")
+    SCPD_VAR("RecordStorageMedium", "string")
+    SCPD_VAR("RecordMediumWriteStatus", "string")
     "</serviceStateTable></scpd>";
 
 static const char k_scpd_rendering[] =
     "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
     "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
-    "<action><name>GetVolume</name></action>"
-    "<action><name>SetVolume</name></action>"
-    "<action><name>GetMute</name></action>"
-    "<action><name>SetMute</name></action>"
+    "<action><name>GetVolume</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Channel", "in", "A_ARG_TYPE_Channel")
+    SCPD_ARG("CurrentVolume", "out", "Volume")
+    "</argumentList></action>"
+    "<action><name>SetVolume</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Channel", "in", "A_ARG_TYPE_Channel")
+    SCPD_ARG("DesiredVolume", "in", "Volume")
+    "</argumentList></action>"
+    "<action><name>GetMute</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Channel", "in", "A_ARG_TYPE_Channel")
+    SCPD_ARG("CurrentMute", "out", "Mute")
+    "</argumentList></action>"
+    "<action><name>SetMute</name><argumentList>"
+    SCPD_ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+    SCPD_ARG("Channel", "in", "A_ARG_TYPE_Channel")
+    SCPD_ARG("DesiredMute", "in", "Mute")
+    "</argumentList></action>"
     "</actionList><serviceStateTable>"
-    "<stateVariable sendEvents=\"no\"><name>Volume</name><dataType>ui2</dataType></stateVariable>"
-    "<stateVariable sendEvents=\"no\"><name>Mute</name><dataType>boolean</dataType></stateVariable>"
+    SCPD_VAR("A_ARG_TYPE_InstanceID", "ui4")
+    "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Channel</name><dataType>string</dataType>"
+    "<allowedValueList><allowedValue>Master</allowedValue></allowedValueList></stateVariable>"
+    "<stateVariable sendEvents=\"no\"><name>Volume</name><dataType>ui2</dataType>"
+    "<allowedValueRange><minimum>0</minimum><maximum>100</maximum><step>1</step>"
+    "</allowedValueRange></stateVariable>"
+    SCPD_VAR("Mute", "boolean")
     "</serviceStateTable></scpd>";
 
 static const char k_scpd_cm[] =
     "<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
     "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>"
-    "<action><name>GetProtocolInfo</name></action>"
-    "<action><name>GetCurrentConnectionIDs</name></action>"
-    "<action><name>GetCurrentConnectionInfo</name></action>"
+    "<action><name>GetProtocolInfo</name><argumentList>"
+    SCPD_ARG("Source", "out", "SourceProtocolInfo")
+    SCPD_ARG("Sink", "out", "SinkProtocolInfo")
+    "</argumentList></action>"
+    "<action><name>GetCurrentConnectionIDs</name><argumentList>"
+    SCPD_ARG("ConnectionIDs", "out", "CurrentConnectionIDs")
+    "</argumentList></action>"
+    "<action><name>GetCurrentConnectionInfo</name><argumentList>"
+    SCPD_ARG("ConnectionID", "in", "A_ARG_TYPE_ConnectionID")
+    SCPD_ARG("RcsID", "out", "A_ARG_TYPE_RcsID")
+    SCPD_ARG("AVTransportID", "out", "A_ARG_TYPE_AVTransportID")
+    SCPD_ARG("ProtocolInfo", "out", "A_ARG_TYPE_ProtocolInfo")
+    SCPD_ARG("PeerConnectionManager", "out", "A_ARG_TYPE_PeerConnectionManager")
+    SCPD_ARG("PeerConnectionID", "out", "A_ARG_TYPE_PeerConnectionID")
+    SCPD_ARG("Direction", "out", "A_ARG_TYPE_Direction")
+    SCPD_ARG("Status", "out", "A_ARG_TYPE_Status")
+    "</argumentList></action>"
     "</actionList><serviceStateTable>"
-    "<stateVariable sendEvents=\"no\"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>"
+    SCPD_VAR("SourceProtocolInfo", "string")
+    SCPD_VAR("SinkProtocolInfo", "string")
+    SCPD_VAR("CurrentConnectionIDs", "string")
+    SCPD_VAR("A_ARG_TYPE_ConnectionID", "i4")
+    SCPD_VAR("A_ARG_TYPE_RcsID", "i4")
+    SCPD_VAR("A_ARG_TYPE_AVTransportID", "i4")
+    SCPD_VAR("A_ARG_TYPE_ProtocolInfo", "string")
+    SCPD_VAR("A_ARG_TYPE_PeerConnectionManager", "string")
+    SCPD_VAR("A_ARG_TYPE_PeerConnectionID", "i4")
+    SCPD_VAR("A_ARG_TYPE_Direction", "string")
+    SCPD_VAR("A_ARG_TYPE_Status", "string")
     "</serviceStateTable></scpd>";
+
+#undef SCPD_VAR
+#undef SCPD_ARG
 
 const char *omnia_dlna_scpd(const char *service)
 {
