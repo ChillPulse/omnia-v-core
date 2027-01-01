@@ -383,6 +383,104 @@ static void test_protocol_info_sink(void)
     CHECK(strstr(buf, "<Direction>Input</Direction>") != NULL);
 }
 
+/* Проверяем аргумент внутри конкретного действия, а не одноимённый выходной
+ * CurrentURI в GetMediaInfo: именно отсутствие входного CurrentURI давало
+ * SetAVTransportURI без URL при построении запроса контроллером по SCPD. */
+static bool scpd_has_arg(const char *xml, const char *action, const char *name,
+                         const char *dir, const char *state)
+{
+    char action_tag[96];
+    char arg_tag[240];
+    int n = snprintf(action_tag, sizeof(action_tag),
+                     "<action><name>%s</name><argumentList>", action);
+    if (n < 0 || (size_t)n >= sizeof(action_tag)) return false;
+    n = snprintf(arg_tag, sizeof(arg_tag),
+                 "<argument><name>%s</name><direction>%s</direction>"
+                 "<relatedStateVariable>%s</relatedStateVariable></argument>",
+                 name, dir, state);
+    if (n < 0 || (size_t)n >= sizeof(arg_tag)) return false;
+    const char *start = strstr(xml, action_tag);
+    if (!start) return false;
+    const char *end = strstr(start, "</argumentList></action>");
+    const char *arg = strstr(start, arg_tag);
+    return end != NULL && arg != NULL && arg < end;
+}
+
+/* Все рекламируемые действия описывают параметры, даже опросы без in-args. */
+static void check_scpd_actions(const char *xml)
+{
+    const char *p = xml;
+    while ((p = strstr(p, "<action>")) != NULL) {
+        const char *end = strstr(p, "</action>");
+        CHECK(end != NULL);
+        if (!end) return;
+        const char *args = strstr(p, "<argumentList>");
+        const char *close = args ? strstr(args, "</argumentList>") : NULL;
+        CHECK(args != NULL && args < end && close != NULL && close < end);
+        p = end + sizeof("</action>") - 1U;
+    }
+}
+
+/* Каждая ссылка аргумента указывает на объявленную stateVariable того же сервиса. */
+static void check_scpd_state_refs(const char *xml)
+{
+    const char *p = xml;
+    const char tag[] = "<relatedStateVariable>";
+    while ((p = strstr(p, tag)) != NULL) {
+        p += sizeof(tag) - 1U;
+        const char *end = strstr(p, "</relatedStateVariable>");
+        CHECK(end != NULL);
+        if (!end) return;
+        char decl[120];
+        const int n = snprintf(decl, sizeof(decl),
+                               "<stateVariable sendEvents=\"no\"><name>%.*s</name>",
+                               (int)(end - p), p);
+        CHECK(n > 0 && (size_t)n < sizeof(decl) && strstr(xml, decl) != NULL);
+        p = end;
+    }
+}
+
+static void test_scpd_action_arguments(void)
+{
+    const char *av = omnia_dlna_scpd("AVTransport");
+    const char *rc = omnia_dlna_scpd("RenderingControl");
+    const char *cm = omnia_dlna_scpd("ConnectionManager");
+    CHECK(av != NULL && rc != NULL && cm != NULL);
+    if (!av || !rc || !cm) return;
+
+    /* dd6045f объявлял все три входных аргумента SetAVTransportURI;
+     * в #87 осталось только имя действия — запросы с телефона стали пустыми. */
+    CHECK(scpd_has_arg(av, "SetAVTransportURI", "InstanceID", "in", "A_ARG_TYPE_InstanceID"));
+    CHECK(scpd_has_arg(av, "SetAVTransportURI", "CurrentURI", "in", "AVTransportURI"));
+    CHECK(scpd_has_arg(av, "SetAVTransportURI", "CurrentURIMetaData", "in", "AVTransportURIMetaData"));
+    CHECK(scpd_has_arg(av, "SetNextAVTransportURI", "NextURI", "in", "NextAVTransportURI"));
+    CHECK(scpd_has_arg(av, "SetNextAVTransportURI", "NextURIMetaData", "in", "NextAVTransportURIMetaData"));
+    CHECK(scpd_has_arg(av, "Play", "Speed", "in", "A_ARG_TYPE_TransportPlaySpeed"));
+    CHECK(scpd_has_arg(av, "Stop", "InstanceID", "in", "A_ARG_TYPE_InstanceID"));
+    CHECK(scpd_has_arg(av, "GetTransportInfo", "CurrentTransportState", "out", "TransportState"));
+    CHECK(scpd_has_arg(av, "GetPositionInfo", "TrackURI", "out", "CurrentTrackURI"));
+    CHECK(scpd_has_arg(av, "GetMediaInfo", "CurrentURI", "out", "AVTransportURI"));
+    CHECK(!scpd_has_arg(av, "SetAVTransportURI", "CurrentURI", "out", "AVTransportURI"));
+    CHECK(strstr(av, "<action><name>SetAVTransportURI</name></action>") == NULL);
+    CHECK(strstr(av, "<name>Seek</name>") == NULL);  /* не рекламировать неподдерживаемое */
+
+    CHECK(scpd_has_arg(rc, "SetVolume", "DesiredVolume", "in", "Volume"));
+    CHECK(scpd_has_arg(rc, "SetMute", "DesiredMute", "in", "Mute"));
+    CHECK(scpd_has_arg(rc, "GetVolume", "CurrentVolume", "out", "Volume"));
+    CHECK(scpd_has_arg(cm, "GetProtocolInfo", "Sink", "out", "SinkProtocolInfo"));
+    CHECK(scpd_has_arg(cm, "GetProtocolInfo", "Source", "out", "SourceProtocolInfo"));
+    CHECK(scpd_has_arg(cm, "GetCurrentConnectionInfo", "ConnectionID", "in", "A_ARG_TYPE_ConnectionID"));
+
+    CHECK(strstr(av, "<allowedValue>1</allowedValue>") != NULL);  /* Play/Speed */
+    CHECK(strstr(rc, "<allowedValue>Master</allowedValue>") != NULL);
+    for (size_t i = 0U; i < 3U; ++i) {
+        const char *xml = (i == 0U) ? av : (i == 1U ? rc : cm);
+        CHECK(strstr(xml, "<stateVariable sendEvents=\"yes\">") == NULL);
+        check_scpd_actions(xml);
+        check_scpd_state_refs(xml);
+    }
+}
+
 static void test_description_and_scpd(void)
 {
     char buf[2048];
@@ -390,7 +488,8 @@ static void test_description_and_scpd(void)
                                          "192.168.1.20", buf, sizeof(buf));
     CHECK(n > 0);
     CHECK(strstr(buf, "<friendlyName>OMNIA V-CORE</friendlyName>") != NULL);
-    CHECK(strstr(buf, "/dlna/ctl/AVTransport") != NULL);
+    CHECK(strstr(buf, "<SCPDURL>/dlna/AVTransport.xml</SCPDURL>") != NULL);
+    CHECK(strstr(buf, "<controlURL>/dlna/ctl/AVTransport</controlURL>") != NULL);
     CHECK(strstr(buf, "/dlna/ctl/RenderingControl") != NULL);
     CHECK(strstr(buf, "eventSubURL></eventSubURL>") != NULL);   /* GENA не объявлена */
     CHECK(omnia_dlna_scpd("AVTransport") != NULL);
@@ -727,6 +826,7 @@ int main(void)
     test_volume_mapping();
     test_action_response_and_escape();
     test_protocol_info_sink();
+    test_scpd_action_arguments();
     test_description_and_scpd();
     test_ssdp();
     test_radio_state_mapping();
