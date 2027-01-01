@@ -40,7 +40,8 @@ bool omnia_dlna_post_uri(const char *uri, const char *title, bool next);
 bool omnia_dlna_post_op(omnia_dlna_op_t op);
 bool omnia_dlna_post_volume(int volume);
 bool omnia_dlna_post_mute(bool mute);
-/* Копия кэша статуса. false = занято (ответ 503). */
+/* Атомарная копия кэша статуса. false = мьютекс занят; out не меняется,
+ * вызывающий может ответить своей предыдущей копией (без 503 для опросов). */
 bool omnia_dlna_status_copy(omnia_dlna_status_t *out);
 
 #endif /* OMNIA_DLNA_H */

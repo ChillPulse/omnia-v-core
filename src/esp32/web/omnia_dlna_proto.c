@@ -626,11 +626,12 @@ int omnia_dlna_build_action_response(omnia_dlna_action_t a,
 
     switch (a) {
     case OMNIA_DLNA_ACT_GET_PROTOCOL_INFO:
-        arg(&w, "Source",
+        /* MediaRenderer принимает поток: форматы объявляются в Sink, не Source. */
+        arg(&w, "Source", "");
+        arg(&w, "Sink",
             "http-get:*:audio/mpeg:*,http-get:*:audio/flac:*,"
             "http-get:*:audio/mp4:*,http-get:*:audio/aac:*,"
-            "http-get:*:audio/ogg:*,http-get:*:audio/wav:*");
-        arg(&w, "Sink", "");
+            "http-get:*:audio/ogg:*,http-get:*:audio/wav:*,http-get:*:*:*");
         break;
     case OMNIA_DLNA_ACT_GET_CONNECTION_IDS:
         arg(&w, "ConnectionIDs", "0");

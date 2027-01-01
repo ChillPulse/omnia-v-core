@@ -3,7 +3,7 @@
  * ЖЁСТКИЕ ИНВАРИАНТЫ (проверяются tests/test_project_contract.py):
  *  - этот файл НЕ вызывает функции радио-модуля и AT32-моста;
  *  - НЕ ждёт мьютексы бессрочно: только постановка в очередь и чтение
- *    кэша статуса с нулевым таймаутом (при занятости — 503);
+ *    кэша статуса с нулевым таймаутом (при занятости — прошлый снимок);
  *  - каждый ответ с Connection: close. */
 
 #include "omnia_dlna_http.h"
@@ -26,10 +26,33 @@ static EXT_RAM_BSS_ATTR char s_dlna_soap_in[OMNIA_DLNA_SOAP_BODY_CAP];
 static EXT_RAM_BSS_ATTR char s_dlna_soap_out[OMNIA_DLNA_SOAP_OUT_CAP];
 static EXT_RAM_BSS_ATTR char s_dlna_desc[2048];
 static EXT_RAM_BSS_ATTR omnia_dlna_soap_req_t s_dlna_req;
+/* Только httpd: последний целый снимок сохраняется при занятом мьютексе задачи DLNA. */
 static EXT_RAM_BSS_ATTR omnia_dlna_status_t s_dlna_st;
 
-static esp_err_t send_xml(httpd_req_t *req, const char *status, const char *body, ssize_t len)
+typedef struct {
+    char action[OMNIA_DLNA_NAME_CAP];
+    size_t got;
+    const char *uri;  /* NULL, если URI в запросе нет; пустая строка — очистка */
+} dlna_request_log_t;
+
+/* Ровно одна строка для каждого запроса к маршрутам с префиксом /dlna/. */
+static void log_request(httpd_req_t *req, const dlna_request_log_t *info, const char *status)
 {
+    if (info->uri != NULL) {
+        ESP_LOGI(DLNA_HTTP_TAG, "%s SOAPAction=%s content_len=%u got=%u code=%.3s uri=%.96s",
+                 req->uri, info->action, (unsigned)req->content_len, (unsigned)info->got,
+                 status, info->uri);
+    } else {
+        ESP_LOGI(DLNA_HTTP_TAG, "%s SOAPAction=%s content_len=%u got=%u code=%.3s",
+                 req->uri, info->action, (unsigned)req->content_len, (unsigned)info->got,
+                 status);
+    }
+}
+
+static esp_err_t send_xml(httpd_req_t *req, const char *status, const char *body, ssize_t len,
+                          const dlna_request_log_t *info)
+{
+    log_request(req, info, status);
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, DLNA_XML_CT);
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -37,20 +60,29 @@ static esp_err_t send_xml(httpd_req_t *req, const char *status, const char *body
     return httpd_resp_send(req, body, len);
 }
 
+static esp_err_t send_500(httpd_req_t *req, const dlna_request_log_t *info)
+{
+    log_request(req, info, "500");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    return httpd_resp_send_500(req);
+}
+
 /* Ошибка SOAP: в UART — действие, код UPnP, причина (why) и HTTP-статус.
  * act — имя действия или "?" до разбора. */
 static esp_err_t soap_fault(httpd_req_t *req, const char *status, int code, const char *desc,
-                            const char *act, const char *why)
+                            const char *act, const char *why, const dlna_request_log_t *info)
 {
     ESP_LOGW(DLNA_HTTP_TAG, "SOAP %s: отказ UPnP %d (%s), причина %s, HTTP %s",
              act ? act : "?", code, desc ? desc : "", why ? why : "?", status);
     const int n = omnia_dlna_build_fault(code, desc, s_dlna_soap_out, sizeof(s_dlna_soap_out));
-    if (n < 0) return httpd_resp_send_500(req);
-    return send_xml(req, status, s_dlna_soap_out, n);
+    if (n < 0) return send_500(req, info);
+    return send_xml(req, status, s_dlna_soap_out, n, info);
 }
 
-static esp_err_t dlna_not_found(httpd_req_t *req)
+static esp_err_t dlna_not_found(httpd_req_t *req, const dlna_request_log_t *info)
 {
+    log_request(req, info, "404");
     httpd_resp_set_hdr(req, "Connection", "close");
     httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
     return httpd_resp_send_404(req);
@@ -58,26 +90,28 @@ static esp_err_t dlna_not_found(httpd_req_t *req)
 
 static esp_err_t h_description(httpd_req_t *req)
 {
+    const dlna_request_log_t info = { .action = "-" };
     omnia_dlna_flags_t f;
     omnia_dlna_get_flags(&f);
-    if (!f.dlna_en) return dlna_not_found(req);
+    if (!f.dlna_en) return dlna_not_found(req, &info);
 
     char uuid[40];
     char ip[16];
     omnia_dlna_get_identity(uuid, sizeof(uuid), ip, sizeof(ip));
     const int n = omnia_dlna_build_description(uuid, ip, s_dlna_desc, sizeof(s_dlna_desc));
-    if (n < 0) return httpd_resp_send_500(req);
-    return send_xml(req, "200 OK", s_dlna_desc, n);
+    if (n < 0) return send_500(req, &info);
+    return send_xml(req, "200 OK", s_dlna_desc, n, &info);
 }
 
 /* user_ctx — имя сервиса: "AVTransport", "RenderingControl", "ConnectionManager". */
 static esp_err_t h_scpd(httpd_req_t *req)
 {
+    const dlna_request_log_t info = { .action = "-" };
     omnia_dlna_flags_t f;
     omnia_dlna_get_flags(&f);
     const char *body = omnia_dlna_scpd((const char *)req->user_ctx);
-    if (!f.dlna_en || body == NULL) return dlna_not_found(req);
-    return send_xml(req, "200 OK", body, (ssize_t)strlen(body));
+    if (!f.dlna_en || body == NULL) return dlna_not_found(req, &info);
+    return send_xml(req, "200 OK", body, (ssize_t)strlen(body), &info);
 }
 
 /* «Название — исполнитель» из DIDL-Lite (для «Сейчас играет»). */
@@ -121,6 +155,7 @@ static bool read_chunked(httpd_req_t *req, size_t *got_out, size_t *total_out)
     char drop[256];
     size_t got = 0U;
     size_t total = 0U;
+    *got_out = 0U;
     for (;;) {
         if (!recv_line(req, line, sizeof(line))) return false;
         char *end = NULL;
@@ -135,7 +170,10 @@ static bool read_chunked(httpd_req_t *req, size_t *got_out, size_t *total_out)
             const size_t want = (left < space) ? left : space;
             const int r = httpd_req_recv(req, keep ? (s_dlna_soap_in + got) : drop, want);
             if (r <= 0) return false;
-            if (keep) got += (size_t)r;
+            if (keep) {
+                got += (size_t)r;
+                *got_out = got;  /* при обрыве сокета лог покажет принятые байты */
+            }
             left -= (size_t)r;
         }
         if (!recv_line(req, line, sizeof(line)) || line[0] != '\0') return false;   /* CRLF после данных */
@@ -173,42 +211,49 @@ static bool is_chunked(httpd_req_t *req)
     return has_chunked_token(te);
 }
 
-/* Начало тела для UART (только при got > 260): до 200 символов, управляющие → пробел. */
-static void log_body_head(size_t got)
+/* Имя из HTTP SOAPAction читаем до тела: при ошибке разбора оно всё равно попадёт в лог. */
+static void soap_action_name(httpd_req_t *req, char out[OMNIA_DLNA_NAME_CAP])
 {
-    char snip[201];
+    char header[128];
+    out[0] = '?';
+    out[1] = '\0';
+    if (httpd_req_get_hdr_value_str(req, "SOAPAction", header, sizeof(header)) != ESP_OK) return;
+    const char *name = strrchr(header, '#');
+    if (name == NULL) return;
+    ++name;
     size_t n = 0U;
-    for (; n < 200U && n < got && s_dlna_soap_in[n] != '\0'; ++n) {
-        const char c = s_dlna_soap_in[n];
-        snip[n] = ((unsigned char)c < 0x20U) ? ' ' : c;
+    while (n + 1U < OMNIA_DLNA_NAME_CAP && name[n] != '\0' && name[n] != '"' &&
+           name[n] != '\'' && name[n] != ' ' && name[n] != '\t') ++n;
+    if (n > 0U) {
+        memcpy(out, name, n);
+        out[n] = '\0';
     }
-    snip[n] = '\0';
-    ESP_LOGI(DLNA_HTTP_TAG, "тело[0..200]: %s", snip);
 }
 
 static esp_err_t h_control(httpd_req_t *req)
 {
+    dlna_request_log_t info = { .action = "?" };
+    soap_action_name(req, info.action);
     omnia_dlna_flags_t f;
     omnia_dlna_get_flags(&f);
-    if (!f.dlna_en) return dlna_not_found(req);
+    if (!f.dlna_en) return dlna_not_found(req, &info);
 
     size_t total = req->content_len;   /* при Transfer-Encoding: chunked заголовка нет: 0 */
-    size_t got = 0U;
     if (is_chunked(req)) {
-        if (!read_chunked(req, &got, &total)) {
-            return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
+        if (!read_chunked(req, &info.got, &total)) {
+            return soap_fault(req, "400 Bad Request", 402, "Invalid Args", info.action, "recv", &info);
         }
     } else if (total > 0U) {
         /* Тело длиннее буфера не отвергаем: держим начало (там InstanceID и CurrentURI),
          * хвост (обычно гигантский CurrentURIMetaData) сбрасываем. Усечённые метаданные
          * станут best-effort в omnia_dlna_soap_parse(); URI без закрытия — ошибка. */
         const size_t keep = (total < sizeof(s_dlna_soap_in) - 1U) ? total : sizeof(s_dlna_soap_in) - 1U;
-        while (got < keep) {
-            const int r = httpd_req_recv(req, s_dlna_soap_in + got, keep - got);
+        while (info.got < keep) {
+            const int r = httpd_req_recv(req, s_dlna_soap_in + info.got, keep - info.got);
             if (r <= 0) {
-                return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
+                return soap_fault(req, "400 Bad Request", 402, "Invalid Args", info.action, "recv", &info);
             }
-            got += (size_t)r;
+            info.got += (size_t)r;
         }
         if (total > keep) {
             char drop[256];
@@ -219,26 +264,32 @@ static esp_err_t h_control(httpd_req_t *req)
                 const size_t want = (left < sizeof(drop)) ? left : sizeof(drop);
                 const int r = httpd_req_recv(req, drop, want);
                 if (r <= 0) {
-                    return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
+                    return soap_fault(req, "400 Bad Request", 402, "Invalid Args", info.action, "recv", &info);
                 }
                 left -= (size_t)r;
             }
         }
     }
     if (total == 0U) {
-        return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "empty_body");
+        return soap_fault(req, "400 Bad Request", 402, "Invalid Args", info.action, "empty_body", &info);
     }
-    omnia_dlna_soap_sanitize(s_dlna_soap_in, got);   /* NUL внутри тела → пробел */
-    s_dlna_soap_in[got] = '\0';
+    omnia_dlna_soap_sanitize(s_dlna_soap_in, info.got);   /* NUL внутри тела → пробел */
+    s_dlna_soap_in[info.got] = '\0';
 
     omnia_dlna_soap_req_t *r = &s_dlna_req;
-    if (!omnia_dlna_soap_parse(s_dlna_soap_in, r)) {
-        return soap_fault(req, "500 Internal Server Error", 402, "Invalid Args", "?", r->err ? r->err : "body_parse");
+    const bool parsed = omnia_dlna_soap_parse(s_dlna_soap_in, r);
+    if (info.action[0] == '?' && r->action_name[0] != '\0') {
+        memcpy(info.action, r->action_name, sizeof(info.action));
+    }
+    if (r->has_uri) info.uri = r->uri;
+    if (!parsed) {
+        return soap_fault(req, "500 Internal Server Error", 402, "Invalid Args", info.action,
+                          r->err ? r->err : "body_parse", &info);
     }
 
     const omnia_dlna_gate_t gate = omnia_dlna_gate(r->action, &f);
     if (gate == OMNIA_DLNA_GATE_REFUSED || gate == OMNIA_DLNA_GATE_DISABLED) {
-        return soap_fault(req, "500 Internal Server Error", 401, "Invalid Action", r->action_name, "gate");
+        return soap_fault(req, "500 Internal Server Error", 401, "Invalid Action", r->action_name, "gate", &info);
     }
 
     bool posted = true;
@@ -250,26 +301,13 @@ static esp_err_t h_control(httpd_req_t *req)
             /* Штатный сброс (Symfonium шлёт пустой SetAVTransportURI перед треком).
              * Без 402 и без WARN: очистка URI (+ STOP, если играл DLNA-трек)
              * или очистка очереди NextURI. Решение о STOP — в omnia_dlna.c. */
-            if (next) {
-                ESP_LOGI(DLNA_HTTP_TAG, "SetNextAVTransportURI: очистка NextURI, content_len=%u, got=%u",
-                         (unsigned)req->content_len, (unsigned)got);
-            } else {
-                ESP_LOGI(DLNA_HTTP_TAG, "SetAVTransportURI: очистка URI, content_len=%u, got=%u",
-                         (unsigned)req->content_len, (unsigned)got);
-            }
-            if (got > 260U) log_body_head(got);
             posted = omnia_dlna_post_uri("", "", next);
             if (posted && !next) posted = omnia_dlna_post_op(OMNIA_DLNA_OP_STOP);
             break;
         }
         char title[OMNIA_DLNA_TITLE_CAP * 2U + 4U];
         build_title(r, title, sizeof(title));
-        posted = omnia_dlna_post_uri(r->uri, title,
-                                     r->action == OMNIA_DLNA_ACT_SET_NEXT_AV_URI);
-        if (posted) {
-            ESP_LOGI(DLNA_HTTP_TAG, "%s: длина URI %u, начало: %.96s", r->action_name,
-                     (unsigned)strlen(r->uri), r->uri);
-        }
+        posted = omnia_dlna_post_uri(r->uri, title, next);
         break;
     }
     case OMNIA_DLNA_ACT_PLAY:
@@ -295,17 +333,18 @@ static esp_err_t h_control(httpd_req_t *req)
         break;
     }
     if (!posted) {
-        return soap_fault(req, "503 Service Unavailable", 501, "Action Failed", r->action_name, "busy");
+        /* 503 только если изменяющая команда действительно не попала в очередь. */
+        return soap_fault(req, "503 Service Unavailable", 501, "Action Failed",
+                          r->action_name, "busy", &info);
     }
 
-    /* Ответ строится из кэша статуса (без радио): занятость — 503, не ожидание. */
-    if (!omnia_dlna_status_copy(&s_dlna_st)) {
-        return soap_fault(req, "503 Service Unavailable", 501, "Action Failed", r->action_name, "busy");
-    }
+    /* При занятом s_mtx status_copy не меняет out: httpd отдаёт предыдущую
+     * атомарную копию (изначально STOPPED), не ложный 503 на read-only опрос. */
+    (void)omnia_dlna_status_copy(&s_dlna_st);
     const int n = omnia_dlna_build_action_response(r->action, &s_dlna_st,
                                                    s_dlna_soap_out, sizeof(s_dlna_soap_out));
-    if (n < 0) return httpd_resp_send_500(req);
-    return send_xml(req, "200 OK", s_dlna_soap_out, n);
+    if (n < 0) return send_500(req, &info);
+    return send_xml(req, "200 OK", s_dlna_soap_out, n, &info);
 }
 
 esp_err_t omnia_dlna_http_register(httpd_handle_t server)

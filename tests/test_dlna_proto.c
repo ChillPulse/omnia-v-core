@@ -310,7 +310,10 @@ static void test_action_response_and_escape(void)
     memset(&st, 0, sizeof(st));
     st.transport = OMNIA_DLNA_TS_PLAYING;
     strcpy(st.uri, "http://n/a.mp3?x=1&y=2");
+    st.next_set = true;
+    strcpy(st.next_uri, "http://n/next.mp3");
     st.volume = 37;
+    st.mute = true;
 
     char buf[OMNIA_DLNA_SOAP_OUT_CAP];
     int n = omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_TRANSPORT_INFO, &st,
@@ -324,10 +327,20 @@ static void test_action_response_and_escape(void)
     CHECK(n > 0);
     CHECK(strstr(buf, "<TrackURI>http://n/a.mp3?x=1&amp;y=2</TrackURI>") != NULL);
 
+    n = omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_MEDIA_INFO, &st,
+                                         buf, sizeof(buf));
+    CHECK(n > 0);
+    CHECK(strstr(buf, "<CurrentURI>http://n/a.mp3?x=1&amp;y=2</CurrentURI>") != NULL);
+    CHECK(strstr(buf, "<NextURI>http://n/next.mp3</NextURI>") != NULL);
+
     n = omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_VOLUME, &st, buf, sizeof(buf));
     CHECK(n > 0);
     CHECK(strstr(buf, "<CurrentVolume>37</CurrentVolume>") != NULL);
     CHECK(strstr(buf, "RenderingControl:1") != NULL);
+
+    n = omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_MUTE, &st, buf, sizeof(buf));
+    CHECK(n > 0);
+    CHECK(strstr(buf, "<CurrentMute>1</CurrentMute>") != NULL);
 
     /* Маленький буфер — ошибка, а не обрыв XML. */
     char tiny[32];
@@ -337,6 +350,37 @@ static void test_action_response_and_escape(void)
     n = omnia_dlna_build_fault(401, "Invalid Action", buf, sizeof(buf));
     CHECK(n > 0);
     CHECK(strstr(buf, "<errorCode>401</errorCode>") != NULL);
+}
+
+/* MediaRenderer — потребитель: BubbleUPnP/Symfonium ищут MIME в Sink, не Source. */
+static void test_protocol_info_sink(void)
+{
+    const char request[] =
+        "<s:Body><u:GetProtocolInfo xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\"/>"
+        "</s:Body>";
+    omnia_dlna_soap_req_t r;
+    CHECK(omnia_dlna_soap_parse(request, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_GET_PROTOCOL_INFO);
+
+    omnia_dlna_status_t st = { 0 };  /* ещё нет трека или используется прошлый снимок */
+    char buf[OMNIA_DLNA_SOAP_OUT_CAP];
+    const int n = omnia_dlna_build_action_response(r.action, &st, buf, sizeof(buf));
+    CHECK(n > 0 && (size_t)n == strlen(buf));
+    CHECK(strstr(buf, "GetProtocolInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\"") != NULL);
+    CHECK(strstr(buf, "<Source></Source>") != NULL);
+    CHECK(strstr(buf,
+                 "<Sink>http-get:*:audio/mpeg:*,http-get:*:audio/flac:*,"
+                 "http-get:*:audio/mp4:*,http-get:*:audio/aac:*,"
+                 "http-get:*:audio/ogg:*,http-get:*:audio/wav:*,http-get:*:*:*</Sink>") != NULL);
+    CHECK(strstr(buf, "</u:GetProtocolInfoResponse></s:Body></s:Envelope>") != NULL);
+
+    /* Остальные read-only методы ConnectionManager тоже строят SOAP-ответ. */
+    CHECK(omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_CONNECTION_IDS,
+                                           &st, buf, sizeof(buf)) > 0);
+    CHECK(strstr(buf, "<ConnectionIDs>0</ConnectionIDs>") != NULL);
+    CHECK(omnia_dlna_build_action_response(OMNIA_DLNA_ACT_GET_CONNECTION_INFO,
+                                           &st, buf, sizeof(buf)) > 0);
+    CHECK(strstr(buf, "<Direction>Input</Direction>") != NULL);
 }
 
 static void test_description_and_scpd(void)
@@ -682,6 +726,7 @@ int main(void)
     test_res_url_fallback();
     test_volume_mapping();
     test_action_response_and_escape();
+    test_protocol_info_sink();
     test_description_and_scpd();
     test_ssdp();
     test_radio_state_mapping();
