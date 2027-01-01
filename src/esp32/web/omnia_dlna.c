@@ -731,6 +731,8 @@ bool omnia_dlna_post_mute(bool mute)
 bool omnia_dlna_status_copy(omnia_dlna_status_t *out)
 {
     if (!out) return false;
+    /* Публикуем только целый снимок под s_mtx. При busy не трогаем out:
+     * SOAP-обработчик может ответить своей предыдущей копией без ожидания. */
     if (!lock_mtx(0)) return false;
     memcpy(out, &s_dlna_status, sizeof(*out));
     unlock_mtx();
