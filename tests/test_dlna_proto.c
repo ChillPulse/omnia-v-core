@@ -107,6 +107,53 @@ static void test_clear_uri_is_reset(void)
     CHECK(mb.has_uri && mb.uri[0] == '\0');
 }
 
+/* Запасной URL из <res protocolInfo="...">URL</res> при пустом или отсутствующем CurrentURI. */
+static void test_res_url_fallback(void)
+{
+    omnia_dlna_soap_req_t r;
+
+    /* 1. Пустой CurrentURI; DIDL-Lite экранирован в CurrentURIMetaData → URL из <res>. */
+    const char esc[] =
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID>"
+        "<CurrentURI></CurrentURI>"
+        "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;title&gt;T&lt;/title&gt;"
+        "&lt;res protocolInfo=&quot;http-get:*:audio/flac:*&quot;&gt;http://nas:8200/a.flac&lt;/res&gt;"
+        "&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(esc, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_AV_URI);
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas:8200/a.flac") == 0);
+
+    /* 2. CurrentURI отсутствует; <res> в сыром конверте, https и &amp; декодируется. */
+    const char raw[] =
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID></u:SetAVTransportURI>"
+        "<item><res protocolInfo=\"http-get:*:audio/mpeg:*\">https://nas/b.mp3?x=1&amp;y=2</res>"
+        "</item></s:Body>";
+    CHECK(omnia_dlna_soap_parse(raw, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "https://nas/b.mp3?x=1&y=2") == 0);
+
+    /* 3. Не-http схема и элемент <resource> не дают URI: остаётся пустая очистка. */
+    const char nores[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI></CurrentURI>"
+        "<resource>http://x/y</resource><res>file:///tmp/a</res>"
+        "</u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(nores, &r));
+    CHECK(r.has_uri && r.uri[0] == '\0');
+
+    /* 4. Непустой CurrentURI приоритетнее <res>. */
+    const char prio[] =
+        "<s:Body><u:SetAVTransportURI><CurrentURI>http://nas/c.flac</CurrentURI>"
+        "<res>http://nas/d.flac</res></u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(prio, &r));
+    CHECK(r.has_uri && strcmp(r.uri, "http://nas/c.flac") == 0);
+
+    /* 5. Нет ни CurrentURI, ни <res>: URI не выставлен (пустой сброс в HTTP-слое). */
+    const char none[] =
+        "<s:Body><u:SetAVTransportURI><InstanceID>0</InstanceID></u:SetAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(none, &r));
+    CHECK(!r.has_uri);
+}
+
 static void test_parse_play_and_unknown(void)
 {
     omnia_dlna_soap_req_t r;
@@ -632,6 +679,7 @@ int main(void)
     test_flags_independent_and_effective();
     test_mailbox_last_wins();
     test_clear_uri_is_reset();
+    test_res_url_fallback();
     test_volume_mapping();
     test_action_response_and_escape();
     test_description_and_scpd();

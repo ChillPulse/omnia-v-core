@@ -9,6 +9,7 @@
 #include "omnia_dlna_http.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_attr.h"
@@ -96,44 +97,139 @@ static void build_title(const omnia_dlna_soap_req_t *r, char *out, size_t cap)
     }
 }
 
+/* Строка до LF (CR отбрасывается); символы сверх cap-1 отбрасываются. */
+static bool recv_line(httpd_req_t *req, char *line, size_t cap)
+{
+    size_t n = 0U;
+    for (;;) {
+        char c = 0;
+        if (httpd_req_recv(req, &c, 1) <= 0) return false;
+        if (c == '\n') break;
+        if (c != '\r' && n + 1U < cap) line[n++] = c;
+    }
+    line[n] = '\0';
+    return true;
+}
+
+/* Transfer-Encoding: chunked (RFC 7230, 4.1): hex-размер, данные, CRLF; нулевой чанк,
+ * затем трейлеры до пустой строки. Начало тела — в s_dlna_soap_in (до cap-1),
+ * хвост читается и сбрасывается. false — обрыв сокета или неверный формат. */
+static bool read_chunked(httpd_req_t *req, size_t *got_out, size_t *total_out)
+{
+    const size_t cap = sizeof(s_dlna_soap_in) - 1U;
+    char line[32];
+    char drop[256];
+    size_t got = 0U;
+    size_t total = 0U;
+    for (;;) {
+        if (!recv_line(req, line, sizeof(line))) return false;
+        char *end = NULL;
+        const unsigned long sz = strtoul(line, &end, 16);
+        if (end == line || sz > (1UL << 24)) return false;   /* нет hex-цифр или чанк > 16 МиБ */
+        if (sz == 0UL) break;
+        size_t left = (size_t)sz;
+        total += left;
+        while (left > 0U) {
+            const bool keep = got < cap;
+            const size_t space = keep ? cap - got : sizeof(drop);
+            const size_t want = (left < space) ? left : space;
+            const int r = httpd_req_recv(req, keep ? (s_dlna_soap_in + got) : drop, want);
+            if (r <= 0) return false;
+            if (keep) got += (size_t)r;
+            left -= (size_t)r;
+        }
+        if (!recv_line(req, line, sizeof(line)) || line[0] != '\0') return false;   /* CRLF после данных */
+    }
+    for (;;) {
+        if (!recv_line(req, line, sizeof(line))) return false;
+        if (line[0] == '\0') break;
+    }
+    *got_out = got;
+    *total_out = total;
+    return true;
+}
+
+static bool has_chunked_token(const char *v)
+{
+    static const char kw[] = "chunked";
+    const size_t kl = sizeof(kw) - 1U;
+    for (size_t i = 0U; v[i] != '\0'; ++i) {
+        size_t j = 0U;
+        while (j < kl && v[i + j] != '\0') {
+            char c = v[i + j];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != kw[j]) break;
+            ++j;
+        }
+        if (j == kl) return true;
+    }
+    return false;
+}
+
+static bool is_chunked(httpd_req_t *req)
+{
+    char te[48];
+    if (httpd_req_get_hdr_value_str(req, "Transfer-Encoding", te, sizeof(te)) != ESP_OK) return false;
+    return has_chunked_token(te);
+}
+
+/* Начало тела для UART (только при got > 260): до 200 символов, управляющие → пробел. */
+static void log_body_head(size_t got)
+{
+    char snip[201];
+    size_t n = 0U;
+    for (; n < 200U && n < got && s_dlna_soap_in[n] != '\0'; ++n) {
+        const char c = s_dlna_soap_in[n];
+        snip[n] = ((unsigned char)c < 0x20U) ? ' ' : c;
+    }
+    snip[n] = '\0';
+    ESP_LOGI(DLNA_HTTP_TAG, "тело[0..200]: %s", snip);
+}
+
 static esp_err_t h_control(httpd_req_t *req)
 {
     omnia_dlna_flags_t f;
     omnia_dlna_get_flags(&f);
     if (!f.dlna_en) return dlna_not_found(req);
 
-    const size_t total = req->content_len;
-    if (total == 0U) {
-        return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "empty_body");
-    }
-    /* Тело длиннее буфера не отвергаем: держим начало (там InstanceID и CurrentURI),
-     * хвост (обычно гигантский CurrentURIMetaData) сбрасываем. Усечённые метаданные
-     * станут best-effort в omnia_dlna_soap_parse(); URI без закрытия — ошибка. */
-    const size_t keep = (total < sizeof(s_dlna_soap_in) - 1U) ? total : sizeof(s_dlna_soap_in) - 1U;
+    size_t total = req->content_len;   /* при Transfer-Encoding: chunked заголовка нет: 0 */
     size_t got = 0U;
-    while (got < keep) {
-        const int r = httpd_req_recv(req, s_dlna_soap_in + got, keep - got);
-        if (r <= 0) {
+    if (is_chunked(req)) {
+        if (!read_chunked(req, &got, &total)) {
             return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
         }
-        got += (size_t)r;
-    }
-    omnia_dlna_soap_sanitize(s_dlna_soap_in, got);   /* NUL внутри тела → пробел */
-    s_dlna_soap_in[got] = '\0';
-    if (total > keep) {
-        char drop[256];
-        size_t left = total - keep;
-        ESP_LOGW(DLNA_HTTP_TAG, "SOAP: тело %u Б длиннее буфера %u Б, хвост сброшен",
-                 (unsigned)total, (unsigned)keep);
-        while (left > 0U) {
-            const size_t want = (left < sizeof(drop)) ? left : sizeof(drop);
-            const int r = httpd_req_recv(req, drop, want);
+    } else if (total > 0U) {
+        /* Тело длиннее буфера не отвергаем: держим начало (там InstanceID и CurrentURI),
+         * хвост (обычно гигантский CurrentURIMetaData) сбрасываем. Усечённые метаданные
+         * станут best-effort в omnia_dlna_soap_parse(); URI без закрытия — ошибка. */
+        const size_t keep = (total < sizeof(s_dlna_soap_in) - 1U) ? total : sizeof(s_dlna_soap_in) - 1U;
+        while (got < keep) {
+            const int r = httpd_req_recv(req, s_dlna_soap_in + got, keep - got);
             if (r <= 0) {
                 return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
             }
-            left -= (size_t)r;
+            got += (size_t)r;
+        }
+        if (total > keep) {
+            char drop[256];
+            size_t left = total - keep;
+            ESP_LOGW(DLNA_HTTP_TAG, "SOAP: тело %u Б длиннее буфера %u Б, хвост сброшен",
+                     (unsigned)total, (unsigned)keep);
+            while (left > 0U) {
+                const size_t want = (left < sizeof(drop)) ? left : sizeof(drop);
+                const int r = httpd_req_recv(req, drop, want);
+                if (r <= 0) {
+                    return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "recv");
+                }
+                left -= (size_t)r;
+            }
         }
     }
+    if (total == 0U) {
+        return soap_fault(req, "400 Bad Request", 402, "Invalid Args", "?", "empty_body");
+    }
+    omnia_dlna_soap_sanitize(s_dlna_soap_in, got);   /* NUL внутри тела → пробел */
+    s_dlna_soap_in[got] = '\0';
 
     omnia_dlna_soap_req_t *r = &s_dlna_req;
     if (!omnia_dlna_soap_parse(s_dlna_soap_in, r)) {
@@ -155,10 +251,13 @@ static esp_err_t h_control(httpd_req_t *req)
              * Без 402 и без WARN: очистка URI (+ STOP, если играл DLNA-трек)
              * или очистка очереди NextURI. Решение о STOP — в omnia_dlna.c. */
             if (next) {
-                ESP_LOGI(DLNA_HTTP_TAG, "SetNextAVTransportURI: очистка NextURI");
+                ESP_LOGI(DLNA_HTTP_TAG, "SetNextAVTransportURI: очистка NextURI, content_len=%u, got=%u",
+                         (unsigned)req->content_len, (unsigned)got);
             } else {
-                ESP_LOGI(DLNA_HTTP_TAG, "SetAVTransportURI: очистка URI");
+                ESP_LOGI(DLNA_HTTP_TAG, "SetAVTransportURI: очистка URI, content_len=%u, got=%u",
+                         (unsigned)req->content_len, (unsigned)got);
             }
+            if (got > 260U) log_body_head(got);
             posted = omnia_dlna_post_uri("", "", next);
             if (posted && !next) posted = omnia_dlna_post_op(OMNIA_DLNA_OP_STOP);
             break;

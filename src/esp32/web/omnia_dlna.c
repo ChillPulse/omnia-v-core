@@ -49,6 +49,7 @@
 static portMUX_TYPE s_flag_mux = portMUX_INITIALIZER_UNLOCKED;
 static omnia_dlna_flags_t s_flags;   /* под s_flag_mux */
 static bool s_source_dlna;           /* под s_flag_mux */
+static bool s_radio_stop_req;        /* под s_flag_mux: выбран источник DLNA — остановить радио */
 
 static SemaphoreHandle_t s_mtx;      /* очередь и кэш статуса; SOAP берёт с таймаутом 0 */
 static SemaphoreHandle_t s_life;     /* жизненный цикл задачи */
@@ -294,6 +295,7 @@ static void start_track(const char *uri)
     opts.save_last = false;
     opts.finite_track = true;
     const esp_err_t err = omnia_radio_play_with_opts(uri, "DLNA", &opts);
+    ESP_LOGI(DLNA_TAG, "DLNA: omnia_radio_play_with_opts -> %s", esp_err_to_name(err));
     if (err == ESP_OK) {
         s_playing_dlna = true;
         s_play_started_us = esp_timer_get_time();
@@ -320,11 +322,17 @@ static void handle_play(const omnia_dlna_flags_t *f)
     portENTER_CRITICAL(&s_flag_mux);
     src = s_source_dlna;
     portEXIT_CRITICAL(&s_flag_mux);
-    if (!omnia_dlna_play_allowed(f, src)) {
+    const bool allowed = omnia_dlna_play_allowed(f, src);
+    ESP_LOGI(DLNA_TAG, "DLNA: play_allowed=%d (dlna_en=%d, takeover_en=%d, source_dlna=%d)",
+             (int)allowed, (int)f->dlna_en, (int)f->takeover_en, (int)src);
+    if (!allowed) {
         ESP_LOGI(DLNA_TAG, "Play отклонён: dlna/takeover выключены и источник не DLNA");
         return;
     }
-    if (!load_current_uri()) return;
+    if (!load_current_uri()) {
+        ESP_LOGW(DLNA_TAG, "DLNA: Play без URI в кэше, пропуск");
+        return;
+    }
 
     omnia_radio_get_status(&s_dlna_radio);
     if (s_playing_dlna && s_dlna_radio.state == OMNIA_RADIO_PAUSED &&
@@ -366,11 +374,14 @@ static void drain_mailbox(const omnia_dlna_flags_t *f)
         unlock_mtx();
     }
 
+    if (m->has_uri) ESP_LOGI(DLNA_TAG, "DLNA: получен URI, длина %u", (unsigned)strlen(m->uri));
+    if (m->has_next) ESP_LOGI(DLNA_TAG, "DLNA: получен NextURI, длина %u", (unsigned)strlen(m->next_uri));
     if (m->has_volume && f->vol_en) apply_volume(m->volume);
     if (m->has_mute && f->vol_en) apply_mute(m->mute);
 
     switch (m->op) {
     case OMNIA_DLNA_OP_PLAY:
+        ESP_LOGI(DLNA_TAG, "DLNA: получен Play");
         handle_play(f);
         break;
     case OMNIA_DLNA_OP_PAUSE:
@@ -498,6 +509,19 @@ static void dlna_task(void *arg)
             if (esp_timer_get_time() >= next_notify) {
                 send_alive(sock);
                 next_notify = esp_timer_get_time() + DLNA_NOTIFY_US;
+            }
+        }
+
+        if (bits & BIT_CFG) {
+            bool stop_req;
+            portENTER_CRITICAL(&s_flag_mux);
+            stop_req = s_radio_stop_req;
+            s_radio_stop_req = false;
+            portEXIT_CRITICAL(&s_flag_mux);
+            /* Веб-радио играет, а DLNA-трек — нет: мягко глушим радио (~60 мс). */
+            if (stop_req && omnia_dlna_source_active() && !s_playing_dlna && omnia_radio_is_active()) {
+                ESP_LOGI(DLNA_TAG, "DLNA: выбран источник DLNA, мягкая остановка веб-радио");
+                omnia_radio_soft_stop(60U);
             }
         }
 
@@ -644,6 +668,7 @@ esp_err_t omnia_dlna_set_source_active(bool on)
     if (on && !f.dlna_en) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_flag_mux);
     s_source_dlna = on;
+    if (on) s_radio_stop_req = true;   /* сама остановка — в задаче DLNA, не в HTTP-обработчике */
     portEXIT_CRITICAL(&s_flag_mux);
     notify_task(BIT_CFG);
     return ESP_OK;

@@ -391,6 +391,40 @@ static bool parse_bool_text(const char *txt, bool *out)
     return false;
 }
 
+/* Запасной URL трека: <res ...>http(s)://...</res> в метаданных (уже декодированных)
+ * или в сыром конверте. Берётся первый <res> с http:// или https://. */
+static bool is_http_url(const char *s)
+{
+    const size_t n = strlen(s);
+    if (n >= 7U && ieq_len(s, 7U, "http://", 7U)) return true;
+    return n >= 8U && ieq_len(s, 8U, "https://", 8U);
+}
+
+static bool res_url(const char *s, char *out, size_t cap)
+{
+    if (!s || s[0] == '\0') return false;
+    const char *from = s;
+    for (;;) {
+        const char *gt = find_open(from, "res", NULL);
+        if (!gt) return false;
+        char tmp[OMNIA_DLNA_URI_CAP];
+        if (capture_text(gt + 1, tmp, sizeof(tmp), false)) {
+            const char *u = skip_ws(tmp);
+            size_t n = strlen(u);
+            while (n > 0U && (u[n - 1U] == ' ' || u[n - 1U] == '\t' ||
+                              u[n - 1U] == '\r' || u[n - 1U] == '\n')) {
+                --n;
+            }
+            if (is_http_url(u) && n + 1U <= cap) {
+                memcpy(out, u, n);
+                out[n] = '\0';
+                return true;
+            }
+        }
+        from = gt + 1;
+    }
+}
+
 bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
 {
     if (!xml || !out) return false;
@@ -444,6 +478,14 @@ bool omnia_dlna_soap_parse(const char *xml, omnia_dlna_soap_req_t *out)
         out->has_meta = true;
     } else {
         out->meta[0] = '\0';
+    }
+
+    /* Запасной URL: пустой или отсутствующий CurrentURI/NextURI — <res> из метаданных,
+     * затем из сырого конверта. Непустой CurrentURI приоритетнее. */
+    if (out->uri[0] == '\0') {
+        const bool found = (out->has_meta && res_url(out->meta, out->uri, sizeof(out->uri))) ||
+                           res_url(xml, out->uri, sizeof(out->uri));
+        if (found) out->has_uri = true;
     }
 
     char tmp[32];
