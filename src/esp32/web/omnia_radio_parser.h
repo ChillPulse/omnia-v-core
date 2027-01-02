@@ -59,6 +59,30 @@ bool omnia_radio_mp4_is_m4a(const char *content_type, const char *url);
  * NAS/DLNA servers with application/octet-stream or mislabelled MIME types. */
 bool omnia_radio_mp4_sniff_box(const uint8_t *buf, size_t len);
 
+/* Контейнер/кодек потока по трём подсказкам: стартовый sniff (ftyp для
+ * MP4/M4A, fLaC, OggS, RIFF/WAVE, ID3, ADTS-синхронизация) главнее
+ * Content-Type, тот — главнее расширения URL. Нужен локальным HTTP-серверам
+ * телефонов (Symfonium/BubbleUPnP): их URL вида /content/12345 расширения
+ * не имеют. head/len могут быть пустыми (NULL/0), content_type и url —
+ * NULL или пустыми. ALAC выделяется отдельно: кодек не поддерживается. */
+typedef enum {
+    OMNIA_AUDIO_FMT_UNKNOWN = 0,
+    OMNIA_AUDIO_FMT_MP3,
+    OMNIA_AUDIO_FMT_AAC,
+    OMNIA_AUDIO_FMT_MP4,     /* ISO BMFF: M4A/MP4 (AAC, FLAC внутри — потоковый демуксер) */
+    OMNIA_AUDIO_FMT_FLAC,
+    OMNIA_AUDIO_FMT_OGG,     /* Ogg-контейнер (Vorbis/Opus/FLAC внутри различает движок) */
+    OMNIA_AUDIO_FMT_WAV,
+    OMNIA_AUDIO_FMT_ALAC     /* Apple Lossless в ftyp — не поддерживается */
+} omnia_audio_format_t;
+
+omnia_audio_format_t omnia_radio_sniff_format(const char *content_type,
+                                              const char *url,
+                                              const uint8_t *head, size_t len);
+/* Стабильное имя формата для логов ("MP3", "AAC", "MP4/M4A", "FLAC", "OGG",
+ * "WAV", "ALAC", "UNKNOWN"). */
+const char *omnia_radio_format_name(omnia_audio_format_t fmt);
+
 /* Initialize one request/redirect hop; all parser state is reset. */
 void omnia_radio_parser_init(omnia_radio_parser_t *parser, bool playlist_mode);
 

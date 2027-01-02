@@ -114,20 +114,16 @@ static esp_err_t h_scpd(httpd_req_t *req)
     return send_xml(req, "200 OK", body, (ssize_t)strlen(body), &info);
 }
 
-/* «Название — исполнитель» из DIDL-Lite (для «Сейчас играет»). */
-static void build_title(const omnia_dlna_soap_req_t *r, char *out, size_t cap)
+/* Название и исполнитель раздельно из DIDL-Lite (для «Сейчас играет»):
+ * <dc:title> и <upnp:artist> с фолбэком на <dc:creator> — внутри proto. */
+static void build_meta(const omnia_dlna_soap_req_t *r,
+                       char *title, size_t title_cap,
+                       char *artist, size_t artist_cap)
 {
-    char t[OMNIA_DLNA_TITLE_CAP] = "";
-    char a[OMNIA_DLNA_TITLE_CAP] = "";
-    out[0] = '\0';
+    title[0] = '\0';
+    artist[0] = '\0';
     if (r->has_meta) {
-        (void)omnia_dlna_didl_field(r->meta, "title", t, sizeof(t));
-        (void)omnia_dlna_didl_field(r->meta, "artist", a, sizeof(a));
-    }
-    if (t[0] != '\0' && a[0] != '\0') {
-        snprintf(out, cap, "%s - %s", t, a);
-    } else {
-        snprintf(out, cap, "%s", t[0] != '\0' ? t : a);
+        (void)omnia_dlna_didl_meta(r->meta, title, title_cap, artist, artist_cap);
     }
 }
 
@@ -301,13 +297,14 @@ static esp_err_t h_control(httpd_req_t *req)
             /* Штатный сброс (Symfonium шлёт пустой SetAVTransportURI перед треком).
              * Без 402 и без WARN: очистка URI (+ STOP, если играл DLNA-трек)
              * или очистка очереди NextURI. Решение о STOP — в omnia_dlna.c. */
-            posted = omnia_dlna_post_uri("", "", next);
+            posted = omnia_dlna_post_uri_meta("", "", "", next);
             if (posted && !next) posted = omnia_dlna_post_op(OMNIA_DLNA_OP_STOP);
             break;
         }
-        char title[OMNIA_DLNA_TITLE_CAP * 2U + 4U];
-        build_title(r, title, sizeof(title));
-        posted = omnia_dlna_post_uri(r->uri, title, next);
+        char title[OMNIA_DLNA_TITLE_CAP];
+        char artist[OMNIA_DLNA_ARTIST_CAP];
+        build_meta(r, title, sizeof(title), artist, sizeof(artist));
+        posted = omnia_dlna_post_uri_meta(r->uri, title, artist, next);
         break;
     }
     case OMNIA_DLNA_ACT_PLAY:
@@ -322,11 +319,15 @@ static esp_err_t h_control(httpd_req_t *req)
     case OMNIA_DLNA_ACT_SET_VOLUME:
         if (gate == OMNIA_DLNA_GATE_OK && r->has_volume) {
             posted = omnia_dlna_post_volume(r->volume);
+            /* Снимок — сразу: немедленный GetVolume с телефона не должен
+             * возвращать старое значение и дёргать ползунок назад. */
+            if (posted) (void)omnia_dlna_optimistic_volume(r->volume);
         }
         break;
     case OMNIA_DLNA_ACT_SET_MUTE:
         if (gate == OMNIA_DLNA_GATE_OK && r->has_mute) {
             posted = omnia_dlna_post_mute(r->mute);
+            if (posted) (void)omnia_dlna_optimistic_mute(r->mute);
         }
         break;
     default:

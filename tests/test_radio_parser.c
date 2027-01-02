@@ -526,6 +526,99 @@ static void test_progressive_m4a_mp4_content_types(void)
     puts("[OK] Progressive M4A/MP4: audio/mp4, audio/x-m4a, application/mp4, video/mp4, URL suffixes");
 }
 
+static void test_sniff_format_extensionless(void)
+{
+    /* Локальные серверы телефонов: URL без расширения (/content/12345). */
+    const char *extless = "http://192.168.1.20:8200/content/12345";
+
+    /* Content-Type решает при бесрасширном URL. */
+    assert(omnia_radio_sniff_format("audio/flac", extless, NULL, 0U) == OMNIA_AUDIO_FMT_FLAC);
+    assert(omnia_radio_sniff_format("audio/x-m4a", extless, NULL, 0U) == OMNIA_AUDIO_FMT_MP4);
+    assert(omnia_radio_sniff_format("audio/ogg", extless, NULL, 0U) == OMNIA_AUDIO_FMT_OGG);
+    assert(omnia_radio_sniff_format("audio/wav", extless, NULL, 0U) == OMNIA_AUDIO_FMT_WAV);
+    assert(omnia_radio_sniff_format("audio/aac", extless, NULL, 0U) == OMNIA_AUDIO_FMT_AAC);
+    assert(omnia_radio_sniff_format("audio/mpeg", extless, NULL, 0U) == OMNIA_AUDIO_FMT_MP3);
+    assert(omnia_radio_sniff_format("AUDIO/FLAC; charset=binary", extless, NULL, 0U) == OMNIA_AUDIO_FMT_FLAC);
+    /* Честный CT главнее расширения URL. */
+    assert(omnia_radio_sniff_format("audio/flac", "http://p/song.mp3", NULL, 0U) == OMNIA_AUDIO_FMT_FLAC);
+
+    /* application/octet-stream + бесширный URL — неизвестность без sniff. */
+    assert(omnia_radio_sniff_format("application/octet-stream", extless, NULL, 0U) == OMNIA_AUDIO_FMT_UNKNOWN);
+    assert(omnia_radio_sniff_format(NULL, NULL, NULL, 0U) == OMNIA_AUDIO_FMT_UNKNOWN);
+    assert(omnia_radio_sniff_format("", "", NULL, 0U) == OMNIA_AUDIO_FMT_UNKNOWN);
+
+    /* Стартовый sniff главнее и CT, и расширения. */
+    static const uint8_t flac_head[] = {'f','L','a','C',0,0,0,34};
+    assert(omnia_radio_sniff_format("application/octet-stream", extless,
+                                    flac_head, sizeof(flac_head)) == OMNIA_AUDIO_FMT_FLAC);
+    assert(omnia_radio_sniff_format("audio/mpeg", extless,
+                                    flac_head, sizeof(flac_head)) == OMNIA_AUDIO_FMT_FLAC);
+
+    /* ftyp: размер бокса + "ftyp" + major brand isom → MP4/M4A. */
+    static const uint8_t ftyp_isom[] = {
+        0,0,0,24,'f','t','y','p','i','s','o','m',0,0,0,0,'i','s','o','m','i','s','o','2'
+    };
+    assert(omnia_radio_mp4_sniff_box(ftyp_isom, sizeof(ftyp_isom)));
+    assert(omnia_radio_sniff_format(NULL, extless,
+                                    ftyp_isom, sizeof(ftyp_isom)) == OMNIA_AUDIO_FMT_MP4);
+
+    /* ALAC внутри ftyp (major brand alac) — отдельный формат для предупреждения. */
+    static const uint8_t ftyp_alac[] = {
+        0,0,0,24,'f','t','y','p','a','l','a','c',0,0,0,0,'a','l','a','c','M','4','A',' '
+    };
+    assert(omnia_radio_sniff_format("audio/mp4", extless,
+                                    ftyp_alac, sizeof(ftyp_alac)) == OMNIA_AUDIO_FMT_ALAC);
+    /* ALAC как compatible brand (не первый) тоже ловится. */
+    static const uint8_t ftyp_compat_alac[] = {
+        0,0,0,28,'f','t','y','p','M','4','A',' ',0,0,0,0,'i','s','o','m','a','l','a','c','M','4','A',' '
+    };
+    assert(omnia_radio_sniff_format(NULL, extless, ftyp_compat_alac,
+                                    sizeof(ftyp_compat_alac)) == OMNIA_AUDIO_FMT_ALAC);
+    assert(omnia_radio_sniff_format("audio/x-alac", extless, NULL, 0U) == OMNIA_AUDIO_FMT_ALAC);
+
+    /* OggS, включая Ogg-FLAC (fLaC внутри BOS-страницы). */
+    static const uint8_t ogg_head[] = {'O','g','g','S',0,2,0,0,0,0,0,0,0,0,0,0};
+    assert(omnia_radio_sniff_format(NULL, extless,
+                                    ogg_head, sizeof(ogg_head)) == OMNIA_AUDIO_FMT_OGG);
+    static const uint8_t ogg_flac[] = {'O','g','g','S',0,2,0,0,0,0,0,0,0x7F,'F','L','A','C'};
+    assert(omnia_radio_sniff_format("audio/ogg", extless,
+                                    ogg_flac, sizeof(ogg_flac)) == OMNIA_AUDIO_FMT_FLAC);
+
+    /* RIFF/WAVE, ID3, ADTS (FF F1: sync + layer 00), MP3 sync (FF FB). */
+    static const uint8_t wav_head[] = {'R','I','F','F',0x24,0,0,0,'W','A','V','E','f','m','t',' '};
+    assert(omnia_radio_sniff_format(NULL, extless,
+                                    wav_head, sizeof(wav_head)) == OMNIA_AUDIO_FMT_WAV);
+    static const uint8_t id3_head[] = {'I','D','3',3,0,0,0,0,0,0};
+    assert(omnia_radio_sniff_format("application/octet-stream", extless,
+                                    id3_head, sizeof(id3_head)) == OMNIA_AUDIO_FMT_MP3);
+    static const uint8_t adts_head[] = {0xFF,0xF1,0x50,0x80,0,0,0};
+    assert(omnia_radio_sniff_format(NULL, extless,
+                                    adts_head, sizeof(adts_head)) == OMNIA_AUDIO_FMT_AAC);
+    static const uint8_t mp3_head[] = {0xFF,0xFB,0x90,0x00};
+    assert(omnia_radio_sniff_format("audio/aac", extless,
+                                    mp3_head, sizeof(mp3_head)) == OMNIA_AUDIO_FMT_MP3);
+
+    /* Расширение URL — третья подсказка (query не мешает). */
+    assert(omnia_radio_sniff_format(NULL, "http://p/a.flac?tok=1", NULL, 0U) == OMNIA_AUDIO_FMT_FLAC);
+    assert(omnia_radio_sniff_format(NULL, "http://p/a.m4a", NULL, 0U) == OMNIA_AUDIO_FMT_MP4);
+    assert(omnia_radio_sniff_format(NULL, "http://p/a.OPUS", NULL, 0U) == OMNIA_AUDIO_FMT_OGG);
+    assert(omnia_radio_sniff_format(NULL, "http://p/a.wav#frag", NULL, 0U) == OMNIA_AUDIO_FMT_WAV);
+    assert(omnia_radio_sniff_format(NULL, "http://p/a.aac", NULL, 0U) == OMNIA_AUDIO_FMT_AAC);
+    assert(omnia_radio_sniff_format("text/html", "http://p/page", NULL, 0U) == OMNIA_AUDIO_FMT_UNKNOWN);
+
+    /* Короткий/битый head не считается sniff'ом. */
+    static const uint8_t short_head[] = {'f','L'};
+    assert(omnia_radio_sniff_format("audio/flac", extless,
+                                    short_head, sizeof(short_head)) == OMNIA_AUDIO_FMT_FLAC);
+
+    /* Имена для логов стабильны. */
+    assert(strcmp(omnia_radio_format_name(OMNIA_AUDIO_FMT_MP3), "MP3") == 0);
+    assert(strcmp(omnia_radio_format_name(OMNIA_AUDIO_FMT_MP4), "MP4/M4A") == 0);
+    assert(strcmp(omnia_radio_format_name(OMNIA_AUDIO_FMT_ALAC), "ALAC") == 0);
+    assert(strcmp(omnia_radio_format_name(OMNIA_AUDIO_FMT_UNKNOWN), "UNKNOWN") == 0);
+    puts("[OK] sniff format: Content-Type/URL для /content/12345, ftyp/fLaC/OggS/RIFF/ID3/ADTS, ALAC");
+}
+
 static void test_finite_eof_policies(void)
 {
     /* Естественный EOF конечного трека: 2xx + чистый FIN + принятое аудио. */
@@ -555,6 +648,7 @@ int main(void)
     test_hls_master_playlist();
     test_hls_media_playlist();
     test_progressive_m4a_mp4_content_types();
+    test_sniff_format_extensionless();
     puts("=== ALL RADIO PARSER TESTS PASSED ===");
     return 0;
 }

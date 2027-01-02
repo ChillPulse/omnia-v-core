@@ -63,6 +63,79 @@ static void test_parse_set_uri(void)
     CHECK(!omnia_dlna_didl_field(r.meta, "album", artist, sizeof(artist)));
 }
 
+/* DIDL-метаданные трека целиком: title + artist раздельно, фолбэк
+ * <upnp:artist> → <dc:creator> (в т.ч. пустой artist), обрезка пробелов. */
+static void test_didl_meta_track(void)
+{
+    omnia_dlna_soap_req_t r;
+    char title[OMNIA_DLNA_TITLE_CAP];
+    char artist[OMNIA_DLNA_ARTIST_CAP];
+
+    /* artist из <upnp:artist> (k_set_uri: Night & Day / Artist). */
+    CHECK(omnia_dlna_soap_parse(k_set_uri, &r));
+    CHECK(omnia_dlna_didl_meta(r.meta, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(strcmp(title, "Night & Day") == 0);
+    CHECK(strcmp(artist, "Artist") == 0);
+
+    /* NextURIMetaData: нет artist — берётся <dc:creator>. */
+    const char next_creator[] =
+        "<s:Body><u:SetNextAVTransportURI><InstanceID>0</InstanceID>"
+        "<NextURI>http://phone/content/777</NextURI>"
+        "<NextURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Next Song&lt;/dc:title&gt;"
+        "&lt;dc:creator&gt;Creator Name&lt;/dc:creator&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        "</NextURIMetaData></u:SetNextAVTransportURI></s:Body>";
+    CHECK(omnia_dlna_soap_parse(next_creator, &r));
+    CHECK(r.action == OMNIA_DLNA_ACT_SET_NEXT_AV_URI);
+    CHECK(omnia_dlna_didl_meta(r.meta, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(strcmp(title, "Next Song") == 0);
+    CHECK(strcmp(artist, "Creator Name") == 0);
+
+    /* Пустой <upnp:artist></upnp:artist> — тоже фолбэк на creator. */
+    const char empty_artist[] =
+        "<DIDL-Lite><item><dc:title>T</dc:title><upnp:artist></upnp:artist>"
+        "<dc:creator>Fallback</dc:creator></item></DIDL-Lite>";
+    CHECK(omnia_dlna_didl_meta(empty_artist, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(strcmp(title, "T") == 0);
+    CHECK(strcmp(artist, "Fallback") == 0);
+
+    /* artist в приоритете над creator, когда оба непусты; пробелы по краям
+     * (pretty-DIDL) обрезаются. */
+    const char both[] =
+        "<DIDL-Lite><item><dc:title>  Spaced  </dc:title>"
+        "<upnp:artist>\n Real Artist \t</upnp:artist>"
+        "<dc:creator>Should Not Win</dc:creator></item></DIDL-Lite>";
+    CHECK(omnia_dlna_didl_meta(both, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(strcmp(title, "Spaced") == 0);
+    CHECK(strcmp(artist, "Real Artist") == 0);
+
+    /* Только title / только artist / ничего; NULL-выходы допустимы. */
+    const char only_title[] = "<item><dc:title>Solo</dc:title></item>";
+    CHECK(omnia_dlna_didl_meta(only_title, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(strcmp(title, "Solo") == 0 && artist[0] == '\0');
+    const char only_artist[] = "<item><upnp:artist>Singer</upnp:artist></item>";
+    CHECK(omnia_dlna_didl_meta(only_artist, title, sizeof(title), artist, sizeof(artist)));
+    CHECK(title[0] == '\0' && strcmp(artist, "Singer") == 0);
+    CHECK(omnia_dlna_didl_meta(only_artist, NULL, 0U, artist, sizeof(artist)));
+    CHECK(!omnia_dlna_didl_meta("<item></item>", title, sizeof(title), artist, sizeof(artist)));
+    CHECK(title[0] == '\0' && artist[0] == '\0');
+    CHECK(!omnia_dlna_didl_meta(NULL, title, sizeof(title), artist, sizeof(artist)));
+
+    /* Mailbox: мета текущего и следующего трека живут раздельно,
+     * старый set_uri (без artist) очищает исполнителя. */
+    omnia_dlna_mailbox_t mb;
+    omnia_dlna_mailbox_init(&mb);
+    CHECK(omnia_dlna_mailbox_set_uri_meta(&mb, "http://p/1", "Song One", "Artist One", false));
+    CHECK(strcmp(mb.uri_title, "Song One") == 0);
+    CHECK(strcmp(mb.uri_artist, "Artist One") == 0);
+    CHECK(omnia_dlna_mailbox_set_uri_meta(&mb, "http://p/2", "Song Two", "Artist Two", true));
+    CHECK(strcmp(mb.next_title, "Song Two") == 0);
+    CHECK(strcmp(mb.next_artist, "Artist Two") == 0);
+    CHECK(strcmp(mb.uri_artist, "Artist One") == 0);   /* next не затирает текущий */
+    CHECK(omnia_dlna_mailbox_set_uri(&mb, "http://p/3", "Song Three", false));
+    CHECK(strcmp(mb.uri_title, "Song Three") == 0);
+    CHECK(mb.uri_artist[0] == '\0');                   /* wrapper без artist — пусто */
+}
+
 /* Штатный сброс Symfonium: самозакрывающийся элемент действия и пустые аргументы.
  * Это не ошибка: разбор успешен, URI пуст (очистка), отказа нет. */
 static void test_clear_uri_is_reset(void)
@@ -310,8 +383,12 @@ static void test_action_response_and_escape(void)
     memset(&st, 0, sizeof(st));
     st.transport = OMNIA_DLNA_TS_PLAYING;
     strcpy(st.uri, "http://n/a.mp3?x=1&y=2");
+    strcpy(st.title, "Song A");
+    strcpy(st.artist, "Artist A");
     st.next_set = true;
     strcpy(st.next_uri, "http://n/next.mp3");
+    strcpy(st.next_title, "Song B");
+    strcpy(st.next_artist, "Artist B");
     st.volume = 37;
     st.mute = true;
 
@@ -810,6 +887,7 @@ static void test_case_order_nul(void)
 int main(void)
 {
     test_parse_set_uri();
+    test_didl_meta_track();
     test_parse_play_and_unknown();
     test_parse_rejects();
     test_numeric_entities();

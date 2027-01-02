@@ -1561,7 +1561,14 @@ function updateSourceNote(srcId){
 }
 /* ===== DLNA (раздел 5.4a): состояние, карточки и переключатели ===== */
 let dlnaState = {dlna_en:false, next_en:false, takeover_en:false, vol_en:false,
-  source_dlna:false, now_title:"", next_set:false, next_title:""};
+  source_dlna:false, title:"", artist:"", now_title:"", next_set:false,
+  next_title:"", next_artist:""};
+/* «Исполнитель — название» (или что-то одно) из DIDL-Lite-снимка трека. */
+function dlnaTrackLabel(title, artist){
+  const t = String(title || "").trim(), a = String(artist || "").trim();
+  if (t && a) return a + " — " + t;
+  return t || a;
+}
 const DLNA_SWITCHES = [
   ["dlnaEnSw", "dlna_en", "DLNA-рендерер"],
   ["dlnaNextSw", "next_en", "Очередь следующего трека"],
@@ -1574,13 +1581,18 @@ function dlnaRenderCards(){
   const show = dlnaCardsVisible();
   if ($("radioCard")) $("radioCard").hidden = show;
   if ($("dlnaQueueCard")) $("dlnaQueueCard").hidden = !show;
+  /* В режиме DLNA ⏮/⏭ радио не листают: предыдущий недоступен, следующий
+   * (NextURI) стартует сам по EOF или из приложения на телефоне. */
+  if ($("pPrev")) $("pPrev").disabled = show;
+  if ($("pNext")) $("pNext").disabled = show;
   if (show){
     const st = radioData && radioData.state;
     const status = st === "playing" ? "PLAYING" : (st === "paused" ? "PAUSED" : "STOPPED");
-    const title = dlnaState.now_title || (radioData && radioData.title) || "—";
-    $("dlnaNow").textContent = title + " · " + status;
+    const nowLabel = dlnaTrackLabel(dlnaState.title || dlnaState.now_title, dlnaState.artist)
+      || (radioData && radioData.title) || "—";
+    $("dlnaNow").textContent = nowLabel + " · " + status;
     $("dlnaNext").textContent = dlnaState.next_set
-      ? (dlnaState.next_title || "DLNA-трек")
+      ? (dlnaTrackLabel(dlnaState.next_title, dlnaState.next_artist) || "DLNA-трек")
       : "Не задан — управляется из приложения на телефоне";
   }
   const btn = $("netDlnaBtn");
@@ -1599,6 +1611,13 @@ function dlnaRenderCards(){
  * Одно нажатие DLNA при dlna_en = 0 сначала включает dlna_en (только этот
  * переключатель; остальные три остаются как были), затем выбирает источник. */
 async function dlnaSetSource(on){
+  /* Повторный клик DLNA при уже выбранном источнике DLNA — бездействие:
+   * запрос на сервер не повторяем, играющий трек не останавливаем. */
+  if (on && dlnaState.dlna_en && dlnaState.source_dlna){
+    applyNetMode("dlna");
+    dlnaRenderCards();
+    return;
+  }
   try {
     if (on && !dlnaState.dlna_en){
       await api("/api/dlna", {key: "dlna_en", on: true});
@@ -2218,14 +2237,29 @@ function renderPlayer(){
     error:"ошибка"}[radioData.state] || radioData.state) : "";
   const stationName = radioHumanName(radioData ? radioData.station : "") || "Интернет-радио";
   const trackTitle = radioHumanName(radioData ? radioData.title : "");
+  /* DLNA-режим: «Сейчас играет» показывает метаданные трека с телефона
+   * (title/artist из DIDL-Lite), а не имя радиостанции «DLNA». Доступы —
+   * через typeof: renderPlayer может вызываться до блока DLNA/harness-срезов. */
+  const dlnaSt = (typeof dlnaState !== "undefined") ? dlnaState : null;
+  const dlnaModeNow = (typeof netMode !== "undefined") ? netMode : "radio";
+  const dlnaTitle = dlnaSt ? (dlnaSt.title || dlnaSt.now_title || "") : "";
+  const dlnaArtist = dlnaSt ? (dlnaSt.artist || "") : "";
+  const showDlnaMeta = dlnaModeNow === "dlna" && !!dlnaSt && !!dlnaSt.dlna_en &&
+    !!(dlnaTitle || dlnaArtist);
   /* §Часть2.1: обе строки — через setMarquee (единый syncMarquee ниже). */
-  setMarquee($("pTrack"), showRadioMeta
-    ? (trackTitle || stationName || "Подключаемся к станции…")
-    : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток")));
-  setMarquee($("pArtist"), showRadioMeta
-    ? stationName + " · " + radioStateName +
-      (radioData.state === "error" && radioData.error ? " · " + radioData.error : "")
-    : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : ""));
+  setMarquee($("pTrack"), showDlnaMeta
+    ? (dlnaTitle || dlnaArtist)
+    : (showRadioMeta
+      ? (trackTitle || stationName || "Подключаемся к станции…")
+      : (muted ? "Пауза (MUTE)" : (st.bit_perfect ? "Bit-perfect поток" : "Поток"))));
+  setMarquee($("pArtist"), showDlnaMeta
+    ? (dlnaArtist && dlnaTitle
+        ? dlnaArtist + " · DLNA · " + radioStateName
+        : "DLNA · " + radioStateName)
+    : (showRadioMeta
+      ? stationName + " · " + radioStateName +
+        (radioData.state === "error" && radioData.error ? " · " + radioData.error : "")
+      : "источник: " + srcName + (st.fs_hz ? " · " + (st.fs_hz / 1000).toFixed(1) + " кГц" : "")));
   mediaSessionUpdate();   /* §Часть3.3: метаданные для системного плеера */
   /* Live радио не имеет seek/progress; это индикатор состояния, а не фейковая шкала. */
   $("pBar").style.width = (radioPlaying && !radioPaused && !muted) || (!showRadioMeta && !muted) ? "100%" : "0%";
@@ -4616,6 +4650,15 @@ function radioMoveIn(list, delta){
   radioPlay(list[next].url, list[next].name, false);
 }
 function radioMove(delta){
+  /* DLNA-режим: ⏮/⏭ (и ←/→, mediaSession) НЕ листают радиостанции. Серверного
+   * «пропустить трек» у DLNA нет: NextURI стартует сам по EOF, ручное
+   * переключение — из приложения на телефоне. Кнопки в DLNA отключены
+   * (dlnaRenderCards), здесь — страж для горячих клавиш и mediaSession.
+   * Доступы через typeof: radioMove может вызываться до блока DLNA. */
+  const dlnaActive = (typeof netMode !== "undefined" && netMode === "dlna") ||
+    (typeof dlnaState !== "undefined" && dlnaState &&
+     dlnaState.dlna_en && dlnaState.source_dlna);
+  if (dlnaActive) return;
   /* Контекстное переключение (п.3): ⏮/⏭ и ←/→ листают список, из которого
    * станцию запустили. Из «Поиска эфира» — текущая отфильтрованная выдача;
    * из «Плейлиста» — именно видимые строки (категория ★ Избранные / жанр). */

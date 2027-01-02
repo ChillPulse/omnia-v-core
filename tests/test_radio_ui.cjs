@@ -64,7 +64,8 @@ const toasts = [];   /* лог toast() для ассертов сообщени�
 const apiCalls = [];
 /* Имитация /api/dlna (раздел 5.4a): серверное состояние четырёх переключателей. */
 const dlnaServer = {dlna_en:false, next_en:false, takeover_en:false, vol_en:false,
-  source_dlna:false, now_title:'', next_set:false, next_title:''};
+  source_dlna:false, title:'', artist:'', now_title:'', next_set:false,
+  next_title:'', next_artist:''};
 let apiFailMode = null;            /* 'network' | 'timeout' | null */
 const documentListeners = {};
 const wakeLockEvents = [];
@@ -1648,6 +1649,99 @@ async function runDlnaCardTests(){
   assert.equal(dlnaCard.hidden, false, 'queue card shown after one click');
   assert.equal(sw.dlna_en.checked, true, 'dlna_en switch reflects the one-click enable');
   console.log('[OK] one click on DLNA enables dlna_en and selects the DLNA source');
+
+  /* 8. Метаданные DIDL-Lite: title/artist текущего и следующего трека —
+   *    в обеих строках карточки очереди и в главной «Сейчас играет». */
+  dlnaServer.title = 'Night Drive';
+  dlnaServer.artist = 'Neon Coast';
+  dlnaServer.now_title = 'Night Drive';
+  dlnaServer.next_set = true;
+  dlnaServer.next_title = 'Morning';
+  dlnaServer.next_artist = 'Solar Fields';
+  ctxRun("radioData = {state:'stopped', station:'', title:''};");
+  await ctxRun('dlnaLoad()'); await flush();
+  assert.equal(ctxRun('netMode'), 'dlna', 'still DLNA mode for metadata display');
+  assert.equal($('dlnaNow').textContent, 'Neon Coast — Night Drive · STOPPED',
+    'queue now-line: artist — title + transport status');
+  assert.equal($('dlnaNext').textContent, 'Solar Fields — Morning',
+    'queue next-line: next artist — next title');
+  ctxRun("radioData = {state:'playing', station:'DLNA', title:''};");
+  ctxRun('renderPlayer();');
+  assert.equal($('pTrack').textContent, 'Night Drive',
+    'main now-playing heading shows DLNA title, not station "DLNA"');
+  assert.equal($('pArtist').textContent, 'Neon Coast · DLNA · в эфире',
+    'main now-playing subtitle shows DLNA artist');
+  console.log('[OK] DLNA metadata: queue card and main now-playing show title/artist');
+
+  /* 9. Автоперехват (takeover): прошивка выставила source_dlna на Play —
+   *    следующий опрос /api/dlna переключает UI в DLNA сам. */
+  await $('dlnaBackBtn').click(); await flush();
+  assert.equal(ctxRun('netMode'), 'radio', 'back on Web-радио before takeover simulation');
+  dlnaServer.source_dlna = true;   /* как прошивка в handle_play при takeover_en */
+  await ctxRun('dlnaLoad()'); await flush();
+  assert.equal(ctxRun('netMode'), 'dlna', 'UI auto-switches to DLNA when source_dlna arrives');
+  assert.equal(dlnaCard.hidden, false, 'queue card shown after takeover poll');
+  assert.equal(radioCard.hidden, true, 'radio card hidden after takeover poll');
+  console.log('[OK] takeover: source_dlna from firmware switches UI to DLNA');
+
+  /* 10. Безопасный повторный клик DLNA: источник уже DLNA и трек играет —
+   *     повторного POST /api/dlna/source нет, воспроизведение не тронуто. */
+  reset();
+  await dlnaBtn.click(); await flush();
+  assert.ok(!apiCalls.includes('/api/dlna/source'),
+    'repeated DLNA click does not repost source: ' + apiCalls.join(' '));
+  assert.equal(ctxRun('netMode'), 'dlna', 'still DLNA after repeated click');
+  assert.equal(dlnaCard.hidden, false, 'queue card still shown after repeated click');
+  console.log('[OK] repeated DLNA click is a no-op (no repost, no stop)');
+
+  /* 11. ⏮/⏭ в DLNA-режиме не листают радиостанции: radioMove — страж,
+   *     кнопки отключены; plays счётчик не двигается. */
+  const playsBeforeSkip = context.getPlays();
+  ctxRun('radioMove(1);'); ctxRun('radioMove(-1);'); await flush();
+  assert.equal(context.getPlays(), playsBeforeSkip, 'radioMove in DLNA mode must not play a station');
+  assert.equal($('pPrev').disabled, true, 'prev button disabled in DLNA mode');
+  assert.equal($('pNext').disabled, true, 'next button disabled in DLNA mode (no server skip)');
+  console.log('[OK] DLNA prev/next: radioMove guard + disabled buttons');
+
+  /* 12. Возврат на Web-радио: кнопки снова активны, radioMove листает. */
+  await $('dlnaBackBtn').click(); await flush();
+  assert.equal(ctxRun('netMode'), 'radio', 'back to radio mode');
+  assert.equal($('pPrev').disabled, false, 'prev re-enabled on Web-радио');
+  assert.equal($('pNext').disabled, false, 'next re-enabled on Web-радио');
+  ctxRun("radioVisibleFavorites = []; radioMoveCtx = 'playlist';" +
+    "radioFavorites = [{url:'https://radio.example/one', name:'One'}," +
+    " {url:'https://radio.example/two', name:'Two'}];" +
+    "radioLastSelection = radioFavorites[0];");
+  const playsBeforeRadioMove = context.getPlays();
+  ctxRun('radioMove(1);'); await flush();
+  assert.equal(context.getPlays(), playsBeforeRadioMove + 1, 'radioMove works again on Web-радио');
+  console.log('[OK] Web-радио prev/next restored after DLNA');
+
+  /* 13. Исходники прошивки по новым поведениям (снапшоты ESP-кода в хосте —
+   *     #4 оптимистичная громкость с окном 800 мс, #5 sniff+диагностика). */
+  const dlnaC = fs.readFileSync('src/esp32/web/omnia_dlna.c', 'utf8');
+  const dlnaHttpC = fs.readFileSync('src/esp32/web/omnia_dlna_http.c', 'utf8');
+  const webC = fs.readFileSync('src/esp32/web/omnia_web.c', 'utf8');
+  assert.ok(dlnaHttpC.includes('omnia_dlna_optimistic_volume(r->volume)'),
+    'SetVolume posts optimistic volume before answering');
+  assert.ok(dlnaHttpC.includes('omnia_dlna_optimistic_mute(r->mute)'),
+    'SetMute posts optimistic mute before answering');
+  assert.ok(dlnaHttpC.indexOf('omnia_dlna_post_volume(r->volume)') <
+            dlnaHttpC.indexOf('omnia_dlna_optimistic_volume(r->volume)'),
+    'optimistic update only after successful mailbox post');
+  assert.ok(dlnaC.includes('(800LL * 1000LL)'), 'optimistic hold window is ~800 ms');
+  assert.ok(dlnaC.includes('confirmed_volume') && dlnaC.includes('vol_hold_until_us'),
+    'unconfirmed optimistic value rolls back to confirmed after hold');
+  assert.ok(dlnaC.includes('s_dlna_diag_logged') && dlnaC.includes('omnia_radio_sniff_format('),
+    'one diagnostic format line per DLNA track start');
+  assert.ok(dlnaC.includes('ALAC') && dlnaC.includes('ESP_LOGW'),
+    'ALAC inside ftyp warns explicitly as unsupported');
+  assert.ok(dlnaC.includes('s_source_dlna = true'),
+    'dlna_task marks DLNA source when a Play actually starts the track');
+  assert.ok(webC.includes('\\"title\\":\\"%s\\"') && webC.includes('\\"artist\\":\\"%s\\"') &&
+            webC.includes('\\"next_title\\":\\"%s\\"') && webC.includes('\\"next_artist\\":\\"%s\\"'),
+    '/api/dlna snapshot carries title/artist/next_title/next_artist');
+  console.log('[OK] firmware sources: optimistic volume hold, format diagnostics, snapshot fields');
   reset();
 }
 
