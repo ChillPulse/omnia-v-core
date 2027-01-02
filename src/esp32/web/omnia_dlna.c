@@ -26,6 +26,7 @@
 #include "omnia_station_id.h"
 #include "omnia_web.h"
 #include "omnia_web_api.h"
+#include "omnia_ws.h"
 
 #define DLNA_TAG          "omnia_dlna"
 #define DLNA_NVS_NS       "dlna_cfg"
@@ -38,6 +39,7 @@
 #define DLNA_NOTIFY_US    (300LL * 1000000LL)  /* ssdp:alive раз в 5 мин */
 #define DLNA_POLL_US      (500LL * 1000LL)     /* кэш статуса раз в 0.5 с */
 #define DLNA_GRACE_US     (3LL * 1000000LL)    /* старт радио не сразу виден */
+#define DLNA_VOL_HOLD_US  (800LL * 1000LL)     /* окно оптимистичной громкости */
 
 #define BIT_CFG      (1UL << 0)
 #define BIT_IP_UP    (1UL << 1)
@@ -71,9 +73,23 @@ static char s_dlna_sid[OMNIA_STATION_ID_CAP];
 static EXT_RAM_BSS_ATTR char s_dlna_ssdp_rx[512];
 static EXT_RAM_BSS_ATTR char s_dlna_ssdp_tx[1024];
 
+/* Подтверждённая громкость/mute и дедлайны оптимистичного окна (под s_mtx):
+ * SetVolume с телефона сразу виден в GetVolume, задача DLNA подтверждает
+ * значение после ответа AT32, по истечении окна без подтверждения —
+ * откат к подтверждённому (refresh_status). */
+typedef struct {
+    int     confirmed_volume;
+    bool    confirmed_mute;
+    int64_t vol_hold_until_us;   /* 0 — удержания нет */
+    int64_t mute_hold_until_us;
+} dlna_vol_cache_t;
+
+static EXT_RAM_BSS_ATTR dlna_vol_cache_t s_vol_cache;
+
 /* Состояние задачи (только задача). */
 static bool    s_ip_up;
 static bool    s_playing_dlna;
+static bool    s_dlna_diag_logged;   /* строка диагностики формата уже напечатана */
 static int64_t s_play_started_us;
 
 /* ------------------------------------------------------------------ */
@@ -265,6 +281,8 @@ static void apply_volume(int volume)
         omnia_web_save_volume_db(db);
         if (lock_mtx(pdMS_TO_TICKS(20))) {
             s_dlna_status.volume = volume;
+            s_vol_cache.confirmed_volume = volume;
+            s_vol_cache.vol_hold_until_us = 0;
             unlock_mtx();
         }
     } else {
@@ -281,8 +299,21 @@ static void apply_mute(bool mute)
                                                    &m, (uint16_t)sizeof(m), DLNA_CMD_TMO_MS);
     if (err == ESP_OK && lock_mtx(pdMS_TO_TICKS(20))) {
         s_dlna_status.mute = mute;
+        s_vol_cache.confirmed_mute = mute;
+        s_vol_cache.mute_hold_until_us = 0;
         unlock_mtx();
     }
+}
+
+/* DLNA-трек фактически запущен: источник в UI — DLNA (автоперехват по Play
+ * и обычный Play из режима DLNA). Веб-морда переключится по следующему
+ * опросу /api/dlna, WS-подталкивание ускоряет обновление карточки. */
+static void mark_source_dlna(void)
+{
+    portENTER_CRITICAL(&s_flag_mux);
+    s_source_dlna = true;
+    portEXIT_CRITICAL(&s_flag_mux);
+    omnia_ws_notify();
 }
 
 /* Запуск DLNA-трека: конечный файл, без сохранения в last_station и избранное. */
@@ -298,9 +329,11 @@ static void start_track(const char *uri)
     ESP_LOGI(DLNA_TAG, "DLNA: omnia_radio_play_with_opts -> %s", esp_err_to_name(err));
     if (err == ESP_OK) {
         s_playing_dlna = true;
+        s_dlna_diag_logged = false;
         s_play_started_us = esp_timer_get_time();
         strncpy(s_dlna_playing_uri, uri, sizeof(s_dlna_playing_uri) - 1U);
         s_dlna_playing_uri[sizeof(s_dlna_playing_uri) - 1U] = '\0';
+        mark_source_dlna();
     } else {
         s_playing_dlna = false;
         ESP_LOGW(DLNA_TAG, "DLNA: трек не запущен (%s)", esp_err_to_name(err));
@@ -338,6 +371,7 @@ static void handle_play(const omnia_dlna_flags_t *f)
     if (s_playing_dlna && s_dlna_radio.state == OMNIA_RADIO_PAUSED &&
         strcmp(s_dlna_playing_uri, s_dlna_work.uri) == 0) {
         omnia_radio_set_paused(false);
+        mark_source_dlna();   /* возобновлённый DLNA-трек тоже переключает UI */
         return;
     }
     start_track(s_dlna_work.uri);
@@ -362,6 +396,8 @@ static void drain_mailbox(const omnia_dlna_flags_t *f)
             s_dlna_status.uri[sizeof(s_dlna_status.uri) - 1U] = '\0';
             strncpy(s_dlna_status.title, m->uri_title, sizeof(s_dlna_status.title) - 1U);
             s_dlna_status.title[sizeof(s_dlna_status.title) - 1U] = '\0';
+            strncpy(s_dlna_status.artist, m->uri_artist, sizeof(s_dlna_status.artist) - 1U);
+            s_dlna_status.artist[sizeof(s_dlna_status.artist) - 1U] = '\0';
         }
         if (m->has_next && f->next_en) {
             strncpy(s_dlna_status.next_uri, m->next_uri, sizeof(s_dlna_status.next_uri) - 1U);
@@ -369,6 +405,9 @@ static void drain_mailbox(const omnia_dlna_flags_t *f)
             strncpy(s_dlna_status.next_title, m->next_title,
                     sizeof(s_dlna_status.next_title) - 1U);
             s_dlna_status.next_title[sizeof(s_dlna_status.next_title) - 1U] = '\0';
+            strncpy(s_dlna_status.next_artist, m->next_artist,
+                    sizeof(s_dlna_status.next_artist) - 1U);
+            s_dlna_status.next_artist[sizeof(s_dlna_status.next_artist) - 1U] = '\0';
             s_dlna_status.next_set = (m->next_uri[0] != '\0');   /* пустой NextURI — очистка */
         }
         unlock_mtx();
@@ -414,9 +453,12 @@ static void handle_eof(const omnia_dlna_flags_t *f)
         s_dlna_status.uri[sizeof(s_dlna_status.uri) - 1U] = '\0';
         strncpy(s_dlna_status.title, s_dlna_status.next_title, sizeof(s_dlna_status.title) - 1U);
         s_dlna_status.title[sizeof(s_dlna_status.title) - 1U] = '\0';
+        strncpy(s_dlna_status.artist, s_dlna_status.next_artist, sizeof(s_dlna_status.artist) - 1U);
+        s_dlna_status.artist[sizeof(s_dlna_status.artist) - 1U] = '\0';
         s_dlna_status.next_set = false;
         s_dlna_status.next_uri[0] = '\0';
         s_dlna_status.next_title[0] = '\0';
+        s_dlna_status.next_artist[0] = '\0';
         memcpy(&s_dlna_work, &s_dlna_status, sizeof(s_dlna_work));
     }
     unlock_mtx();
@@ -448,7 +490,43 @@ static void refresh_status(void)
         s_dlna_status.transport = s_playing_dlna
             ? omnia_dlna_transport_from_radio_name(radio_state_name(s_dlna_radio.state))
             : OMNIA_DLNA_TS_STOPPED;
+        /* Окно оптимистичной громкости истекло без подтверждения AT32:
+         * откат снимка к подтверждённому значению. */
+        if (s_vol_cache.vol_hold_until_us != 0 && now >= s_vol_cache.vol_hold_until_us) {
+            s_dlna_status.volume = s_vol_cache.confirmed_volume;
+            s_vol_cache.vol_hold_until_us = 0;
+        }
+        if (s_vol_cache.mute_hold_until_us != 0 && now >= s_vol_cache.mute_hold_until_us) {
+            s_dlna_status.mute = s_vol_cache.confirmed_mute;
+            s_vol_cache.mute_hold_until_us = 0;
+        }
         unlock_mtx();
+    }
+
+    /* Диагностика формата ровно один раз на старт DLNA-трека: как только
+     * радиодвижок принёс Content-Type или распознанный кодек (стартовый
+     * sniff движок делает сам; классификация — общий parser, включая
+     * URL без расширения вида /content/12345). */
+    if (s_playing_dlna && !s_dlna_diag_logged) {
+        const bool have_ct = s_dlna_radio.content_type[0] != '\0';
+        const bool have_codec = s_dlna_radio.codec[0] != '\0';
+        if (have_ct || have_codec || now - s_play_started_us > DLNA_GRACE_US) {
+            const omnia_audio_format_t fmt = omnia_radio_sniff_format(
+                s_dlna_radio.content_type, s_dlna_playing_uri, NULL, 0U);
+            const char *fmt_name = (fmt != OMNIA_AUDIO_FMT_UNKNOWN)
+                ? omnia_radio_format_name(fmt)
+                : (have_codec ? s_dlna_radio.codec : omnia_radio_format_name(fmt));
+            ESP_LOGI(DLNA_TAG, "DLNA track: uri=%.256s content_type=%s format=%s",
+                     s_dlna_playing_uri,
+                     have_ct ? s_dlna_radio.content_type : "-", fmt_name);
+            if (fmt == OMNIA_AUDIO_FMT_ALAC) {
+                ESP_LOGW(DLNA_TAG,
+                         "DLNA track: кодек ALAC (Apple Lossless) не поддерживается, "
+                         "воспроизведение может не начаться: uri=%.128s",
+                         s_dlna_playing_uri);
+            }
+            s_dlna_diag_logged = true;
+        }
     }
 }
 
@@ -581,6 +659,7 @@ esp_err_t omnia_dlna_init(void)
 
     omnia_dlna_mailbox_init(&s_dlna_mailbox);
     memset(&s_dlna_status, 0, sizeof(s_dlna_status));
+    memset(&s_vol_cache, 0, sizeof(s_vol_cache));   /* подтверждённые 0/false */
 
     omnia_dlna_flags_t f = { false, false, false, false };
     nvs_handle_t h;
@@ -667,8 +746,11 @@ esp_err_t omnia_dlna_set_source_active(bool on)
     read_flags(&f);
     if (on && !f.dlna_en) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_flag_mux);
+    /* Повторный выбор уже активного DLNA — безздействие: запрос мягкой
+     * остановки радио взводим только на переходе false→true, иначе клик
+     * по DLNA при играющем DLNA-треке мог бы остановить сам трек. */
+    if (on && !s_source_dlna) s_radio_stop_req = true;
     s_source_dlna = on;
-    if (on) s_radio_stop_req = true;   /* сама остановка — в задаче DLNA, не в HTTP-обработчике */
     portEXIT_CRITICAL(&s_flag_mux);
     notify_task(BIT_CFG);
     return ESP_OK;
@@ -692,13 +774,20 @@ void omnia_dlna_notify_natural_eof(void)
     notify_task(BIT_EOF);
 }
 
-bool omnia_dlna_post_uri(const char *uri, const char *title, bool next)
+bool omnia_dlna_post_uri_meta(const char *uri, const char *title,
+                              const char *artist, bool next)
 {
     if (!lock_mtx(0)) return false;
-    const bool ok = omnia_dlna_mailbox_set_uri(&s_dlna_mailbox, uri, title, next);
+    const bool ok = omnia_dlna_mailbox_set_uri_meta(&s_dlna_mailbox, uri, title,
+                                                    artist, next);
     unlock_mtx();
     if (ok) notify_task(BIT_MBOX);
     return ok;
+}
+
+bool omnia_dlna_post_uri(const char *uri, const char *title, bool next)
+{
+    return omnia_dlna_post_uri_meta(uri, title, NULL, next);
 }
 
 bool omnia_dlna_post_op(omnia_dlna_op_t op)
@@ -725,6 +814,26 @@ bool omnia_dlna_post_mute(bool mute)
     omnia_dlna_mailbox_set_mute(&s_dlna_mailbox, mute);
     unlock_mtx();
     notify_task(BIT_MBOX);
+    return true;
+}
+
+bool omnia_dlna_optimistic_volume(int volume)
+{
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    if (!lock_mtx(0)) return false;
+    s_dlna_status.volume = volume;
+    s_vol_cache.vol_hold_until_us = esp_timer_get_time() + DLNA_VOL_HOLD_US;
+    unlock_mtx();
+    return true;
+}
+
+bool omnia_dlna_optimistic_mute(bool mute)
+{
+    if (!lock_mtx(0)) return false;
+    s_dlna_status.mute = mute;
+    s_vol_cache.mute_hold_until_us = esp_timer_get_time() + DLNA_VOL_HOLD_US;
+    unlock_mtx();
     return true;
 }
 

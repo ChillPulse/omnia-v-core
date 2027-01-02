@@ -37,9 +37,17 @@ void omnia_dlna_notify_natural_eof(void);
 
 /* Неблокирующие постановки для SOAP. false = очередь занята (ответ 503). */
 bool omnia_dlna_post_uri(const char *uri, const char *title, bool next);
+/* То же с отдельным исполнителем из DIDL-Lite (artist может быть NULL). */
+bool omnia_dlna_post_uri_meta(const char *uri, const char *title,
+                              const char *artist, bool next);
 bool omnia_dlna_post_op(omnia_dlna_op_t op);
 bool omnia_dlna_post_volume(int volume);
 bool omnia_dlna_post_mute(bool mute);
+/* Оптимистичная кэш-громкость для немедленных GetVolume/GetMute с телефона:
+ * значение видно в снимке сразу (окно удержания ~800 мс, пока задача DLNA
+ * подтверждает команду AT32); не подтвердилось — откат к подтверждённому. */
+bool omnia_dlna_optimistic_volume(int volume);
+bool omnia_dlna_optimistic_mute(bool mute);
 /* Атомарная копия кэша статуса. false = мьютекс занят; out не меняется,
  * вызывающий может ответить своей предыдущей копией (без 503 для опросов). */
 bool omnia_dlna_status_copy(omnia_dlna_status_t *out);

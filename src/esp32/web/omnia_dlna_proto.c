@@ -519,6 +519,50 @@ bool omnia_dlna_didl_field(const char *didl, const char *field, char *out, size_
     return capture_text(gt + 1, out, cap, false);
 }
 
+/* Краевая обрезка пробельных символов на месте (pretty-DIDL контроллеров). */
+static void trim_inplace(char *s)
+{
+    if (!s || s[0] == '\0') return;
+    char *lo = s;
+    while (*lo == ' ' || *lo == '\t' || *lo == '\r' || *lo == '\n') ++lo;
+    if (lo != s) {
+        char *w = s;
+        for (const char *r = lo; *r != '\0'; ++r) *w++ = *r;
+        *w = '\0';
+    }
+    size_t n = strlen(s);
+    while (n > 0U && (s[n - 1U] == ' ' || s[n - 1U] == '\t' ||
+                     s[n - 1U] == '\r' || s[n - 1U] == '\n')) {
+        s[--n] = '\0';
+    }
+}
+
+bool omnia_dlna_didl_meta(const char *didl,
+                          char *title, size_t title_cap,
+                          char *artist, size_t artist_cap)
+{
+    if (!didl) return false;
+    bool got = false;
+    if (title && title_cap > 0U) {
+        title[0] = '\0';
+        if (omnia_dlna_didl_field(didl, "title", title, title_cap)) {
+            trim_inplace(title);
+            got = title[0] != '\0';
+        }
+    }
+    if (artist && artist_cap > 0U) {
+        artist[0] = '\0';
+        /* <upnp:artist> в приоритете; пустой/отсутствующий — <dc:creator>. */
+        if (!omnia_dlna_didl_field(didl, "artist", artist, artist_cap) ||
+            artist[0] == '\0') {
+            (void)omnia_dlna_didl_field(didl, "creator", artist, artist_cap);
+        }
+        trim_inplace(artist);
+        got = got || artist[0] != '\0';
+    }
+    return got;
+}
+
 float omnia_dlna_volume_to_db(int volume)
 {
     if (volume < 0) volume = 0;
@@ -1031,8 +1075,9 @@ static void copy_bounded(char *dst, size_t cap, const char *src)
     dst[cap - 1U] = '\0';
 }
 
-bool omnia_dlna_mailbox_set_uri(omnia_dlna_mailbox_t *m, const char *uri,
-                                const char *title, bool next)
+bool omnia_dlna_mailbox_set_uri_meta(omnia_dlna_mailbox_t *m, const char *uri,
+                                     const char *title, const char *artist,
+                                     bool next)
 {
     if (!m || !uri) return false;
     if (strlen(uri) >= OMNIA_DLNA_URI_CAP) return false;
@@ -1040,12 +1085,20 @@ bool omnia_dlna_mailbox_set_uri(omnia_dlna_mailbox_t *m, const char *uri,
         m->has_next = true;
         copy_bounded(m->next_uri, sizeof(m->next_uri), uri);
         copy_bounded(m->next_title, sizeof(m->next_title), title);
+        copy_bounded(m->next_artist, sizeof(m->next_artist), artist);
     } else {
         m->has_uri = true;
         copy_bounded(m->uri, sizeof(m->uri), uri);
         copy_bounded(m->uri_title, sizeof(m->uri_title), title);
+        copy_bounded(m->uri_artist, sizeof(m->uri_artist), artist);
     }
     return true;
+}
+
+bool omnia_dlna_mailbox_set_uri(omnia_dlna_mailbox_t *m, const char *uri,
+                                const char *title, bool next)
+{
+    return omnia_dlna_mailbox_set_uri_meta(m, uri, title, NULL, next);
 }
 
 void omnia_dlna_mailbox_set_op(omnia_dlna_mailbox_t *m, omnia_dlna_op_t op)

@@ -14,6 +14,7 @@
 #define OMNIA_DLNA_URI_CAP       1024   /* = OMNIA_RADIO_URL_CAP: тот же предел для URL трека */
 #define OMNIA_DLNA_META_CAP      1024   /* DIDL-Lite после декодирования XML */
 #define OMNIA_DLNA_TITLE_CAP     128
+#define OMNIA_DLNA_ARTIST_CAP    128
 #define OMNIA_DLNA_NAME_CAP      40
 #define OMNIA_DLNA_SOAP_BODY_CAP 16384U /* тело SOAP-запроса; метаданные могут идти до URI */
 #define OMNIA_DLNA_SOAP_OUT_CAP  2048
@@ -81,10 +82,12 @@ typedef enum {
 typedef struct {
     omnia_dlna_transport_t transport;
     char uri[OMNIA_DLNA_URI_CAP];               /* текущий трек */
-    char title[OMNIA_DLNA_TITLE_CAP];
+    char title[OMNIA_DLNA_TITLE_CAP];           /* <dc:title> из DIDL-Lite */
+    char artist[OMNIA_DLNA_ARTIST_CAP];         /* <upnp:artist> или <dc:creator> */
     bool next_set;
     char next_uri[OMNIA_DLNA_URI_CAP];          /* SetNextAVTransportURI */
     char next_title[OMNIA_DLNA_TITLE_CAP];
+    char next_artist[OMNIA_DLNA_ARTIST_CAP];
     int  volume;                                /* 0..100 */
     bool mute;
 } omnia_dlna_status_t;
@@ -103,9 +106,11 @@ typedef struct {
     bool has_uri;
     char uri[OMNIA_DLNA_URI_CAP];
     char uri_title[OMNIA_DLNA_TITLE_CAP];
+    char uri_artist[OMNIA_DLNA_ARTIST_CAP];
     bool has_next;
     char next_uri[OMNIA_DLNA_URI_CAP];
     char next_title[OMNIA_DLNA_TITLE_CAP];
+    char next_artist[OMNIA_DLNA_ARTIST_CAP];
     omnia_dlna_op_t op;
     bool has_volume;
     int  volume;
@@ -135,6 +140,14 @@ omnia_dlna_flags_t omnia_dlna_flags_effective(const omnia_dlna_flags_t *f);
 /* DIDL-Lite: значение первого элемента с локальным именем field
  * ("title", "artist"). false, если поля нет или оно не помещается. */
 bool omnia_dlna_didl_field(const char *didl, const char *field, char *out, size_t cap);
+
+/* DIDL-Lite одного трека целиком: <dc:title> и <upnp:artist> (пустой или
+ * отсутствующий artist — фолбэк на <dc:creator>), значения обрезаны по краям
+ * от пробельных символов. Любой из выходов может быть NULL. true, если
+ * извлекли хотя бы одно непустое значение. */
+bool omnia_dlna_didl_meta(const char *didl,
+                          char *title, size_t title_cap,
+                          char *artist, size_t artist_cap);
 
 /* ---- Конвертация громкости ----
  * UPnP 0..100 <-> тракт OMNIA −96..0 дБ (линейно). */
@@ -178,6 +191,10 @@ void omnia_dlna_mailbox_init(omnia_dlna_mailbox_t *m);
 /* next=true — SetNextAVTransportURI, иначе SetAVTransportURI. false при переполнении. */
 bool omnia_dlna_mailbox_set_uri(omnia_dlna_mailbox_t *m, const char *uri,
                                 const char *title, bool next);
+/* То же, но с отдельным исполнителем (artist может быть NULL → пусто). */
+bool omnia_dlna_mailbox_set_uri_meta(omnia_dlna_mailbox_t *m, const char *uri,
+                                     const char *title, const char *artist,
+                                     bool next);
 /* Последняя операция побеждает (Play → Stop = Stop). */
 void omnia_dlna_mailbox_set_op(omnia_dlna_mailbox_t *m, omnia_dlna_op_t op);
 void omnia_dlna_mailbox_set_volume(omnia_dlna_mailbox_t *m, int volume);

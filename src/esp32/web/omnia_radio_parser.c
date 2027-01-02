@@ -421,6 +421,129 @@ bool omnia_radio_mp4_sniff_box(const uint8_t *buf, size_t len)
            memcmp(buf + 4U, "skip", 4U) == 0;
 }
 
+/* ALAC-бренд внутри ftyp (major brand на смещении 8 и compatible brands
+ * далее по коробке): Apple Lossless декодером не поддерживается. */
+static bool ftyp_has_alac_brand(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 12U) return false;
+    const size_t box_end = (len < 64U) ? len : 64U;
+    for (size_t off = 8U; off + 4U <= box_end; off += 4U) {
+        if (memcmp(buf + off, "alac", 4U) == 0) return true;
+    }
+    return false;
+}
+
+static omnia_audio_format_t format_from_content_type(const char *content_type)
+{
+    if (!content_type || content_type[0] == '\0') return OMNIA_AUDIO_FMT_UNKNOWN;
+    if (contains_ci(content_type, "mpegurl")) return OMNIA_AUDIO_FMT_UNKNOWN;  /* HLS-манифест, не аудио */
+    if (contains_ci(content_type, "alac")) return OMNIA_AUDIO_FMT_ALAC;
+    if (contains_ci(content_type, "flac")) return OMNIA_AUDIO_FMT_FLAC;
+    if (contains_ci(content_type, "ogg") || contains_ci(content_type, "opus") ||
+        contains_ci(content_type, "vorbis")) return OMNIA_AUDIO_FMT_OGG;
+    if (contains_ci(content_type, "wav") || contains_ci(content_type, "wave")) {
+        return OMNIA_AUDIO_FMT_WAV;
+    }
+    if (omnia_radio_mp4_is_m4a(content_type, NULL)) return OMNIA_AUDIO_FMT_MP4;
+    if (contains_ci(content_type, "aac")) return OMNIA_AUDIO_FMT_AAC;
+    if (contains_ci(content_type, "mpeg") || contains_ci(content_type, "mp3")) {
+        return OMNIA_AUDIO_FMT_MP3;
+    }
+    return OMNIA_AUDIO_FMT_UNKNOWN;
+}
+
+static omnia_audio_format_t format_from_url(const char *url)
+{
+    if (!url || url[0] == '\0') return OMNIA_AUDIO_FMT_UNKNOWN;
+    size_t len = 0U;
+    while (url[len] != '\0' && url[len] != '?' && url[len] != '#') ++len;
+    if (omnia_radio_mp4_is_m4a(NULL, url)) return OMNIA_AUDIO_FMT_MP4;
+    if (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".mp3", 4U)) {
+        return OMNIA_AUDIO_FMT_MP3;
+    }
+    if (len >= 5U && span_equal_ci((const uint8_t *)(url + len - 5U), 5U, ".flac", 5U)) {
+        return OMNIA_AUDIO_FMT_FLAC;
+    }
+    if (len >= 4U && (span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".ogg", 4U) ||
+                      span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".oga", 4U))) {
+        return OMNIA_AUDIO_FMT_OGG;
+    }
+    if (len >= 5U && span_equal_ci((const uint8_t *)(url + len - 5U), 5U, ".opus", 5U)) {
+        return OMNIA_AUDIO_FMT_OGG;
+    }
+    if (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".wav", 4U)) {
+        return OMNIA_AUDIO_FMT_WAV;
+    }
+    if (len >= 4U && span_equal_ci((const uint8_t *)(url + len - 4U), 4U, ".aac", 4U)) {
+        return OMNIA_AUDIO_FMT_AAC;
+    }
+    if (len >= 5U && span_equal_ci((const uint8_t *)(url + len - 5U), 5U, ".adts", 5U)) {
+        return OMNIA_AUDIO_FMT_AAC;
+    }
+    return OMNIA_AUDIO_FMT_UNKNOWN;
+}
+
+omnia_audio_format_t omnia_radio_sniff_format(const char *content_type,
+                                              const char *url,
+                                              const uint8_t *head, size_t len)
+{
+    /* 1. Стартовый sniff: сигнатуры байтов главнее MIME и расширения. */
+    if (head && len >= 4U) {
+        if (omnia_radio_mp4_sniff_box(head, len)) {
+            return ftyp_has_alac_brand(head, len) ? OMNIA_AUDIO_FMT_ALAC
+                                                  : OMNIA_AUDIO_FMT_MP4;
+        }
+        if (memcmp(head, "fLaC", 4U) == 0) return OMNIA_AUDIO_FMT_FLAC;
+        if (memcmp(head, "OggS", 4U) == 0) {
+            /* Внутри первых страниц Ogg может лежать FLAC: маркер Ogg-FLAC
+             * в BOS-пакете — 0x7F "FLAC", нативный кадр — "fLaC". */
+            const size_t lim = (len < 512U) ? len : 512U;
+            for (size_t i = 4U; i + 4U <= lim; ++i) {
+                if (memcmp(head + i, "fLaC", 4U) == 0 ||
+                    memcmp(head + i, "FLAC", 4U) == 0) {
+                    return OMNIA_AUDIO_FMT_FLAC;
+                }
+            }
+            return OMNIA_AUDIO_FMT_OGG;
+        }
+        if (len >= 12U && memcmp(head, "RIFF", 4U) == 0 &&
+            memcmp(head + 8U, "WAVE", 4U) == 0) {
+            return OMNIA_AUDIO_FMT_WAV;
+        }
+        if (len >= 3U && memcmp(head, "ID3", 3U) == 0) return OMNIA_AUDIO_FMT_MP3;
+    }
+    if (head && len >= 2U && head[0] == 0xFFU) {
+        /* ADTS: sync 11111111 1111xxxx, слой (биты 2..1) == 00 — AAC.
+         * Прочий MPEG-sync (слой 01/10/11) — MP3-семейство (как в детекции
+         * радио-движка без aac-MIME). */
+        if ((head[1] & 0xF0U) == 0xF0U && (head[1] & 0x06U) == 0U) {
+            return OMNIA_AUDIO_FMT_AAC;
+        }
+        if ((head[1] & 0xE0U) == 0xE0U) return OMNIA_AUDIO_FMT_MP3;
+    }
+
+    /* 2. Content-Type (локальные серверы телефонов часто честнее URL). */
+    const omnia_audio_format_t by_type = format_from_content_type(content_type);
+    if (by_type != OMNIA_AUDIO_FMT_UNKNOWN) return by_type;
+
+    /* 3. Расширение URL (работает и для /content/12345 с честным MIME). */
+    return format_from_url(url);
+}
+
+const char *omnia_radio_format_name(omnia_audio_format_t fmt)
+{
+    switch (fmt) {
+    case OMNIA_AUDIO_FMT_MP3:  return "MP3";
+    case OMNIA_AUDIO_FMT_AAC:  return "AAC";
+    case OMNIA_AUDIO_FMT_MP4:  return "MP4/M4A";
+    case OMNIA_AUDIO_FMT_FLAC: return "FLAC";
+    case OMNIA_AUDIO_FMT_OGG:  return "OGG";
+    case OMNIA_AUDIO_FMT_WAV:  return "WAV";
+    case OMNIA_AUDIO_FMT_ALAC: return "ALAC";
+    default:                   return "UNKNOWN";
+    }
+}
+
 bool omnia_radio_parser_header(omnia_radio_parser_t *parser,
                                const char *key, const char *value)
 {

@@ -106,6 +106,9 @@ EXT_RAM_BSS_ATTR static char s_radio_favorites_csv_line[
     (OMNIA_RADIO_STATION_CAP + OMNIA_RADIO_URL_CAP) * 2U + 32U];
 EXT_RAM_BSS_ATTR static omnia_wifi_ap_t s_wifi_scan_aps[OMNIA_WIFI_SCAN_MAX];
 EXT_RAM_BSS_ATTR static char s_wifi_scan_response[3072];
+/* GET /api/dlna: снимок с title/artist/next_* не влезает в малый стековый
+ * буфер обработчика — держим ответ в Octal PSRAM (httpd один, последовательно). */
+EXT_RAM_BSS_ATTR static char s_dlna_state_json[1024];
 
 /* ==========================================================================
  *  Утилиты ответа
@@ -945,19 +948,25 @@ static esp_err_t h_dlna(httpd_req_t *req)
         omnia_dlna_status_t st;
         if (!omnia_dlna_status_copy(&st)) memset(&st, 0, sizeof(st));
         char now_t[OMNIA_DLNA_TITLE_CAP];
+        char artist_t[OMNIA_DLNA_ARTIST_CAP];
         char next_t[OMNIA_DLNA_TITLE_CAP];
+        char next_a[OMNIA_DLNA_ARTIST_CAP];
         dlna_json_text(now_t, sizeof(now_t), st.title);
+        dlna_json_text(artist_t, sizeof(artist_t), st.artist);
         dlna_json_text(next_t, sizeof(next_t), st.next_title);
-        char buf[640];
-        snprintf(buf, sizeof(buf),
+        dlna_json_text(next_a, sizeof(next_a), st.next_artist);
+        /* title/artist — канонический снимок трека; now_title оставлен
+         * алиасом для совместимости с ранее опубликованной формой. */
+        snprintf(s_dlna_state_json, sizeof(s_dlna_state_json),
                  "{\"ok\":true,\"dlna_en\":%s,\"next_en\":%s,\"takeover_en\":%s,"
-                 "\"vol_en\":%s,\"source_dlna\":%s,\"now_title\":\"%s\","
-                 "\"next_set\":%s,\"next_title\":\"%s\"}",
+                 "\"vol_en\":%s,\"source_dlna\":%s,\"title\":\"%s\",\"artist\":\"%s\","
+                 "\"now_title\":\"%s\","
+                 "\"next_set\":%s,\"next_title\":\"%s\",\"next_artist\":\"%s\"}",
                  f.dlna_en ? "true" : "false", f.next_en ? "true" : "false",
                  f.takeover_en ? "true" : "false", f.vol_en ? "true" : "false",
-                 omnia_dlna_source_active() ? "true" : "false", now_t,
-                 st.next_set ? "true" : "false", next_t);
-        return send_json(req, 200, buf);
+                 omnia_dlna_source_active() ? "true" : "false", now_t, artist_t,
+                 now_t, st.next_set ? "true" : "false", next_t, next_a);
+        return send_json(req, 200, s_dlna_state_json);
     }
     char body[OMNIA_WEB_BODY_MAX];
     const int n = read_body(req, body, sizeof(body));
